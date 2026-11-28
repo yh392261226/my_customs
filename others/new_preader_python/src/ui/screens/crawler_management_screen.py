@@ -6219,7 +6219,7 @@ class CrawlerManagementScreen(Screen[None]):
                         
                         
                     except Exception as e:
-                        self._update_status(get_global_i18n().t('crawler.multi_delete_file_failed', err=str(e)), "error")
+                        self._update_status(get_global_i18n().t('crawler.multi_delete_file_failed', fails=str(e)), "error")
                 elif confirmed is False:
                     self._update_status(get_global_i18n().t('crawler.delete_cancelled'))
             
@@ -6234,7 +6234,7 @@ class CrawlerManagementScreen(Screen[None]):
             )
             
         except Exception as e:
-            self._update_status(get_global_i18n().t('crawler.multi_delete_file_failed', err=str(e)), "error")
+            self._update_status(get_global_i18n().t('crawler.multi_delete_file_failed', fails=str(e)), "error")
     
     def _batch_delete_records(self) -> None:
         """批量删除选中的数据库记录"""
@@ -6283,7 +6283,7 @@ class CrawlerManagementScreen(Screen[None]):
                         
                           
                     except Exception as e:
-                        self._update_status(get_global_i18n().t('crawler.multi_delete_record_failed', err=str(e)), "error")
+                        self._update_status(get_global_i18n().t('crawler.multi_delete_record_failed', fails=str(e)), "error")
                 elif confirmed is False:
                     self._update_status(get_global_i18n().t('crawler.delete_cancelled'))
             
@@ -6298,7 +6298,7 @@ class CrawlerManagementScreen(Screen[None]):
             )
 
         except Exception as e:
-            self._update_status(get_global_i18n().t('crawler.confirm_record_title', err=str(e)), "error")
+            self._update_status(get_global_i18n().t('crawler.multi_delete_record_failed', fails=str(e)), "error")
 
     def _clear_invalid_records(self) -> None:
         """清理无效记录（没有文件的记录和爬取失败的记录）"""

@@ -24,7 +24,7 @@ from typing import Optional
 
 from src.config.default_config import DEFAULT_CONFIG
 from src.utils.logger import get_logger
-from src.utils.process_lock import NonBlockingFileLock, is_locked_by_other
+from src.utils.process_lock import NonBlockingFileLock
 
 logger = get_logger(__name__)
 
@@ -117,7 +117,15 @@ class IdleAutoDedupManager:
         except (TypeError, ValueError):
             minutes = int(_DEFAULTS.get("auto_dedup_interval_minutes", 30))
         minutes = max(1, minutes)
-        self._config_cache = (enabled, minutes)
+        try:
+            timeout = int(idle_cfg.get(
+                "auto_dedup_timeout_minutes",
+                _DEFAULTS.get("auto_dedup_timeout_minutes", 0),
+            ))
+        except (TypeError, ValueError):
+            timeout = int(_DEFAULTS.get("auto_dedup_timeout_minutes", 0))
+        timeout = max(0, timeout)
+        self._config_cache = (enabled, minutes, timeout)
         self._config_cached_at = now
         return self._config_cache
 
@@ -155,14 +163,6 @@ class IdleAutoDedupManager:
             self._release_dedup_lock()
             return False
 
-    def _is_dedup_lock_held_by_other(self) -> bool:
-        lock = self._get_dedup_lock()
-        try:
-            return is_locked_by_other(lock.path)
-        except Exception as e:
-            logger.debug(f"检测静置自动去重锁失败: {e}")
-            return False
-
     def _is_active(self) -> bool:
         with self._lock:
             return self._dedup_active
@@ -179,151 +179,164 @@ class IdleAutoDedupManager:
     # 定时检测
     # ------------------------------------------------------------------
     def _tick(self) -> None:
+        """UI 线程只做纯内存判断，不做任何文件 IO / 书库读取，避免卡住界面。"""
         if not self._started:
             return
+        try:
+            enabled, minutes, timeout = self._read_config()
+            now = time.monotonic()
 
-        enabled, minutes = self._read_config()
-        now = time.monotonic()
-
-        # 开关关闭时持续推进静置起点，避免用户稍后开启时立刻触发历史静置。
-        if not enabled:
-            self._release_dedup_lock()
-            with self._lock:
-                self._last_activity = now
-                self._dedup_active = False
-            return
-
-        # 本实例持有锁：检测线程仍在运行时不续期静置起点（后台任务不是人为活动）。
-        if self._is_dedup_lock_held():
-            if self._is_active():
+            # 开关关闭时持续推进静置起点，避免用户稍后开启时立刻触发历史静置。
+            if not enabled:
+                self._release_dedup_lock()
+                with self._lock:
+                    self._last_activity = now
+                    self._dedup_active = False
                 return
+
+            # 本实例持有锁：检测线程仍在运行时不续期静置起点（后台任务不是人为活动）。
+            if self._is_dedup_lock_held():
+                if self._is_active():
+                    return
+                self._finish()
+                return
+
+            with self._lock:
+                elapsed = now - self._last_activity
+
+            if elapsed < minutes * 60:
+                return
+
+            # 非阻塞抢占锁；抢不到说明别的实例已在执行，本实例等待下一轮。
+            if not self._acquire_dedup_lock():
+                with self._lock:
+                    self._last_activity = now
+                return
+
+            logger.info(f"系统静置已超过 {minutes} 分钟，自动执行批量去重（后台、无弹窗）")
+            with self._lock:
+                self._last_activity = now
+                self._dedup_active = True
+            # call_later 仅把「启动后台线程」这一轻量动作放到 UI 线程，
+            # 书库读取、暂存读写、全量检测全部在后台线程完成。
+            self.app.call_later(self._run_auto_dedup, timeout)
+        except Exception as e:
+            # 定时器回调异常必须吞掉，否则会导致界面事件循环异常。
+            logger.error(f"静置自动去重检测异常: {e}", exc_info=True)
             self._finish()
-            return
-
-        # 其它实例正在执行自动去重，本实例等待下一个完整静置周期。
-        if self._is_dedup_lock_held_by_other():
-            with self._lock:
-                self._last_activity = now
-            return
-
-        with self._lock:
-            elapsed = now - self._last_activity
-
-        if elapsed < minutes * 60:
-            return
-
-        if not self._acquire_dedup_lock():
-            with self._lock:
-                self._last_activity = now
-            return
-
-        logger.info(f"系统静置已超过 {minutes} 分钟，自动执行批量去重（后台、无弹窗）")
-        with self._lock:
-            self._last_activity = now
-            self._dedup_active = True
-        self.app.call_later(self._run_auto_dedup)
 
     # ------------------------------------------------------------------
     # 执行：后台线程检测 + 静默暂存
     # ------------------------------------------------------------------
-    def _run_auto_dedup(self) -> None:
-        """在 UI 线程取书籍快照，随后把重活交给后台线程。"""
-        try:
-            books = list(self.app.bookshelf.get_all_books())
-        except Exception as e:
-            logger.error(f"静置自动去重读取书库失败: {e}")
-            self._finish()
-            return
+    def _run_auto_dedup(self, timeout_minutes: int = 15) -> None:
+        """UI 线程只负责启动后台线程，绝不在这里读文件/读书库/做检测。"""
 
-        if len(books) < 2:
-            logger.info("书籍不足 2 本，跳过静置自动去重")
-            self._finish()
-            return
+        def worker() -> None:
+            try:
+                from src.utils import dedup_staging
+                from src.utils.book_duplicate_detector_v2 import SmartDuplicateDetectorV3
 
-        try:
-            from src.utils import dedup_staging
-
-            # 已有人工处理进度的暂存绝不覆盖，否则会丢失人工选择。
-            existing = dedup_staging.load_staging()
-            if existing:
-                state = existing.get("state", {}) or {}
-                if (state.get("selected_books") or state.get("skipped_groups")
-                        or state.get("viewed_groups")):
-                    logger.info("已有人工处理进度的去重暂存，跳过本次静置自动去重")
-                    self._finish()
+                # 书库快照、暂存读写全部在后台线程完成
+                books = list(self.app.bookshelf.get_all_books())
+                if len(books) < 2:
+                    logger.info("书籍不足 2 本，跳过静置自动去重")
                     return
-            existing_saved_at = existing.get("saved_at") if existing else None
 
-            def worker() -> None:
-                try:
-                    from src.utils.book_duplicate_detector_v2 import SmartDuplicateDetectorV3
-                    from src.utils import dedup_staging as staging
-
-                    # 独立的检测器状态：手动去重的取消、缓存清理、执行器关闭
-                    # 都不会打断本任务，本任务也不会改动其它操作使用的状态。
-                    class _IdleDedupDetector(SmartDuplicateDetectorV3):
-                        _cancelled = False
-                        _active_executors = []
-                        _executors_lock = threading.Lock()
-                        _hash_cache = {}
-                        _content_cache = {}
-                        _fingerprint_cache = {}
-                        _cache_lock = threading.Lock()
-                        # 后台执行期间限制并发，避免拖慢用户正在进行的操作
-                        MAX_WORKERS = 2
-
-                    def progress_callback(current, total, message="") -> None:
-                        # 用户回到终端操作时主动让出 CPU：只降速，不取消任务，
-                        # 既保证自动去重不被打断，也避免抢占前台操作的资源。
-                        try:
-                            with self._lock:
-                                last = self._last_activity
-                            if time.monotonic() - last < 3.0:
-                                time.sleep(0.02)
-                        except Exception:
-                            pass
-
-                    started = time.monotonic()
-                    detector = _IdleDedupDetector()
-                    groups = detector._find_duplicates_impl(
-                        books, progress_callback=progress_callback
-                    ) or []
-                    snapshot = staging.build_snapshot(
-                        groups=groups,
-                        selected_books=set(),
-                        recommended_selected_books=set(),
-                        skipped_groups=set(),
-                        viewed_groups=set(),
-                        current_group_index=0,
-                        current_batch=0,
-                        total_batches=1,
-                        processing_remaining=False,
-                        elapsed_seconds=time.monotonic() - started,
-                    )
-                    # 标记为自动任务生成，便于后续人工处理区分来源。
-                    snapshot["source"] = "idle_auto_dedup"
-
-                    # 执行期间若暂存被用户改动（清除/另存），不覆盖用户的结果。
-                    current = staging.load_staging()
-                    current_saved_at = current.get("saved_at") if current else None
-                    if current_saved_at != existing_saved_at:
-                        logger.info("暂存文件在执行期间被其他操作修改，跳过自动写入")
+                # 已有人工处理进度的暂存绝不覆盖，否则会丢失人工选择。
+                existing = dedup_staging.load_staging()
+                if existing:
+                    state = existing.get("state", {}) or {}
+                    if (state.get("selected_books") or state.get("skipped_groups")
+                            or state.get("viewed_groups")):
+                        logger.info("已有人工处理进度的去重暂存，跳过本次静置自动去重")
                         return
+                existing_saved_at = existing.get("saved_at") if existing else None
 
-                    if staging.save_staging(snapshot):
-                        logger.info(f"静置自动去重结果已暂存: {len(groups)} 组")
-                    else:
-                        logger.error("静置自动去重结果暂存失败")
-                except Exception as e:
-                    logger.error(f"静置自动去重执行失败: {e}", exc_info=True)
+                # 独立的检测器状态：手动去重的取消、缓存清理、执行器关闭
+                # 都不会打断本任务，本任务也不会改动其它操作使用的状态。
+                # 完整执行 V3 的全部 4 级检测（哈希 / SimHash / 深度内容 / 文件名），
+                # 与手动「批量去重」结果一致。
+                class _IdleDedupDetector(SmartDuplicateDetectorV3):
+                    _cancelled = False
+                    _active_executors = []
+                    _executors_lock = threading.Lock()
+                    _hash_cache = {}
+                    _content_cache = {}
+                    _fingerprint_cache = {}
+                    _cache_lock = threading.Lock()
+                    # 后台执行期间限制并发，避免拖慢用户正在进行的操作
+                    MAX_WORKERS = 2
+
+                detector = _IdleDedupDetector()
+                timed_out = threading.Event()
+
+                timeout_timer = None
+                if timeout_minutes and timeout_minutes > 0:
+                    def on_timeout() -> None:
+                        logger.warning(
+                            f"静置自动去重超过 {timeout_minutes} 分钟，"
+                            f"结束检测并暂存已完成部分"
+                        )
+                        timed_out.set()
+                        detector.request_cancel()
+
+                    timeout_timer = threading.Timer(int(timeout_minutes) * 60, on_timeout)
+                    timeout_timer.daemon = True
+                    timeout_timer.start()
+                else:
+                    logger.info("静置自动去重未设置超时，将完整执行全部 4 级检测")
+
+                started = time.monotonic()
+                try:
+                    groups = detector._find_duplicates_impl(books) or []
                 finally:
-                    self._finish()
+                    if timeout_timer is not None:
+                        timeout_timer.cancel()
 
+                logger.info(
+                    f"静置自动去重检测结束: {len(groups)} 组, "
+                    f"耗时 {time.monotonic() - started:.1f} 秒, 超时={timed_out.is_set()}"
+                )
+                snapshot = dedup_staging.build_snapshot(
+                    groups=groups,
+                    selected_books=set(),
+                    recommended_selected_books=set(),
+                    skipped_groups=set(),
+                    viewed_groups=set(),
+                    current_group_index=0,
+                    current_batch=0,
+                    total_batches=1,
+                    # 超时中断时标记未完成，人工恢复时会看到提示
+                    processing_remaining=timed_out.is_set(),
+                    elapsed_seconds=time.monotonic() - started,
+                )
+                # 标记为自动任务生成，便于后续人工处理区分来源。
+                snapshot["source"] = "idle_auto_dedup"
+
+                # 执行期间若暂存被用户改动（清除/另存），不覆盖用户的结果。
+                current = dedup_staging.load_staging()
+                current_saved_at = current.get("saved_at") if current else None
+                if current_saved_at != existing_saved_at:
+                    logger.info("暂存文件在执行期间被其他操作修改，跳过自动写入")
+                    return
+
+                if dedup_staging.save_staging(snapshot):
+                    logger.info(f"静置自动去重结果已暂存: {len(groups)} 组")
+                else:
+                    logger.error("静置自动去重结果暂存失败")
+            except Exception as e:
+                logger.error(f"静置自动去重执行失败: {e}", exc_info=True)
+            finally:
+                # 无论成功、跳过还是异常，都必须释放锁并重置计时，
+                # 否则管理器会永久停在「执行中」，手动去重也一直被拦截。
+                self._finish()
+
+        try:
             threading.Thread(
                 target=worker, daemon=True, name="idle-auto-dedup"
             ).start()
         except Exception as e:
-            logger.error(f"启动静置自动去重任务失败: {e}")
+            logger.error(f"启动静置自动去重线程失败: {e}")
             self._finish()
 
 

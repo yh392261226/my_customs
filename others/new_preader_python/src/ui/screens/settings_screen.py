@@ -921,6 +921,16 @@ class SettingsScreen(Screen[Any]):
                 )
             yield Label(get_global_i18n().t("settings.idle_auto_dedup_help"), classes="setting-description")
 
+            timeout_setting = self.setting_registry.get_setting("idle.auto_dedup_timeout_minutes")
+            yield Label(get_global_i18n().t("settings.idle_auto_dedup_timeout_minutes"), classes="setting-label")
+            if timeout_setting:
+                yield Input(
+                    value=str(timeout_setting.value),
+                    id="idle-auto-dedup-timeout-input",
+                    placeholder=str(timeout_setting.default_value)
+                )
+            yield Label(get_global_i18n().t("settings.idle_auto_dedup_timeout_help"), classes="setting-description")
+
     def _compose_database_settings(self) -> ComposeResult:
         """组合数据库管理设置"""
         with ScrollableContainer(id="database-settings"):
@@ -1692,6 +1702,18 @@ class SettingsScreen(Screen[Any]):
             self.setting_registry.set_value("idle.auto_dedup_interval_minutes", minutes)
         except Exception as e:
             logger.debug(f"保存静置自动去重间隔失败（可忽略）: {e}")
+        try:
+            timeout_input = self.query_one("#idle-auto-dedup-timeout-input", Input)
+            timeout = int((timeout_input.value or "").strip())
+            timeout_setting = self.setting_registry.get_setting(
+                "idle.auto_dedup_timeout_minutes"
+            )
+            allowed_min = getattr(timeout_setting, "min_value", 0)
+            allowed_max = getattr(timeout_setting, "max_value", 1440) or 1440
+            timeout = min(max(timeout, allowed_min), allowed_max)
+            self.setting_registry.set_value("idle.auto_dedup_timeout_minutes", timeout)
+        except Exception as e:
+            logger.debug(f"保存静置自动去重超时失败（可忽略）: {e}")
 
         # 局域网访问开关（修改后需重启浏览器阅读器服务才生效）
         try:
@@ -1933,7 +1955,7 @@ class SettingsScreen(Screen[Any]):
                 pass
             # 通知用户
             self.notify(
-                get_global_i18n().t("settings.sync_theme_success", default="已同步至：{theme}").format(theme=current),
+                get_global_i18n().t("settings.sync_theme_success", theme=current),
                 severity="information",
             )
         except Exception as e:

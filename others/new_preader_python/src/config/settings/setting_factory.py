@@ -834,6 +834,17 @@ def create_idle_settings() -> SettingSection:
         category="idle"
     ))
 
+    # 静置自动批量去重超时
+    section.add_setting(IntegerSetting(
+        key="idle.auto_dedup_timeout_minutes",
+        default_value=0,
+        display_name="静置自动批量去重超时（分钟，0=不限时）",
+        description="0 表示不限时，完整跑完 4 级检测（与手动去重结果一致）；大于 0 时超时后暂存已完成部分",
+        min_value=0,
+        max_value=1440,
+        category="idle"
+    ))
+
     return section
 
 def create_path_settings() -> SettingSection:

@@ -1662,7 +1662,7 @@ class ReaderScreen(ScreenStyleMixin, Screen[None]):
         except Exception as e:
             logger.error(f"浏览器阅读失败: {e}")
             self.notify(
-                get_global_i18n().t("reader.browser_read_error", default=f"浏览器阅读出错: {e}"),
+                get_global_i18n().t("reader.browser_read_error", error=str(e)),
                 severity="error"
             )
 
@@ -1677,7 +1677,7 @@ class ReaderScreen(ScreenStyleMixin, Screen[None]):
         self._save_settings_to_config()
         self._reload_settings()
         i18n = get_global_i18n()
-        msg = i18n.t("reader.line_spacing_changed", default="行间距已调整为 {value}").format(value=new_value)
+        msg = i18n.t("reader.line_spacing_changed", value=new_value)
         self.notify(msg, severity="information")
 
     def action_decrease_line_spacing(self) -> None:
@@ -1694,7 +1694,7 @@ class ReaderScreen(ScreenStyleMixin, Screen[None]):
         if new_value == 0:
             msg = i18n.t("reader.line_spacing_min", default="行间距已调整为最小值")
         else:
-            msg = i18n.t("reader.line_spacing_changed", default="行间距已调整为 {value}").format(value=new_value)
+            msg = i18n.t("reader.line_spacing_changed", value=new_value)
         self.notify(msg, severity="information")
 
     def action_increase_paragraph_spacing(self) -> None:
@@ -1708,7 +1708,7 @@ class ReaderScreen(ScreenStyleMixin, Screen[None]):
         self._save_settings_to_config()
         self._reload_settings()
         i18n = get_global_i18n()
-        msg = i18n.t("reader.paragraph_spacing_changed", default="段落间距已调整为 {value}").format(value=new_value)
+        msg = i18n.t("reader.paragraph_spacing_changed", value=new_value)
         self.notify(msg, severity="information")
 
     def action_decrease_paragraph_spacing(self) -> None:
@@ -1725,7 +1725,7 @@ class ReaderScreen(ScreenStyleMixin, Screen[None]):
         if new_value == 0:
             msg = i18n.t("reader.paragraph_spacing_min", default="段落间距已达到最小值")
         else:
-            msg = i18n.t("reader.paragraph_spacing_changed", default="段落间距已调整为 {value}").format(value=new_value)
+            msg = i18n.t("reader.paragraph_spacing_changed", value=new_value)
         self.notify(msg, severity="information")
 
     def _save_settings_to_config(self) -> None:

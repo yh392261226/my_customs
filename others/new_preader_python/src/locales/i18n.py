@@ -142,10 +142,13 @@ class I18n:
             try:
                 return translation.format(**kwargs)
             except KeyError as e:
-                logger.error(f"翻译格式化错误，缺少参数: {e}")
+                logger.error(
+                    f"翻译格式化错误，缺少参数: {e} | key={key} "
+                    f"| locale={self.current_locale} | params={sorted(kwargs.keys())}"
+                )
                 return translation
             except Exception as e:
-                logger.error(f"翻译格式化错误: {e}")
+                logger.error(f"翻译格式化错误: {e} | key={key} | locale={self.current_locale}")
                 return translation
         
         return translation

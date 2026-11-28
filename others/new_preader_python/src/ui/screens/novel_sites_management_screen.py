@@ -529,8 +529,8 @@ class NovelSitesManagementScreen(Screen[None]):
             
             # 更新状态显示
             selected_count = len(self.selected_sites)
-            self._update_status(get_global_i18n().t('novel_sites.already_selected', counts=selected_count), "information")
-                
+            self._update_status(get_global_i18n().t('novel_sites.already_selected', count=selected_count), "information")
+
         except Exception:
             # 如果出错，重新渲染整个表格
             self._update_table()
@@ -1161,8 +1161,8 @@ class NovelSitesManagementScreen(Screen[None]):
         
         # 更新状态显示
         selected_count = len(self.selected_sites)
-        self._update_status(get_global_i18n().t('novel_sites.already_selected', counts=selected_count), "information")
-        
+        self._update_status(get_global_i18n().t('novel_sites.already_selected', count=selected_count), "information")
+
         # 确保表格保持焦点
         try:
             table.focus()

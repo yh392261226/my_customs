@@ -381,7 +381,7 @@ class ProxyEditDialog(ModalScreen[Optional[Dict[str, Any]]]):
             logger.error(get_global_i18n().t('proxy_dialog.proxy_error', url=proxy_url))
             return False
         except Exception as e:
-            logger.error(get_global_i18n().t('proxy_dialog.proxy_error', err=e))
+            logger.error(get_global_i18n().t('proxy_dialog.proxy_error', url=str(e)))
             return False
 
     def _show_error(self, message: str) -> None:
