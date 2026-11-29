@@ -476,7 +476,7 @@ class SmartDuplicateDetectorV3:
                 elif phase_name == "Level 1: SimHash检测":
                     phase_groups = self._detect_by_simhash(remaining_fps)
                 elif phase_name == "Level 2: 深度内容检测":
-                    phase_groups = self._detect_by_deep_content(remaining_fps, progress_callback=None)
+                    phase_groups = self._detect_by_deep_content(remaining_fps, progress_callback=progress_callback)
                 else:
                     phase_groups = []
             
@@ -1015,6 +1015,8 @@ class SmartDuplicateDetectorV3:
         size_groups = self._group_by_size_similarity(fingerprints)
         
         all_similar_pairs: Set[Tuple[str, str]] = set()
+        total_size_groups = max(len(size_groups), 1)
+        done_size_groups = 0
         
         for size_group_key, group_fps in size_groups.items():
             # 【V7修复】外层循环：取消时立即退出
@@ -1022,7 +1024,16 @@ class SmartDuplicateDetectorV3:
                 break
                 
             if len(group_fps) < 2:
+                done_size_groups += 1
                 continue
+            
+            # 深度检测阶段进度：仅当检测器显式开启细粒度进度时上报
+            # （自动去重用它显示 60%-90% 区间；手动去重的进度条语义不同，不开启）。
+            if progress_callback and getattr(self, "FINE_GRAINED_PROGRESS", False):
+                try:
+                    progress_callback(done_size_groups, total_size_groups)
+                except Exception:
+                    pass
             
             pairs_to_check = [
                 (group_fps[i], group_fps[j]) 
@@ -1099,6 +1110,8 @@ class SmartDuplicateDetectorV3:
                 except TypeError:
                     executor.shutdown(wait=False)
                 self.unregister_executor(executor)
+            
+            done_size_groups += 1
         
         groups = self._cluster_pairs_into_groups(all_similar_pairs, fingerprints)
         

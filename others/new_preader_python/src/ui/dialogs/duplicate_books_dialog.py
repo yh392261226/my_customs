@@ -815,8 +815,16 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
 
             group = self.duplicate_groups[self.current_group_index]
             recommended_paths = {book.path for book in group.recommended_to_delete}
+            keep_paths = {book.path for book in group.recommended_to_keep}
+
+            # 先把当前组「推荐保留」但已被选中的项去掉，避免误删保留书
+            for path in keep_paths:
+                self._unselect_book(path)
 
             if not recommended_paths:
+                # 即使没有推荐删除项，也已取消推荐保留项，需刷新显示
+                self._display_duplicate_group(self.current_group_index)
+                self._update_status()
                 self.notify(
                     get_global_i18n().t("duplicate_books.select_recommended_current_group_none"),
                     severity="information",
@@ -991,9 +999,9 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
     @on(Button.Pressed, "#select-recommended-btn")
     def on_select_recommended_pressed(self) -> None:
         """选择推荐按钮按下时的回调"""
-        # 清除所有选择
+        # 清除所有选择（包含已选中的推荐保留项），再只选中推荐删除的书
         self.selected_books.clear()
-        
+
         # 选择所有推荐的删除书籍（跳过组的书不加入）
         for group in self.duplicate_groups:
             for book in group.recommended_to_delete:
@@ -1001,6 +1009,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
 
         # 重新加载当前组显示
         self._display_duplicate_group(self.current_group_index)
+        self._update_status()
     
     @on(Button.Pressed, "#deselect-all-btn")
     def on_deselect_all_pressed(self) -> None:

@@ -43,6 +43,7 @@ class IdleAutoDedupManager:
         self.app = app
         self._lock = threading.Lock()
         self._last_activity = time.monotonic()
+        self._browser_busy_until = 0.0
         self._dedup_active = False
         self._dedup_lock: Optional[NonBlockingFileLock] = None
         self._timer = None
@@ -85,9 +86,12 @@ class IdleAutoDedupManager:
     # 外部活动通知
     # ------------------------------------------------------------------
     def notify_activity(self, source: str = "tui") -> None:
-        """记录一次 Python 端人为操作，重新计算静置时间。"""
+        """记录一次操作，重新计算静置时间。"""
         with self._lock:
             self._last_activity = time.monotonic()
+            if source == "browser_reader":
+                # 浏览器解析书籍很重，给自动去重设一个更长的让出窗口
+                self._browser_busy_until = time.monotonic() + 8.0
 
     # ------------------------------------------------------------------
     # 配置
@@ -256,6 +260,8 @@ class IdleAutoDedupManager:
                 # 都不会打断本任务，本任务也不会改动其它操作使用的状态。
                 # 完整执行 V3 的全部 4 级检测（哈希 / SimHash / 深度内容 / 文件名），
                 # 与手动「批量去重」结果一致。
+                owner = self
+
                 class _IdleDedupDetector(SmartDuplicateDetectorV3):
                     _cancelled = False
                     _active_executors = []
@@ -264,8 +270,32 @@ class IdleAutoDedupManager:
                     _content_cache = {}
                     _fingerprint_cache = {}
                     _cache_lock = threading.Lock()
-                    # 后台执行期间限制并发，避免拖慢用户正在进行的操作
                     MAX_WORKERS = 2
+                    # 开启深度检测阶段的细粒度进度上报
+                    FINE_GRAINED_PROGRESS = True
+                    # 用户操作时暂停多久再检查（秒）；离开操作后恢复全速
+                    USER_ACTIVE_WINDOW = 2.0
+                    USER_ACTIVE_SLEEP = 0.15
+
+                    @classmethod
+                    def is_cancelled(cls) -> bool:
+                        # 用户正在操作终端时让出 CPU/磁盘：检测器的指纹计算、
+                        # 深度比对等重循环都会调用 is_cancelled()，在此短暂 sleep
+                        # 即可整体降速。只在后台子类里做，不影响手动去重。
+                        try:
+                            now = time.monotonic()
+                            with owner._lock:
+                                last = owner._last_activity
+                                browser_busy = now < owner._browser_busy_until
+                            idle = now - last
+                            if browser_busy:
+                                # 浏览器正在解析书籍：更长时间让出 CPU/磁盘
+                                time.sleep(0.5)
+                            elif idle < cls.USER_ACTIVE_WINDOW:
+                                time.sleep(cls.USER_ACTIVE_SLEEP)
+                        except Exception:
+                            pass
+                        return super().is_cancelled()
 
                 detector = _IdleDedupDetector()
                 timed_out = threading.Event()
@@ -286,9 +316,54 @@ class IdleAutoDedupManager:
                 else:
                     logger.info("静置自动去重未设置超时，将完整执行全部 4 级检测")
 
+                # 进度日志：指纹阶段回调是 (completed//10, 书籍数)，
+                # 阶段边界回调是 (百分比, 100)，统一折算到整体百分比。
                 started = time.monotonic()
+                progress_state = {"last_pct": -1, "last_log": 0.0}
+
+                def progress_callback(current: int, total: int) -> None:
+                    try:
+                        if total == len(books):
+                            # 指纹阶段占整体 0-10%：completed = current*10
+                            completed = min(current * 10, len(books))
+                            pct = int(completed / max(len(books), 1) * 10)
+                            detail = f"指纹提取 {completed}/{len(books)} 本"
+                        elif total == 100:
+                            # 阶段边界：current 就是整体百分比
+                            pct = int(current)
+                            detail = ""
+                        else:
+                            # 深度检测阶段：按已处理的大小分组数映射到 60%-90%
+                            pct = 60 + int(current / max(total, 1) * 30)
+                            detail = f"深度比对 {current}/{total} 组"
+                        pct = max(0, min(100, pct))
+
+                        now = time.monotonic()
+                        # 每提升 5% 或每 60 秒记录一次，避免刷屏
+                        if pct - progress_state["last_pct"] < 5 and now - progress_state["last_log"] < 60:
+                            return
+                        progress_state["last_pct"] = pct
+                        progress_state["last_log"] = now
+
+                        elapsed = now - started
+                        eta = ""
+                        if pct > 0 and pct < 100:
+                            remain = elapsed * (100 - pct) / pct
+                            # 各阶段耗时差异大（深度比对占 30% 进度却最慢），
+                            # 线性外推只作粗略参考
+                            eta = f", 粗略预计剩余 {remain / 60:.1f} 分钟"
+                        logger.info(
+                            f"静置自动去重进度: {pct}%"
+                            f"{'（' + detail + '）' if detail else ''}"
+                            f", 已用 {elapsed / 60:.1f} 分钟{eta}"
+                        )
+                    except Exception:
+                        pass
+
                 try:
-                    groups = detector._find_duplicates_impl(books) or []
+                    groups = detector._find_duplicates_impl(
+                        books, progress_callback=progress_callback
+                    ) or []
                 finally:
                     if timeout_timer is not None:
                         timeout_timer.cancel()
@@ -322,6 +397,30 @@ class IdleAutoDedupManager:
 
                 if dedup_staging.save_staging(snapshot):
                     logger.info(f"静置自动去重结果已暂存: {len(groups)} 组")
+                    # 通知已打开的批量操作页面刷新「继续上次去重」按钮，
+                    # 用户无需退出/重进系统。
+                    def refresh_ui() -> None:
+                        try:
+                            from src.ui.dialogs.batch_ops_dialog import BatchOpsDialog
+                            from src.locales.i18n_manager import get_global_i18n
+                            t = get_global_i18n().t
+                            for screen in self.app.screen_stack:
+                                if isinstance(screen, BatchOpsDialog):
+                                    summary = screen._refresh_resume_buttons()
+                                    if summary:
+                                        screen.notify(
+                                            t("duplicate_books.staging_hint",
+                                              count=summary["count"],
+                                              saved_at=summary["saved_at"]),
+                                            timeout=6,
+                                        )
+                        except Exception as e:
+                            logger.debug(f"刷新批量操作页面暂存按钮失败（可忽略）: {e}")
+
+                    try:
+                        self.app.call_from_thread(refresh_ui)
+                    except Exception as e:
+                        logger.debug(f"通知自动去重完成失败（可忽略）: {e}")
                 else:
                     logger.error("静置自动去重结果暂存失败")
             except Exception as e:
@@ -347,6 +446,25 @@ def get_idle_auto_dedup_manager(app) -> IdleAutoDedupManager:
         manager = IdleAutoDedupManager(app)
         setattr(app, "_idle_auto_dedup_manager", manager)
     return manager
+
+
+def notify_browser_reader_activity(active: bool = True) -> None:
+    """浏览器阅读器打开书籍开始/结束时通知后台去重让出 CPU/磁盘。
+
+    浏览器请求不经过 Textual 的 on_event，不会触发终端的用户活动通知，
+    因此这里显式通知所有存活的 App 实例。
+    """
+    with _ACTIVE_MANAGERS_LOCK:
+        managers = tuple(_ACTIVE_MANAGERS)
+    for manager in managers:
+        try:
+            if active:
+                manager.notify_activity("browser_reader")
+            else:
+                with manager._lock:
+                    manager._browser_busy_until = 0.0
+        except Exception:
+            pass
 
 
 def is_idle_auto_dedup_running(app=None) -> bool:
