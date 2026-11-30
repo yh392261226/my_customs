@@ -845,6 +845,17 @@ def create_idle_settings() -> SettingSection:
         category="idle"
     ))
 
+    # 静置自动批量去重冷却期（天）：避免短时间内反复执行高消耗操作
+    section.add_setting(IntegerSetting(
+        key="idle.auto_dedup_cooldown_days",
+        default_value=5,
+        display_name="静置自动去重冷却期（天，0=不限制）",
+        description="上次自动去重完成后 X 天内不再自动执行，避免连续误用耗费资源；0 表示不限制",
+        min_value=0,
+        max_value=365,
+        category="idle"
+    ))
+
     return section
 
 def create_path_settings() -> SettingSection:

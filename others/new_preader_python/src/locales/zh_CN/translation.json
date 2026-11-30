@@ -2172,6 +2172,8 @@
     "idle_auto_dedup_help": "静置超过该分钟数后自动执行批量去重；范围为 1-1440 分钟。自动去重与手动去重使用相同的 4 级检测，结果一致；已有人工处理进度的暂存不会被覆盖。",
     "idle_auto_dedup_timeout_minutes": "静置自动批量去重超时（分钟，0=不限时）",
     "idle_auto_dedup_timeout_help": "0 表示不限时，完整跑完 4 级检测后才暂存结果（与手动去重一致）；大于 0 时超时后暂存已完成部分。海量书籍完整检测可能需要 2 小时以上。",
+    "idle_auto_dedup_cooldown_days": "静置自动去重冷却期（天，0=不限制）",
+    "idle_auto_dedup_cooldown_help": "上次自动去重完成后 X 天内不再自动执行，避免连续误用反复消耗资源；0 表示不限制。该时间跨系统重启、多实例共享。",
     "invalid_font_size": "无效的字体大小",
     "library_desc": "默认书籍存储目录",
     "library_updated": "书籍库路径已更新",

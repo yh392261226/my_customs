@@ -921,6 +921,16 @@ class SettingsScreen(Screen[Any]):
                 )
             yield Label(get_global_i18n().t("settings.idle_auto_dedup_help"), classes="setting-description")
 
+            cooldown_setting = self.setting_registry.get_setting("idle.auto_dedup_cooldown_days")
+            yield Label(get_global_i18n().t("settings.idle_auto_dedup_cooldown_days"), classes="setting-label")
+            if cooldown_setting:
+                yield Input(
+                    value=str(cooldown_setting.value),
+                    id="idle-auto-dedup-cooldown-input",
+                    placeholder=str(cooldown_setting.default_value)
+                )
+            yield Label(get_global_i18n().t("settings.idle_auto_dedup_cooldown_help"), classes="setting-description")
+
             timeout_setting = self.setting_registry.get_setting("idle.auto_dedup_timeout_minutes")
             yield Label(get_global_i18n().t("settings.idle_auto_dedup_timeout_minutes"), classes="setting-label")
             if timeout_setting:
@@ -1714,6 +1724,18 @@ class SettingsScreen(Screen[Any]):
             self.setting_registry.set_value("idle.auto_dedup_timeout_minutes", timeout)
         except Exception as e:
             logger.debug(f"保存静置自动去重超时失败（可忽略）: {e}")
+        try:
+            cooldown_input = self.query_one("#idle-auto-dedup-cooldown-input", Input)
+            cooldown = int((cooldown_input.value or "").strip())
+            cooldown_setting = self.setting_registry.get_setting(
+                "idle.auto_dedup_cooldown_days"
+            )
+            allowed_min = getattr(cooldown_setting, "min_value", 0)
+            allowed_max = getattr(cooldown_setting, "max_value", 365) or 365
+            cooldown = min(max(cooldown, allowed_min), allowed_max)
+            self.setting_registry.set_value("idle.auto_dedup_cooldown_days", cooldown)
+        except Exception as e:
+            logger.debug(f"保存静置自动去重冷却期失败（可忽略）: {e}")
 
         # 局域网访问开关（修改后需重启浏览器阅读器服务才生效）
         try:

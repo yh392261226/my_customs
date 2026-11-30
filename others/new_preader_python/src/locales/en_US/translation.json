@@ -2172,6 +2172,8 @@
     "idle_auto_dedup_help": "Run batch deduplication after the system stays idle for this many minutes. Range: 1-1440 minutes. Auto dedup runs the same 4-level detection as manual dedup, producing identical results. Staging with manual progress is never overwritten.",
     "idle_auto_dedup_timeout_minutes": "Idle auto dedup timeout (minutes, 0=unlimited)",
     "idle_auto_dedup_timeout_help": "0 means unlimited: all 4 detection levels finish before staging (identical to manual dedup). A value above 0 stages partial results on timeout. Full detection on large libraries may take over 2 hours.",
+    "idle_auto_dedup_cooldown_days": "Idle auto dedup cooldown (days, 0=unlimited)",
+    "idle_auto_dedup_cooldown_help": "Skip automatic dedup for X days after the last completed run, preventing repeated resource-heavy runs. 0 means no limit. Shared across app restarts and multiple instances.",
     "invalid_font_size": "Invalid font size",
     "library_desc": "Default book storage directory",
     "library_updated": "Library path updated",

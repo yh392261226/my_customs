@@ -111,6 +111,7 @@ DEFAULT_CONFIG = {
         "auto_dedup_enabled": False,  # 系统静置达到间隔后是否自动执行批量去重（后台、无弹窗、结果暂存）
         "auto_dedup_interval_minutes": 30,  # 静置自动批量去重间隔（分钟）
         "auto_dedup_timeout_minutes": 0,  # 静置自动去重最长执行时间（0=不限时，跑完为止，与手动去重结果一致）
+        "auto_dedup_cooldown_days": 5,  # 自动去重冷却期（天）：上次完成后 X 天内不重复执行，0=不限制
     },
 
     # 快捷键设置

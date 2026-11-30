@@ -129,7 +129,15 @@ class IdleAutoDedupManager:
         except (TypeError, ValueError):
             timeout = int(_DEFAULTS.get("auto_dedup_timeout_minutes", 0))
         timeout = max(0, timeout)
-        self._config_cache = (enabled, minutes, timeout)
+        try:
+            cooldown_days = int(idle_cfg.get(
+                "auto_dedup_cooldown_days",
+                _DEFAULTS.get("auto_dedup_cooldown_days", 5),
+            ))
+        except (TypeError, ValueError):
+            cooldown_days = int(_DEFAULTS.get("auto_dedup_cooldown_days", 5))
+        cooldown_days = max(0, cooldown_days)
+        self._config_cache = (enabled, minutes, timeout, cooldown_days)
         self._config_cached_at = now
         return self._config_cache
 
@@ -149,6 +157,37 @@ class IdleAutoDedupManager:
             self._release_dedup_lock()
             self._dedup_lock = NonBlockingFileLock(path)
         return self._dedup_lock
+
+    def _get_last_run_marker_path(self) -> str:
+        """上次自动去重完成时间的标记文件（跨实例、跨重启共享）。"""
+        cfg = self._get_config()
+        config_dir = (cfg.get("paths", {}) or {}).get(
+            "config_dir",
+            DEFAULT_CONFIG.get("paths", {}).get("config_dir", "~/.config/new_preader"),
+        )
+        return os.path.abspath(os.path.expanduser(
+            os.path.join(str(config_dir), "idle_auto_dedup_last_run.txt")
+        ))
+
+    def _get_last_run_ts(self) -> Optional[float]:
+        """读取上次自动去重完成的 Unix 时间戳；无记录/损坏返回 None。"""
+        try:
+            with open(self._get_last_run_marker_path(), "r", encoding="utf-8") as f:
+                return float(f.read().strip())
+        except (FileNotFoundError, ValueError, OSError):
+            return None
+
+    def _mark_last_run(self) -> None:
+        """记录本次自动去重完成时间（原子写入）。"""
+        try:
+            path = self._get_last_run_marker_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(str(time.time()))
+            os.replace(tmp, path)
+        except Exception as e:
+            logger.debug(f"记录自动去重完成时间失败（可忽略）: {e}")
 
     def _release_dedup_lock(self) -> None:
         lock, self._dedup_lock = self._dedup_lock, None
@@ -172,12 +211,16 @@ class IdleAutoDedupManager:
             return self._dedup_active
 
     def _finish(self) -> None:
-        """一次自动去重结束：释放锁并从完成时刻重新计时。"""
+        """一次自动去重结束：释放锁、记录完成时间（供冷却期使用）并从完成时刻重新计时。"""
         logger.info("静置自动批量去重结束，释放跨实例锁")
         with self._lock:
+            was_active = self._dedup_active
             self._dedup_active = False
             self._last_activity = time.monotonic()
         self._release_dedup_lock()
+        if was_active:
+            # 只有真正执行过（占用过资源）才写入标记，供跨实例冷却期共享
+            self._mark_last_run()
 
     # ------------------------------------------------------------------
     # 定时检测
@@ -187,7 +230,7 @@ class IdleAutoDedupManager:
         if not self._started:
             return
         try:
-            enabled, minutes, timeout = self._read_config()
+            enabled, minutes, timeout, cooldown_days = self._read_config()
             now = time.monotonic()
 
             # 开关关闭时持续推进静置起点，避免用户稍后开启时立刻触发历史静置。
@@ -210,6 +253,21 @@ class IdleAutoDedupManager:
 
             if elapsed < minutes * 60:
                 return
+
+            # 冷却期：距上次自动去重完成不足 X 天时跳过，避免连续误用耗费资源。
+            # 只在即将触发时才读标记文件，不会在每次 tick 都做文件 IO。
+            if cooldown_days > 0:
+                last_ts = self._get_last_run_ts()
+                if last_ts is not None:
+                    elapsed_days = (time.time() - last_ts) / 86400.0
+                    if elapsed_days < cooldown_days:
+                        logger.info(
+                            f"静置自动去重处于冷却期：距上次完成仅 {elapsed_days:.2f} 天"
+                            f"（设定 {cooldown_days} 天），跳过本次"
+                        )
+                        with self._lock:
+                            self._last_activity = now
+                        return
 
             # 非阻塞抢占锁；抢不到说明别的实例已在执行，本实例等待下一轮。
             if not self._acquire_dedup_lock():
