@@ -168,7 +168,10 @@ class BookshelfScreen(Screen[None]):
         self._search_author = "all"
         # 数据完整性 / 阅读状态等高级筛选条件（无作者、无标签、无文件…）
         self._library_filter: Optional[LibraryFilter] = None
-        
+        # 相似书名分组：当前阈值与结果缓存（键 = 书库签名 + 阈值）
+        self._similar_threshold: float = 0.6
+        self._similar_groups_cache: Dict[tuple, List[Any]] = {}
+
         # 搜索历史（存储最近10个搜索关键词）
         self._search_history: List[str] = []
         self._max_search_history = 10
@@ -279,6 +282,7 @@ class BookshelfScreen(Screen[None]):
                             classes="bookshelf-source-select"
                         ),
                         Button(get_global_i18n().t("library_filter.button"), id="filter-btn", classes="btn bookshelf-search-btn"),
+                        Button(get_global_i18n().t("similar_books.button"), id="similar-books-btn", classes="btn bookshelf-search-btn"),
                         id="bookshelf-search-bar",
                         classes="bookshelf-search-bar"
                     ),
@@ -721,7 +725,6 @@ class BookshelfScreen(Screen[None]):
                     normalize_match_text(actual_search_author)
                     if actual_search_author != "all" else ""
                 )
-                
                 for i, book in enumerate(all_books):
                     # 更新筛选进度
                     if i % 10 == 0:  # 每10本书更新一次进度
@@ -1237,6 +1240,8 @@ class BookshelfScreen(Screen[None]):
             self._show_recycle_bin()
         elif event.button.id == "filter-btn":
             self._show_library_filter()
+        elif event.button.id == "similar-books-btn":
+            self._show_similar_books()
         elif event.button.id == "refresh-btn":
             if getattr(self.app, "has_permission", lambda k: True)("bookshelf.read"):
                 self._refresh_bookshelf()
@@ -3034,6 +3039,101 @@ class BookshelfScreen(Screen[None]):
             LibraryFilterDialog(self.theme_manager, self._library_filter), on_close
         )
 
+    @staticmethod
+    def _library_signature(all_books: List[Any]) -> str:
+        """根据书库内容生成签名，书籍增删或改名后签名自动变化。"""
+        import hashlib
+        digest = hashlib.blake2b(digest_size=16)
+        for book in all_books:
+            digest.update(str(getattr(book, "path", "") or "").encode("utf-8", "ignore"))
+            digest.update(b"\0")
+            digest.update(str(getattr(book, "title", "") or "").encode("utf-8", "ignore"))
+            digest.update(b"\n")
+        return digest.hexdigest()
+
+    def _compute_similar_groups(self, threshold: float,
+                                all_books: List[Any]) -> List[Any]:
+        """计算（或复用缓存的）相似书名分组，同步函数，供后台线程调用。"""
+        from src.core.similar_books_grouper import find_similar_book_groups
+
+        self._similar_threshold = threshold
+        cache_key = (self._library_signature(all_books), round(threshold, 2))
+        cached = self._similar_groups_cache.get(cache_key)
+        if cached is not None:
+            self.logger.debug(f"相似书名分组缓存命中: {len(cached)} 组")
+            return cached
+        groups = find_similar_book_groups(all_books, threshold)
+        if len(self._similar_groups_cache) >= 6:
+            self._similar_groups_cache.clear()
+        self._similar_groups_cache[cache_key] = groups
+        self.logger.info(
+            f"相似书名分组完成: 阈值 {threshold:.0%}, {len(groups)} 组（缓存未命中）"
+        )
+        return groups
+
+    def _push_similar_dialog(self, groups: List[Any], threshold: float,
+                             all_books: List[Any]) -> None:
+        """打开相似分组弹窗，并把重新分组回调交给弹窗。"""
+        from src.ui.dialogs.duplicate_books_dialog import DuplicateBooksDialog
+
+        def regroup(new_threshold: float) -> List[Any]:
+            return self._compute_similar_groups(new_threshold, all_books)
+
+        def on_group_close(result: Optional[Dict[str, Any]]) -> None:
+            if result and result.get("refresh"):
+                self._similar_groups_cache.clear()
+                self._invalidate_books_cache()
+                self._refresh_bookshelf()
+
+        self.app.push_screen(
+            DuplicateBooksDialog(
+                self.theme_manager, groups, mode="similar",
+                regroup_callback=regroup, current_threshold=threshold,
+            ),
+            on_group_close,
+        )
+
+    def _show_similar_books(self) -> None:
+        """打开相似书名分组：命中缓存直接打开，否则后台扫描全部书籍。"""
+        import asyncio
+
+        t = get_global_i18n().t
+        all_books = list(self.bookshelf.books.values())
+        threshold = self._similar_threshold
+        cache_key = (self._library_signature(all_books), round(threshold, 2))
+        cached = self._similar_groups_cache.get(cache_key)
+        if cached is not None:
+            self.logger.debug("相似书名分组缓存命中，直接打开")
+            self.notify(t("similar_books.cache_hit"), timeout=2)
+            self._push_similar_dialog(cached, threshold, all_books)
+            return
+
+        self._show_loading_animation(t("similar_books.computing"), progress=30)
+
+        async def worker() -> None:
+            try:
+                groups = await asyncio.to_thread(
+                    self._compute_similar_groups, threshold, all_books
+                )
+            except Exception as exc:
+                self.logger.error(f"相似书名分组失败: {exc}")
+                self.notify(str(exc), severity="error")
+                return
+            if not groups:
+                self.notify(t("similar_books.no_result"), severity="warning")
+                return
+            self.notify(
+                t("similar_books.done", groups_count=len(groups)),
+                severity="information",
+            )
+            self.notify(t("similar_books.notice"), severity="warning", timeout=8)
+            self._push_similar_dialog(groups, threshold, all_books)
+
+        self.app.run_worker(
+            worker(), name="similar-books-worker", exclusive=True,
+            group="similar-books",
+        )
+
     def action_add_book(self) -> None:
         """a键 - 添加书籍"""
         if getattr(self.app, "has_permission", lambda k: True)("bookshelf.add_book"):
@@ -3331,6 +3431,7 @@ class BookshelfScreen(Screen[None]):
     def _invalidate_books_cache(self) -> None:
         """清除书籍缓存并重置搜索参数，强制下次 _load_books 完全重新加载"""
         self._books_cache.clear()
+        self._similar_groups_cache.clear()
         self._last_cache_key = ""
         self._cache_timestamp = 0
         # 重置上次搜索参数，确保 _load_books 不会命中 page_change_only 分支

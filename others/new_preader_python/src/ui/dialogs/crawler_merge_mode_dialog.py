@@ -30,35 +30,14 @@ from src.core.database_manager import DatabaseManager
 from src.utils.logger import get_logger
 from src.utils.merge_staging import has_staging
 from src.utils.string_utils import normalize_match_text
+# 书名清洗统一由 core 工具提供（书库相似度筛选等也复用同一份逻辑）
+from src.utils.book_title_utils import (
+    CHAPTER_PATTERNS,
+    normalize_book_title,
+    remove_chapter_info,
+)
 
 logger = get_logger(__name__)
-
-
-# ─── 章节模式正则（按优先级排序） ───
-CHAPTER_PATTERNS = [
-    # （序-数字）如（序-21）、（序-6）
-    re.compile(r'[（(]\s*序\s*[-–—－]\s*(\d+)\s*[）)]'),
-    # （数字.数字-数字.数字）如（1.1-2.155）— 子章节范围
-    re.compile(r'[（(]\s*(\d+\.\d+)\s*[-–—－]\s*(\d+\.\d+)[^）)]*[）)]'),
-    # （数字-数字+附加内容）如（1-14+番外 欣然篇之迷奸表哥）、（1-47）、(1－28)
-    re.compile(r'[（(]\s*(\d+)\s*[-–—－]\s*(\d+)[^）)]*[）)]'),
-    # （数字）单独
-    re.compile(r'[（(]\s*(\d+)\s*[）)]'),
-    # 第X章 / 第X卷 / 第X节
-    re.compile(r'\s*第\s*[\d一二三四五六七八九十百千万]+\s*[章节卷部篇集回]\s*'),
-    # 第X卷 / 第X部
-    re.compile(r'\s*第\s*[\d一二三四五六七八九十百千万]+\s*[卷部篇集回]\s*'),
-    # 上/中/下/全
-    re.compile(r'\s*[（(]?\s*(?:上|中|下|全|完结|完)\s*[）)]?\s*$'),
-    # 罗马数字 ⅠⅡⅢⅣⅤ
-    re.compile(r'\s*[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]\s*$'),
-    # 末尾空格+数字范围 如 " 3-4"、" 1-46"
-    re.compile(r'\s+\d+\s*[-–—－]\s*\d+\s*$'),
-    # 末尾纯数字或数字范围
-    re.compile(r'\s*[-–—－]?\s*\d+\s*$'),
-    # 末尾空格+数字
-    re.compile(r'\s+\d{1,3}\s*$'),
-]
 
 
 @dataclass
@@ -93,98 +72,6 @@ class BookGroup:
         if len(dates) == 1:
             return dates[0]
         return f"{dates[0]} ~ {dates[-1]}"
-
-
-def normalize_book_title(title: str) -> str:
-    """
-    提取核心书名作为分组键。
-
-    处理流程（按顺序）：
-    1. 剥离章节信息（括号内数字、尾部数字范围、第X章等）
-    2. 去除"作者"及之后的所有内容
-    3. 仅在「句子型标点」处截断主标题（，。？！；：、… 等）
-    4. 破折号「—/－/~」仅在其后为长描述（子标题）时才截断
-    5. 去除包裹符号 《 》 【 】 「 」 [ ]
-    6. 去除尾部省略号
-    7. 去掉连接型符号（- . _ · ~ 空格 等），把复合书名连成整体
-    8. 移除所有剩余特殊字符，只保留中英文和数字
-
-    设计要点（精准化）：
-    连接型符号（短横、点、下划线、间隔号、空格、波浪号）视为书名的一部分，
-    只去掉符号本身、保留文字，而不是在第一个符号处就把书名截断。否则
-    「半缘-陌上花开」「三体.黑暗森林」会被裁成「半缘」「三体」，
-    丢失区分信息，导致大量毫不相关的书被误判为同一本。真正的子标题
-    （如 "……，系统怎么才来"）才在句子型标点处截断。
-
-    示例:
-        我都三十五了，系统怎么才来           →  我都三十五了
-        《我都三十五了，系统怎么才来》3-4    →  我都三十五了
-        【我都三十五了，系统怎么才来】（5-6） →  我都三十五了
-        【半缘-陌上花开】（序-21）作者：修道  →  半缘陌上花开
-        【与老妈的(其他)故事】(1－28)作者:xxx →  与老妈的其他故事
-        【女主播？我的女友！】               →  女主播我的女友
-        【蛆虫之歌】11-19完 译者：sunson -> 蛆虫之歌
-        【蛆虫之歌】(11-19完) 译者：sunson -> 蛆虫之歌
-        【蛆虫之歌】（11-19完） 译者：sunson -> 蛆虫之歌
-    """
-    if not title:
-        return ""
-
-    # 关键：同一本书不同章节可能混用简繁体、英文大小写，先统一为比较键。
-    # 保留分隔结构，后续步骤仍按原有规则剥离作者/章节/标点。
-    result = normalize_match_text(title.strip(), collapse_spaces=False)
-
-    # Step 1: 剥离章节信息
-    result = remove_chapter_info(result)
-
-    # Step 2: 去除"作者"及之后的所有内容
-    for sep in ('译者', '作者', '作', '译'):
-        author_idx = result.find(sep)
-        if author_idx > 0:
-            result = result[:author_idx]
-            break
-
-    # Step 3: 仅在「句子型标点」处截断，只保留主标题。
-    #   连接型符号（- . _ · ~ 空格）不在此截断，避免裁短复合书名。
-    for sep in ('，', ',', '。', '？', '?', '！', '!', '；', ';', '：', ':', '、', '…', '...'):
-        idx = result.find(sep)
-        if idx >= 2:
-            result = result[:idx].strip()
-            break
-
-    # Step 4: 破折号「—/－/~」处截断：仅当其后是「长描述/句子」才截断，
-    #   否则视为复合书名的一部分（去掉符号保留文字）。
-    for sep in ('—', '－', '~', '～'):
-        idx = result.find(sep)
-        if idx < 2:
-            continue
-        before = result[:idx].rstrip()
-        after = result[idx + 1:].lstrip()
-        # 跳过数字范围（如 "1-46"、"3-4" 已在章节剥离中处理）
-        if before and after and before[-1].isdigit() and after[0].isdigit():
-            continue
-        # 其后为长尾（明显是子标题/描述）才截断，否则保留
-        if len(after) >= max(4, len(before)):
-            result = before.strip()
-            break
-
-    # Step 5: 去除包裹符号
-    for ch in ('【', '】', '《', '》', '「', '」', '[', ']', '（', '）', '(', ')'):
-        result = result.replace(ch, '')
-
-    # Step 6: 去除尾部省略号/句号
-    result = result.rstrip('·…。.~～ ')
-
-    # Step 7: 去掉连接型符号（保留中英文与数字），把复合书名连成整体
-    result = re.sub(r'[\s.\-_·~～,，]+', '', result)
-
-    # Step 8: 移除所有剩余特殊字符，只保留中英文和数字
-    result = re.sub(
-        r'[^\u4e00-\u9fff\u3400-\u4dbf\U00020000-\U0002a6dfa-zA-Z\d]',
-        '', result,
-    )
-
-    return result.strip()
 
 
 # 仅允许作为「同名异本」后缀出现的字符（版次/卷册/上下中/续/外传等），
@@ -328,34 +215,6 @@ def _segment_books_match(candidate_title: str, seed_segments: List[str]) -> bool
     t = remove_chapter_info(t)
     cand = _strip_punct(t)
     return all(seg in cand for seg in seed_segments)
-
-
-def remove_chapter_info(title: str) -> str:
-    """
-    移除章节信息，用于判断两本书是否为同一本书的不同章节。
-
-    去除括号中的数字、第X章、上中下等章节标记。
-    """
-    if not title:
-        return ""
-
-    result = normalize_match_text(title.strip(), collapse_spaces=False)
-
-    # 反复应用直到稳定：某些组合（如「第二卷 32-36」）需先剥离卷标，
-    # 内部的数字范围（32-36）才暴露出来被后续规则命中；单次扫描会残留数字。
-    prev = None
-    for _ in range(6):
-        for pattern in CHAPTER_PATTERNS:
-            result = pattern.sub('', result).strip()
-        if result == prev:
-            break
-        prev = result
-
-    # 清理多余空白和标点
-    result = re.sub(r'\s+', ' ', result).strip()
-    result = result.rstrip('。-—（）()[]{}\u3010\u3011')
-
-    return result
 
 
 def _same_book_keys(k1: str, k2: str) -> bool:

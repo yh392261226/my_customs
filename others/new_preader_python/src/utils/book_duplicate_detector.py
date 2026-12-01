@@ -20,6 +20,7 @@ class DuplicateType(Enum):
     CONTENT_SIMILAR = "内容相似"
     HASH_IDENTICAL = "哈希值相同"
     CONTENT_SUBSET = "内容子集"
+    TITLE_SIMILAR = "书名相似"
 
 @dataclass
 class DuplicateGroup:

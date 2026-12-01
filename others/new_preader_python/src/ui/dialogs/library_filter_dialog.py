@@ -54,7 +54,6 @@ STATUS_OPTIONS: List[tuple] = [
     ("finished", "finished"),
 ]
 
-
 class LibraryFilterDialog(ModalScreen[Optional[Dict[str, Any]]]):
     """多条件组合筛选（同组内单选，跨组 AND 并行）。"""
 

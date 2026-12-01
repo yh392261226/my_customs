@@ -735,7 +735,7 @@
     "copy_id": "Copy IDs",
     "copy_title": "Copy Title",
     "crawl_stopped": "Crawl stopped",
-    "crawl_time": "Crawl Time",
+    "crawl_time": "Crawled",
     "current_page": "Current Page",
     "db_path": "Database Path",
     "debug_mode": "Debug Mode",
@@ -912,7 +912,6 @@
     "site_not_found": "Site not found",
     "site_url": "Site URL",
     "size": "Size",
-    "crawl_time": "Crawled",
     "skip": "Skip",
     "skip_group": "Skip This Group",
     "sort": "Sort",
@@ -2581,5 +2580,24 @@
     "title": "Welcome",
     "title_main": "📚 NewP Reader",
     "welcome_message": "Welcome to NewReader"
+  },
+  "similar_books": {
+    "button": "Similar",
+    "title": "Similar Book Titles",
+    "description": "Found {groups_count} groups with title similarity ≥ {threshold}%, {selected_count} books selected.",
+    "type_title_similar": "Title similarity ≥ {similarity}",
+    "computing": "Analyzing title similarity of all books…",
+    "no_result": "No groups with title similarity ≥ 60% found",
+    "done": "Similar title grouping done: {groups_count} groups",
+    "notice": "Note: groups only mean similar titles, not necessarily duplicates. Please verify before deleting.",
+    "threshold_label": "Similarity",
+    "threshold_hint": "50–95",
+    "threshold_unit": "%",
+    "regroup": "Regroup",
+    "regrouping": "Working",
+    "regroup_computing": "Regrouping with the new threshold…",
+    "regroup_done": "Regrouped at {threshold}%: {groups_count} groups",
+    "invalid_threshold": "Threshold must be between 50 and 95",
+    "cache_hit": "Using cached groups"
   }
 }

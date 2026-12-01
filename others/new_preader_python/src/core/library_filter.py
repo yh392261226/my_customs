@@ -13,7 +13,7 @@ import os
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from src.utils.string_utils import normalize_match_text
+from src.utils.string_utils import StringUtils, normalize_match_text
 
 UNKNOWN_AUTHORS = {"", "未知作者", "unknown", "unknown author", "none", "null"}
 _UNKNOWN_AUTHORS_NORM = {normalize_match_text(a) for a in UNKNOWN_AUTHORS}
@@ -281,7 +281,8 @@ def filter_books(books: Iterable[Any], condition: Optional[LibraryFilter],
     """按条件过滤书籍列表（供书库 / 批量操作 / API 复用）。"""
     if condition is None or condition.is_empty():
         return list(books)
+    book_list = list(books)
     return [
-        book for book in books
+        book for book in book_list
         if matches_book(book, condition, reading_info_getter)
     ]

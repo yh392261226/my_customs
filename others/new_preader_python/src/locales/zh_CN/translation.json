@@ -912,7 +912,6 @@
     "site_not_found": "未找到站点",
     "site_url": "网站网址",
     "size": "大小",
-    "crawl_time": "爬取时间",
     "skip": "跳过",
     "skip_group": "跳过此组",
     "sort": "排序",
@@ -2581,5 +2580,24 @@
     "title": "欢迎",
     "title_main": "📚 NewP Reader",
     "welcome_message": "欢迎使用 NewReader"
+  },
+  "similar_books": {
+    "button": "相似",
+    "title": "相似书名分组",
+    "description": "共找到 {groups_count} 组书名相似 ≥ {threshold}% 的分组，已选择 {selected_count} 本。",
+    "type_title_similar": "书名相似 ≥ {similarity}",
+    "computing": "正在分析所有书籍的书名相似度…",
+    "no_result": "没有找到相似度 ≥ 60% 的书籍分组",
+    "done": "相似书名分组完成：{groups_count} 组",
+    "notice": "提示：分组仅代表书名相近，不一定是重复书籍；删除前请逐本确认。",
+    "threshold_label": "相似度阈值",
+    "threshold_hint": "可填 50–95",
+    "threshold_unit": "%",
+    "regroup": "重新分组",
+    "regrouping": "计算中",
+    "regroup_computing": "正在按新阈值重新分组…",
+    "regroup_done": "按 {threshold}% 重新分组完成：{groups_count} 组",
+    "invalid_threshold": "阈值需在 50–95 之间",
+    "cache_hit": "使用已缓存的分组结果"
   }
 }

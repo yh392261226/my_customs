@@ -4,11 +4,11 @@
 
 import os
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import Callable, List, Dict, Any, Optional
 from textual.screen import ModalScreen
 from textual.app import ComposeResult
 from textual.containers import Container, Vertical, Horizontal
-from textual.widgets import Header, Footer, Button, Label, DataTable
+from textual.widgets import Header, Footer, Button, Label, DataTable, Input
 from textual import on
 
 from src.locales.i18n_manager import get_global_i18n
@@ -48,7 +48,10 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
     
     def __init__(self, theme_manager: ThemeManager, duplicate_groups: List[DuplicateGroup],
                  current_batch: int = 0, total_batches: int = 1, processing_remaining: bool = False,
-                 elapsed_seconds: float = None, staging_state: Optional[Dict[str, Any]] = None):
+                 elapsed_seconds: float = None, staging_state: Optional[Dict[str, Any]] = None,
+                 mode: str = "duplicate",
+                 regroup_callback: Optional[Callable[[float], List[DuplicateGroup]]] = None,
+                 current_threshold: float = 0.6):
         """
         初始化重复书籍对话框
 
@@ -60,10 +63,18 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             processing_remaining: 是否还有剩余批次需要处理
             elapsed_seconds: 对比/检测耗时（秒），为 None 时表示未知
             staging_state: 从去重暂存恢复出来的进度（存在时自动恢复到上次位置）
+            mode: "duplicate"（内容去重）或 "similar"（相似书名分组）
+            regroup_callback: 相似模式下按新阈值重新分组的同步函数，由调用方提供；
+                弹窗内部放到后台线程执行，不直接依赖书籍数据源
+            current_threshold: 相似模式当前使用的相似度阈值（0-1）
         """
         super().__init__()
         self.theme_manager = theme_manager
+        self.mode = mode
         self.duplicate_groups = duplicate_groups
+        self.current_threshold = current_threshold
+        self._regroup_callback = regroup_callback
+        self._regrouping = False
         self.selected_books: set[str] = set()  # 选中的书籍路径
         self.recommended_selected_books: set[str] = set()  # 推荐选中的书籍路径
         self.skipped_groups: set[frozenset] = set()  # 已跳过组的稳定标识（组内书籍路径集合），避免列表重排导致索引失效
@@ -87,7 +98,8 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         # 其余组需要用户主动查看并用 D / 「选中推荐」确认。
         self.selected_books = set()
         self._viewed_groups: set[frozenset] = set()
-        if duplicate_groups:
+        # 相似书名分组不预设推荐删除，避免把「相似」误当成「重复」而误删
+        if duplicate_groups and self.mode != "similar":
             for book in duplicate_groups[0].recommended_to_delete:
                 self._select_book(book.path)
             self._viewed_groups.add(self._group_key(duplicate_groups[0]))
@@ -104,26 +116,57 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
 
     def compose(self) -> ComposeResult:
         """组合对话框界面"""
+        t = get_global_i18n().t
+        is_similar = self.mode == "similar"
+        title_key = "similar_books.title" if is_similar else "duplicate_books.title"
+        desc_key = "similar_books.description" if is_similar else "duplicate_books.description"
+        desc_args = {
+            "groups_count": len(self.duplicate_groups),
+            "selected_count": len(self.selected_books),
+            "threshold": int(self.current_threshold * 100),
+        }
+
+        # 阈值调整行只在「相似模式 + 调用方提供重算回调」时出现
+        threshold_row: List[Any] = []
+        if is_similar and self._regroup_callback:
+            threshold_row = [
+                Horizontal(
+                    Label(t("similar_books.threshold_label")),
+                    Input(
+                        value=str(int(self.current_threshold * 100)),
+                        id="similar-threshold-input",
+                        placeholder="60",
+                    ),
+                    Label(t("similar_books.threshold_unit")),
+                    Button(t("similar_books.regroup"), id="regroup-btn", variant="primary"),
+                    Label(t("similar_books.threshold_hint"), id="similar-threshold-hint"),
+                    id="similar-threshold-row",
+                )
+            ]
+
+        # 相似模式不显示空的「对比耗时」行，把高度让给书籍表格
+        elapsed_row: List[Any] = []
+        if not is_similar:
+            elapsed_row = [Label("", id="duplicate-elapsed-info")]
+
         yield Header()
         yield Container(
             Vertical(
                 # 标题和说明
-                Label(get_global_i18n().t("duplicate_books.title")),
+                Label(t(title_key)),
                 Label(
-                    get_global_i18n().t(
-                        "duplicate_books.description", 
-                        groups_count=len(self.duplicate_groups),
-                        selected_count=len(self.selected_books)
-                    ),
+                    t(desc_key, **desc_args),
                     id="duplicate-books-description"
                 ),
-                
+
+                *threshold_row,
+
                 # 重复组信息
                 Label("", id="duplicate-group-info"),
 
-                # 对比耗时信息
-                Label("", id="duplicate-elapsed-info"),
-                
+                # 对比耗时信息（相似模式没有这项数据，不渲染以留更多高度给表格）
+                *elapsed_row,
+
                 # 书籍对比表格
                 DataTable(id="duplicate-books-table"),
                 
@@ -136,15 +179,15 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                     Button(get_global_i18n().t("common.deselect"), id="deselect-all-btn"),
                     Button(get_global_i18n().t("common.delete_selected"), id="delete-btn", variant="error"),
                     Button(get_global_i18n().t("duplicate_books.next_group"), id="next-group-btn"),
+                    id="duplicate-books-buttons"
+                ),
+                Horizontal(
                     Button(get_global_i18n().t("duplicate_books.prev_group"), id="prev-group-btn"),
                     Button(get_global_i18n().t("common.skip_group"), id="skip-group-btn", variant="warning"),
                     Button(get_global_i18n().t("duplicate_books.deselect_before"), id="deselect-before-btn"),
                     Button(get_global_i18n().t("duplicate_books.deselect_after"), id="deselect-after-btn"),
                     Button(get_global_i18n().t("recycle_bin.undo_last"), id="undo-delete-btn"),
                     Button(get_global_i18n().t("common.cancel"), id="cancel-btn"),
-                    id="duplicate-books-buttons"
-                ),
-                Horizontal(
                     id="duplicate-books-buttons-nav"
                 ),
                 
@@ -184,11 +227,15 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
     def _refresh_description(self) -> None:
         """刷新顶部「找到 N 组 / 已选 N 本」说明"""
         try:
+            t = get_global_i18n().t
+            key = ("similar_books.description" if self.mode == "similar"
+                   else "duplicate_books.description")
             self.query_one("#duplicate-books-description", Label).update(
-                get_global_i18n().t(
-                    "duplicate_books.description",
+                t(
+                    key,
                     groups_count=len(self.duplicate_groups),
                     selected_count=len(self.selected_books),
+                    threshold=int(self.current_threshold * 100),
                 )
             )
         except Exception as e:
@@ -288,6 +335,105 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
     def on_staging_pressed(self) -> None:
         self.action_save_staging()
 
+    # ─── 相似模式：阈值调整 ──────────────────────────────────
+
+    @on(Button.Pressed, "#regroup-btn")
+    def on_regroup_pressed(self) -> None:
+        """按输入的新阈值重新分组。"""
+        self._start_regroup()
+
+    def _start_regroup(self) -> None:
+        """校验输入并在后台线程重新计算分组，避免阻塞界面。"""
+        import asyncio
+
+        t = get_global_i18n().t
+        if self._regrouping or not self._regroup_callback:
+            return
+        try:
+            raw = self.query_one("#similar-threshold-input", Input).value.strip()
+            percent = float(raw)
+        except Exception:
+            percent = -1.0
+        if not 50.0 <= percent <= 95.0:
+            self.notify(t("similar_books.invalid_threshold"), severity="warning")
+            return
+
+        threshold = percent / 100.0
+        self._regrouping = True
+        try:
+            button = self.query_one("#regroup-btn", Button)
+            button.disabled = True
+            button.label = t("similar_books.regrouping")
+        except Exception:
+            pass
+        self.notify(t("similar_books.regroup_computing"), timeout=3)
+
+        async def worker() -> None:
+            try:
+                groups = await asyncio.to_thread(self._regroup_callback, threshold)
+            except Exception as exc:
+                logger.error(f"按阈值重新分组失败: {exc}")
+                self.notify(str(exc), severity="error")
+                groups = None
+            self._finish_regroup(groups, threshold)
+
+        self.app.run_worker(
+            worker(), name="similar-regroup-worker", exclusive=True,
+            group="similar-regroup",
+        )
+
+    def _finish_regroup(self, groups: Optional[List[DuplicateGroup]],
+                        threshold: float) -> None:
+        """后台计算完成后回到主线程，替换组列表并重置状态。"""
+        t = get_global_i18n().t
+        self._regrouping = False
+        # 重算期间用户可能已按 ESC 关闭弹窗，此时不再触碰任何 widget
+        if not getattr(self, "is_mounted", True):
+            return
+        try:
+            button = self.query_one("#regroup-btn", Button)
+            button.disabled = False
+            button.label = t("similar_books.regroup")
+        except Exception:
+            pass
+        if groups is None:
+            return
+        self._replace_groups(groups, threshold)
+        self.notify(
+            t("similar_books.regroup_done",
+              threshold=int(threshold * 100), groups_count=len(groups)),
+            severity="information",
+        )
+
+    def _replace_groups(self, new_groups: List[DuplicateGroup],
+                        threshold: float) -> None:
+        """整体替换分组结果，清空所有与旧组相关的选择状态。"""
+        self.duplicate_groups = new_groups
+        self.current_threshold = threshold
+        self.selected_books = set()
+        self.recommended_selected_books = set()
+        self.skipped_groups = set()
+        self._viewed_groups = set()
+        self.current_group_index = 0
+        try:
+            self.query_one("#duplicate-books-table", DataTable).clear()
+        except Exception:
+            pass
+        if not new_groups:
+            self.notify(
+                get_global_i18n().t("similar_books.no_result"),
+                severity="warning",
+            )
+            self._refresh_description()
+            self._update_status()
+            return
+        for group in new_groups:
+            for book in group.recommended_to_delete:
+                self.recommended_selected_books.add(book.path)
+        self._display_duplicate_group(0)
+        self._refresh_description()
+        self._update_status()
+
     def _initialize_table(self) -> None:
         """延迟初始化数据表"""
         try:
@@ -374,6 +520,11 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             duplicate_type_text = get_global_i18n().t("duplicate_books.type_hash_identical")
         elif group.duplicate_type == DuplicateType.CONTENT_SUBSET:
             duplicate_type_text = get_global_i18n().t("duplicate_books.type_content_subset", similarity=f"{group.similarity:.1%}")
+        elif getattr(group.duplicate_type, "name", "") == "TITLE_SIMILAR":
+            duplicate_type_text = get_global_i18n().t(
+                "similar_books.type_title_similar",
+                similarity=f"{self.current_threshold:.1%}",
+            )
         
         skip_mark = "（已跳过）" if self._group_key(group) in self.skipped_groups else ""
         group_info_label.update(
@@ -1270,8 +1421,10 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
 
             # 整次删除共用一个回收站批次，可整体恢复
             from src.core.recycle_bin import OP_DEDUPLICATE, get_recycle_bin
+            is_similar = self.mode == "similar"
             batch_id = get_recycle_bin(bookshelf.db_manager).create_batch(
-                OP_DEDUPLICATE, "批量去重删除"
+                OP_DEDUPLICATE,
+                "相似书名分组删除" if is_similar else "批量去重删除",
             )
 
             # 记录被删除的书籍路径
@@ -1288,7 +1441,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                         book_path,
                         delete_file=True,
                         operation=OP_DEDUPLICATE,
-                        reason="重复组推荐删除",
+                        reason="相似书名分组删除" if is_similar else "重复组推荐删除",
                         batch_id=batch_id,
                     ):
                         deleted_count += 1
