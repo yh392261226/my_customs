@@ -55,14 +55,14 @@
 #duplicate-books-buttons-nav {
     margin: 1 0 0 0;
     width: 100%;
-    height: 3;
+    height: 4;
+    overflow-x: auto;
 }
 
 /* 按钮均分整行宽度，避免窄终端下被挤成竖线 */
 #duplicate-books-buttons > Button,
 #duplicate-books-buttons-nav > Button {
-    width: 1fr;
-    min-width: 8;
+    width: 10;
     height: 3;
     margin: 0 1;
 }

@@ -51,7 +51,9 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                  elapsed_seconds: float = None, staging_state: Optional[Dict[str, Any]] = None,
                  mode: str = "duplicate",
                  regroup_callback: Optional[Callable[[float], List[DuplicateGroup]]] = None,
-                 current_threshold: float = 0.6):
+                 current_threshold: float = 0.6,
+                 save_progress_callback: Optional[Callable[
+                     [List[DuplicateGroup], float, Dict[str, Any]], bool]] = None):
         """
         初始化重复书籍对话框
 
@@ -67,6 +69,8 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             regroup_callback: 相似模式下按新阈值重新分组的同步函数，由调用方提供；
                 弹窗内部放到后台线程执行，不直接依赖书籍数据源
             current_threshold: 相似模式当前使用的相似度阈值（0-1）
+            save_progress_callback: 相似模式的进度落盘回调 (groups, threshold, state)，
+                由调用方写入独立快照；不传则相似模式只依赖内存结果
         """
         super().__init__()
         self.theme_manager = theme_manager
@@ -74,6 +78,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         self.duplicate_groups = duplicate_groups
         self.current_threshold = current_threshold
         self._regroup_callback = regroup_callback
+        self._save_progress_callback = save_progress_callback
         self._regrouping = False
         self.selected_books: set[str] = set()  # 选中的书籍路径
         self.recommended_selected_books: set[str] = set()  # 推荐选中的书籍路径
@@ -172,22 +177,27 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                 
                 # 操作按钮：拆成两行，避免按钮过多时在窄终端里被挤出去
                 Horizontal(
-                    Button(get_global_i18n().t("duplicate_books.staging"), id="staging-btn", variant="success"),
+                    Button(
+                        t("similar_books.save_progress") if is_similar
+                        else t("duplicate_books.staging"),
+                        id="staging-btn", variant="success",
+                    ),
                     Button(get_global_i18n().t("duplicate_books.compare_selected"), id="compare-btn", variant="primary"),
                     Button(get_global_i18n().t("duplicate_books.merge_selected"), id="merge-selected-btn", variant="success"),
                     Button(get_global_i18n().t("duplicate_books.select_recommended"), id="select-recommended-btn", variant="primary"),
                     Button(get_global_i18n().t("common.deselect"), id="deselect-all-btn"),
                     Button(get_global_i18n().t("common.delete_selected"), id="delete-btn", variant="error"),
                     Button(get_global_i18n().t("duplicate_books.next_group"), id="next-group-btn"),
-                    id="duplicate-books-buttons"
-                ),
-                Horizontal(
                     Button(get_global_i18n().t("duplicate_books.prev_group"), id="prev-group-btn"),
                     Button(get_global_i18n().t("common.skip_group"), id="skip-group-btn", variant="warning"),
                     Button(get_global_i18n().t("duplicate_books.deselect_before"), id="deselect-before-btn"),
                     Button(get_global_i18n().t("duplicate_books.deselect_after"), id="deselect-after-btn"),
                     Button(get_global_i18n().t("recycle_bin.undo_last"), id="undo-delete-btn"),
                     Button(get_global_i18n().t("common.cancel"), id="cancel-btn"),
+                    id="duplicate-books-buttons"
+                ),
+                Horizontal(
+                    
                     id="duplicate-books-buttons-nav"
                 ),
                 
@@ -207,7 +217,8 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         self.set_timer(0.5, self._initialize_table)
 
         t = get_global_i18n().t
-        if self._staging_restored_count:
+        # 相似模式由书库页统一提示「已恢复上次分组」，这里不重复弹去重暂存文案
+        if self._staging_restored_count and self.mode != "similar":
             self.notify(
                 t("duplicate_books.staging_restored",
                   count=self._staging_restored_count,
@@ -215,7 +226,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                   saved_at=self._staging_saved_at),
                 timeout=5,
             )
-        if not self._staging_complete:
+        if not self._staging_complete and self.mode != "similar":
             self.notify(
                 t("duplicate_books.staging_incomplete", count=len(self.duplicate_groups)),
                 severity="warning",
@@ -305,21 +316,56 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         )
         return dedup_staging.save_staging(snapshot)
 
+    def _current_progress(self) -> Dict[str, Any]:
+        """当前人工处理进度，供相似模式快照使用。"""
+        return {
+            "selected_books": set(self.selected_books),
+            "recommended_selected_books": set(self.recommended_selected_books),
+            "skipped_groups": set(self.skipped_groups),
+            "viewed_groups": set(self._viewed_groups),
+            "current_group_index": self.current_group_index,
+        }
+
+    def _save_similar_progress(self) -> bool:
+        """相似模式：写入独立快照，绝不触碰批量去重的暂存文件。"""
+        if not self._save_progress_callback:
+            return True
+        return bool(self._save_progress_callback(
+            self.duplicate_groups, self.current_threshold, self._current_progress()
+        ))
+
     def _sync_staging(self, clear: bool = False) -> None:
-        """静默同步暂存：撤销恢复 / 全部处理完时清除，否则落盘当前进度"""
+        """静默同步进度。
+
+        相似模式写独立快照（撤销恢复时不动快照，书库变动会让签名自动失效）；
+        去重模式沿用原有的 dedup_staging 行为。
+        """
+        if self.mode == "similar":
+            if not clear:
+                self._save_similar_progress()
+            return
         if clear:
             dedup_staging.clear_staging()
         else:
             self._save_staging_snapshot()
 
     def _dismiss_with_sync(self, result: Dict[str, Any], clear: bool = False) -> None:
-        """关闭前自动暂存，避免用户忘了点「暂存」又要重新检测一遍"""
+        """关闭前自动保存进度，避免用户忘了点按钮又要重新扫描一遍"""
         self._sync_staging(clear=clear)
         self.dismiss(result)
 
     def action_save_staging(self) -> None:
-        """ctrl+s /「暂存」按钮：立即保存检测结果与人工处理进度"""
+        """ctrl+s / 按钮：立即保存分组结果与人工处理进度"""
         t = get_global_i18n().t
+        if self.mode == "similar":
+            ok = self._save_similar_progress()
+            self.notify(
+                t("similar_books.progress_saved",
+                  groups_count=len(self.duplicate_groups)) if ok
+                else t("duplicate_books.staging_failed"),
+                severity="information" if ok else "error", timeout=4,
+            )
+            return
         if self._save_staging_snapshot():
             self.notify(
                 t("duplicate_books.staging_saved",
@@ -426,6 +472,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             )
             self._refresh_description()
             self._update_status()
+            self._save_similar_progress()
             return
         for group in new_groups:
             for book in group.recommended_to_delete:
@@ -433,6 +480,8 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         self._display_duplicate_group(0)
         self._refresh_description()
         self._update_status()
+        # 阈值变了，旧进度不再适用，立即用新分组写一份干净快照
+        self._save_similar_progress()
 
     def _initialize_table(self) -> None:
         """延迟初始化数据表"""

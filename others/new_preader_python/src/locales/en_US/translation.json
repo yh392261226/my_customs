@@ -2598,6 +2598,9 @@
     "regroup_computing": "Regrouping with the new threshold…",
     "regroup_done": "Regrouped at {threshold}%: {groups_count} groups",
     "invalid_threshold": "Threshold must be between 50 and 95",
-    "cache_hit": "Using cached groups"
+    "cache_hit": "Using cached groups",
+    "save_progress": "Save Progress",
+    "progress_saved": "Saved progress for {groups_count} groups; will resume next time",
+    "restored": "Resumed previous similar groups: {groups_count} groups"
   }
 }

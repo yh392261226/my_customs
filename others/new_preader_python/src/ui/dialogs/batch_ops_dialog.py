@@ -396,6 +396,17 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             self.notify(t("duplicate_books.staging_none"), severity="warning", timeout=3)
             return
 
+        # 旧版本曾把「相似书名分组」误写进这份暂存，恢复后会当成重复组处理，
+        # 存在误删风险。检测到这种数据直接作废，相似流程会自行迁移到独立快照。
+        entries = snapshot.get("groups") or []
+        if entries and all(
+            str(e.get("duplicate_type") or "") == "TITLE_SIMILAR" for e in entries
+        ):
+            dedup_staging.clear_staging()
+            self._refresh_resume_buttons()
+            self.notify(t("duplicate_books.staging_invalid"), severity="warning", timeout=5)
+            return
+
         try:
             groups, state = dedup_staging.restore_snapshot(
                 snapshot, self.bookshelf.get_all_books()

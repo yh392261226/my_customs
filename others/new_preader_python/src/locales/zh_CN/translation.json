@@ -2598,6 +2598,9 @@
     "regroup_computing": "正在按新阈值重新分组…",
     "regroup_done": "按 {threshold}% 重新分组完成：{groups_count} 组",
     "invalid_threshold": "阈值需在 50–95 之间",
-    "cache_hit": "使用已缓存的分组结果"
+    "cache_hit": "使用已缓存的分组结果",
+    "save_progress": "保存进度",
+    "progress_saved": "已保存 {groups_count} 组的处理进度，下次打开直接恢复",
+    "restored": "已恢复上次的相似分组：{groups_count} 组"
   }
 }

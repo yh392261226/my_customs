@@ -3072,15 +3072,32 @@ class BookshelfScreen(Screen[None]):
         return groups
 
     def _push_similar_dialog(self, groups: List[Any], threshold: float,
-                             all_books: List[Any]) -> None:
-        """打开相似分组弹窗，并把重新分组回调交给弹窗。"""
+                             all_books: List[Any],
+                             staging_state: Optional[Dict[str, Any]] = None) -> None:
+        """打开相似分组弹窗，并注入重新分组、进度保存两个回调。
+
+        弹窗不直接依赖书籍数据源：重算与落盘都由书库页完成。
+        """
         from src.ui.dialogs.duplicate_books_dialog import DuplicateBooksDialog
+        from src.utils import similar_staging
+
+        signature = self._library_signature(all_books)
 
         def regroup(new_threshold: float) -> List[Any]:
-            return self._compute_similar_groups(new_threshold, all_books)
+            new_groups = self._compute_similar_groups(new_threshold, all_books)
+            similar_staging.save(new_groups, new_threshold, signature)
+            return new_groups
+
+        def save_progress(current_groups: List[Any], current_threshold: float,
+                           state: Dict[str, Any]) -> bool:
+            return similar_staging.save(
+                current_groups, current_threshold, signature, state
+            )
 
         def on_group_close(result: Optional[Dict[str, Any]]) -> None:
             if result and result.get("refresh"):
+                # 书库已变动，旧快照签名不再可信
+                similar_staging.clear()
                 self._similar_groups_cache.clear()
                 self._invalidate_books_cache()
                 self._refresh_bookshelf()
@@ -3089,24 +3106,50 @@ class BookshelfScreen(Screen[None]):
             DuplicateBooksDialog(
                 self.theme_manager, groups, mode="similar",
                 regroup_callback=regroup, current_threshold=threshold,
+                save_progress_callback=save_progress,
+                staging_state=staging_state,
             ),
             on_group_close,
         )
 
     def _show_similar_books(self) -> None:
-        """打开相似书名分组：命中缓存直接打开，否则后台扫描全部书籍。"""
+        """打开相似书名分组：优先内存缓存，其次磁盘快照，最后才扫描全库。"""
         import asyncio
 
         t = get_global_i18n().t
         all_books = list(self.bookshelf.books.values())
         threshold = self._similar_threshold
-        cache_key = (self._library_signature(all_books), round(threshold, 2))
+        signature = self._library_signature(all_books)
+        cache_key = (signature, round(threshold, 2))
+
         cached = self._similar_groups_cache.get(cache_key)
         if cached is not None:
-            self.logger.debug("相似书名分组缓存命中，直接打开")
+            self.logger.debug("相似书名分组内存缓存命中，直接打开")
             self.notify(t("similar_books.cache_hit"), timeout=2)
             self._push_similar_dialog(cached, threshold, all_books)
             return
+
+        # 切过页面 / 重启应用后内存缓存失效，尝试恢复上次落盘的分组与进度
+        from src.utils import similar_staging
+        # 一次性迁移：旧版本曾把相似分组误写进去重暂存，会污染「继续上次去重」
+        similar_staging.migrate_legacy(signature)
+        snapshot = similar_staging.load()
+        if snapshot and similar_staging.matches(snapshot, signature, threshold):
+            try:
+                groups, state = similar_staging.restore(snapshot, all_books)
+            except Exception as exc:
+                self.logger.error(f"恢复相似分组快照失败: {exc}")
+                groups, state = [], {}
+            if groups:
+                self._similar_groups_cache[cache_key] = groups
+                self.logger.info(f"相似分组快照恢复: {len(groups)} 组")
+                self.notify(
+                    t("similar_books.restored", groups_count=len(groups)),
+                    timeout=3,
+                )
+                self._push_similar_dialog(groups, threshold, all_books, state)
+                return
+            similar_staging.clear()
 
         self._show_loading_animation(t("similar_books.computing"), progress=30)
 
@@ -3122,6 +3165,7 @@ class BookshelfScreen(Screen[None]):
             if not groups:
                 self.notify(t("similar_books.no_result"), severity="warning")
                 return
+            similar_staging.save(groups, threshold, signature)
             self.notify(
                 t("similar_books.done", groups_count=len(groups)),
                 severity="information",
