@@ -1307,6 +1307,8 @@
     "books_deleted_continue_processing": "Successfully deleted {count} duplicate books, still processing in background",
     "merge_selected": "Merge Selected(c)",
     "merge_need_at_least_two": "Please select at least 2 books in the current group to merge",
+    "merged_single_book": "This group has been merged into 1 book and will be removed from the dedup groups. The book remains in your library and is NOT deleted.",
+    "single_groups_filtered": "Skipped {count} group(s) with only 1 book left (books remain in the library, not deleted)",
     "compare_max_two": "You can only select two books for comparison",
     "compare_need_at_least_two": "Please select at least two books for comparison",
     "compare_selected": "Compare Selected",

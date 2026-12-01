@@ -1307,6 +1307,8 @@
     "books_deleted_continue_processing": "成功删除 {count} 本重复书籍，后台仍在处理",
     "merge_selected": "合并选中(c)",
     "merge_need_at_least_two": "请至少勾选 2 本当前组的书籍进行合并",
+    "merged_single_book": "该组已合并为 1 本书，将从去重分组中移除；书籍已保留在书库中，不会被删除",
+    "single_groups_filtered": "已跳过 {count} 个仅剩 1 本书的分组（书籍保留在书库，未删除）",
     "compare_max_two": "最多只能选择两本书籍进行对比",
     "compare_need_at_least_two": "请选择至少两本书籍进行对比",
     "compare_selected": "对比选中",

@@ -1172,6 +1172,15 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             timeout=6,
         )
 
+        # 合并后只剩 1 本时，明确告知用户：书籍保留在书库，只是不再作为重复组
+        if 0 <= group_index < len(self.duplicate_groups):
+            if len(self.duplicate_groups[group_index].books) < 2:
+                self.notify(
+                    get_global_i18n().t("duplicate_books.merged_single_book"),
+                    severity="information",
+                    timeout=8,
+                )
+
     @on(Button.Pressed, "#delete-btn")
     def on_delete_pressed(self) -> None:
         """删除按钮按下时的回调"""
@@ -1320,8 +1329,20 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             
             # 清理空组和单书组（只保留有效重复组）
             valid_groups = [g for g in self.duplicate_groups if len(g.books) >= 2]
+            filtered_single_count = len(self.duplicate_groups) - len(valid_groups)
             self.duplicate_groups = valid_groups
-            
+
+            # 明确告知：被过滤的单书组书籍仍在书库中，没有被删除
+            if filtered_single_count > 0:
+                self.notify(
+                    get_global_i18n().t(
+                        "duplicate_books.single_groups_filtered",
+                        count=filtered_single_count,
+                    ),
+                    severity="information",
+                    timeout=8,
+                )
+
             logger.info(f"删除完成 | 删除:{deleted_count} 失败:{failed_count} | 剩余重复组:{len(self.duplicate_groups)}")
 
             if deleted_count:

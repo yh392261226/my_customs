@@ -52,6 +52,9 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
         Binding("down", "move_down", get_global_i18n().t("merge_detail.move_down")),
         Binding("m", "smart_sort", get_global_i18n().t("dedup_merge.smart_sort")),
         Binding("t", "smart_title", get_global_i18n().t("merge_detail.smart_title")),
+        Binding("y", "copy_title", get_global_i18n().t("common.copy_title")),
+        Binding("v", "preview_book", get_global_i18n().t("common.preview")),
+        Binding("x", "clear_title", get_global_i18n().t("common.clear")),
     ]
 
     def __init__(
@@ -92,6 +95,10 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
         # 书库与回收站
         self._bookshelf = None
         self._merging = False
+
+        # ── 表头点击排序状态 ──
+        self._sort_column: Optional[str] = None  # 当前排序列 key
+        self._sort_reverse: bool = False  # False=升序, True=降序
 
     # ─── 网站解析 ─────────────────────────────────────────────
 
@@ -243,13 +250,32 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
         prev_col = getattr(table, "cursor_column", None)
         table.clear()
 
+        sortable_labels = {
+            "title": t("dedup_merge.col_title"),
+            "site": t("common.author"),
+            "size": t("common.size"),
+            "format": t("common.format"),
+        }
         if not table.columns:
             table.add_column(t("dedup_merge.col_check"), key="check", width=4)
             table.add_column(t("dedup_merge.col_seq"), key="seq", width=5)
-            table.add_column(t("dedup_merge.col_title"), key="title", width=48)
-            table.add_column(t("common.author"), key="site", width=18)
-            table.add_column(t("common.size"), key="size", width=10)
-            table.add_column(t("common.format"), key="format", width=8)
+            table.add_column(sortable_labels["title"], key="title", width=48)
+            table.add_column(sortable_labels["site"], key="site", width=18)
+            table.add_column(sortable_labels["size"], key="size", width=10)
+            table.add_column(sortable_labels["format"], key="format", width=8)
+        else:
+            # 列已存在时同步排序箭头：先清除所有可排序列的箭头，再给当前列加上
+            for key, base_label in sortable_labels.items():
+                try:
+                    table.set_label(key, base_label)
+                except Exception:
+                    pass
+            if self._sort_column in sortable_labels:
+                arrow = " ▼" if self._sort_reverse else " ▲"
+                try:
+                    table.set_label(self._sort_column, sortable_labels[self._sort_column] + arrow)
+                except Exception:
+                    pass
 
         seq = 0
         for path in self._order:
@@ -277,6 +303,39 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
         if preserve_cursor:
             self._restore_cursor(table, prev_row, prev_col)
         self._update_status()
+
+    @on(DataTable.HeaderSelected, "#dedup-merge-table")
+    def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
+        """点击表头按列排序（参考爬取管理 / 合并详情弹窗）。"""
+        try:
+            column_key = str(event.column_key.value or "")
+            sortable_columns = {"title", "site", "size", "format"}
+            if column_key not in sortable_columns:
+                return
+
+            if self._sort_column == column_key:
+                self._sort_reverse = not self._sort_reverse
+            else:
+                self._sort_column = column_key
+                self._sort_reverse = False  # 新列默认升序
+
+            def sort_key(path: str):
+                item = self._items.get(path, {})
+                if column_key == "size":
+                    # 用原始字节数排序，避免 "10.0 MB" 这类格式化文本按字符串排
+                    try:
+                        return float(item.get("size", 0) or 0)
+                    except (TypeError, ValueError):
+                        return 0.0
+                if column_key == "site":
+                    return item.get("site_name") or item.get("author") or ""
+                value = item.get("novel_title" if column_key == "title" else "format", "") or ""
+                return str(value)
+
+            self._order.sort(key=sort_key, reverse=self._sort_reverse)
+            self._build_table()  # 内部会刷新表头箭头与状态栏（含排序信息）
+        except Exception as e:
+            logger.error(f"表头点击排序失败: {e}")
 
     @staticmethod
     def _restore_cursor(table: DataTable, row, column=None) -> None:
@@ -310,9 +369,17 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
         t = self.i18n.t
         try:
             label = self.query_one("#dedup-merge-status", Label)
-            label.update(
-                t("dedup_merge.status", selected=len(self._checked), total=len(self._order))
-            )
+            text = t("dedup_merge.status", selected=len(self._checked), total=len(self._order))
+            if self._sort_column:
+                col_names = {
+                    "title": t("dedup_merge.col_title"),
+                    "site": t("common.author"),
+                    "size": t("common.size"),
+                    "format": t("common.format"),
+                }
+                direction = t("merge_detail.sort_desc") if self._sort_reverse else t("merge_detail.sort_asc")
+                text += f"  |  {t('common.sort')}: {col_names.get(self._sort_column, self._sort_column)} {direction}"
+            label.update(text)
         except Exception:
             pass
 
@@ -336,6 +403,93 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
         row = self.query_one("#dedup-merge-table", DataTable).cursor_row
         self._build_table()
         self._restore_cursor(self.query_one("#dedup-merge-table", DataTable), row)
+
+    def action_copy_title(self) -> None:
+        """y 键：复制当前光标所在行的书籍名称到剪贴板。"""
+        path = self._cursor_path()
+        if not path:
+            self.notify(self.i18n.t("common.no_row_selected"), severity="warning", timeout=2)
+            return
+        item = self._items.get(path, {})
+        novel_title = item.get("novel_title") or ""
+        if not novel_title:
+            self.notify(self.i18n.t("common.unknown_book"), severity="warning", timeout=2)
+            return
+
+        try:
+            import pyperclip
+            pyperclip.copy(novel_title)
+        except ImportError:
+            import subprocess
+            import platform
+            system = platform.system()
+            try:
+                if system == "Darwin":
+                    subprocess.run(["pbcopy"], input=novel_title, text=True, check=True)
+                elif system == "Windows":
+                    subprocess.run(["clip"], input=novel_title, text=True, check=True, shell=True)
+                else:
+                    try:
+                        subprocess.run(
+                            ["xclip", "-selection", "clipboard"],
+                            input=novel_title, text=True, check=True,
+                        )
+                    except (subprocess.SubprocessError, FileNotFoundError):
+                        subprocess.run(
+                            ["xsel", "--clipboard", "--input"],
+                            input=novel_title, text=True, check=True,
+                        )
+            except Exception as copy_error:
+                logger.error(f"复制书名到剪贴板失败: {copy_error}")
+                self.notify(self.i18n.t("cannot_copy"), severity="error", timeout=2)
+                return
+
+        self.notify(self.i18n.t("crawler.title_copied", title=novel_title), timeout=2)
+
+    def action_clear_title(self) -> None:
+        """x 键：清除合并书名输入框内容，并把焦点放回输入框。"""
+        try:
+            title_input = self.query_one("#dm-title-input", Input)
+            title_input.value = ""
+            title_input.focus()
+        except Exception as e:
+            logger.error(f"清除合并书名失败: {e}")
+
+    def action_preview_book(self) -> None:
+        """v 键：预览当前光标所在行的书籍。"""
+        path = self._cursor_path()
+        if not path:
+            self.notify(self.i18n.t("common.no_row_selected"), severity="warning", timeout=2)
+            return
+        self._preview_book(self._items.get(path, {}))
+
+    def _preview_book(self, item: Dict[str, Any]) -> None:
+        """用统一书籍视图预览书籍内容。"""
+        try:
+            file_path = item.get("path", "")
+            if not file_path or file_path == "already_exists":
+                self.notify(self.i18n.t("crawler.no_file_path"), severity="warning", timeout=2)
+                return
+            if not os.path.exists(file_path):
+                self.notify(self.i18n.t("common.file_not_exist"), severity="warning", timeout=2)
+                return
+
+            from src.ui.utils.book_view_utils import build_view_data, open_book_view
+            data = build_view_data(
+                file_path,
+                title=item.get("novel_title", ""),
+                metadata=dict(item),
+            )
+            if not data.content.strip():
+                self.notify(self.i18n.t("crawler.preview_empty"), timeout=2)
+                return
+            open_book_view(self.app, data, self.theme_manager, "preview")
+        except Exception as e:
+            logger.error(f"预览书籍失败: {e}")
+            self.notify(
+                self.i18n.t("crawler.preview_failed", error=str(e)),
+                severity="error", timeout=3,
+            )
 
     def action_move_up(self) -> None:
         self._move_current_row(-1)
