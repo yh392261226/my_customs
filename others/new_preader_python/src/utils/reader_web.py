@@ -1876,6 +1876,42 @@ APP_ROUTER_JS = r"""
 (function () {
   'use strict';
   var current = 'library', currentSrc = '';
+  /* 标签页标题：阅读视图显示书名，书库视图恢复门户标题。
+     TITLE_GUARD_JS 通过 __BR_SET_REAL_TITLE__ 同步真实标题，
+     保证切走/切回标签后仍是当前视图的名字，而不是初始的“书库”。 */
+  var baseTitle = document.title || '';
+  function setAppTitle(title) {
+    var t = String(title || '') || baseTitle;
+    try {
+      if (window.__BR_SET_REAL_TITLE__) { window.__BR_SET_REAL_TITLE__(t); }
+      else { document.title = t; }
+    } catch (e) { document.title = t; }
+  }
+  function bookTitle(bookKey, hint) {
+    var t = String(hint || '').trim();
+    if (!t && bookKey) {
+      var list = window.__BR_OFFLINE_BOOKS__ || [];
+      for (var i = 0; i < list.length; i++) {
+        var b = list[i];
+        if (b && String(b.book_key || '') === String(bookKey)) {
+          t = String(b.title || b.novel_title || b.name || '').trim();
+          break;
+        }
+      }
+    }
+    return t;
+  }
+  function syncTitleFromFrame() {
+    if (current !== 'reader') return;
+    var frame = document.getElementById('appReaderFrame');
+    try {
+      var d = frame && frame.contentDocument;
+      var t = d && d.title ? String(d.title) : '';
+      if (!t || /百度一下/.test(t)) return;
+      t = t.replace(/\s*-\s*(浏览器阅读器|Browser Reader)\s*$/i, '').trim();
+      if (t) setAppTitle(t + ' - 浏览器阅读器');
+    } catch (e) {}
+  }
   function params() {
     var out = {};
     new URLSearchParams(location.search).forEach(function (v, k) { out[k] = v; });
@@ -1931,15 +1967,22 @@ APP_ROUTER_JS = r"""
     currentSrc = '';
     syncReaderChrome(false);
     hideAllAppPanels();
+    setAppTitle(baseTitle);
     updateUrl('library', '', '', push !== false);
   }
-  function showReader(bookKey, src, push) {
+  function showReader(bookKey, src, push, titleHint) {
     if (!bookKey && !src) { return; }
     current = 'reader';
     currentSrc = src || currentSrc;
     var frame = document.getElementById('appReaderFrame');
     syncReaderChrome(true);
     if (frame) {
+      var name = bookTitle(bookKey, titleHint);
+      if (name) { setAppTitle(name + ' - 浏览器阅读器'); }
+      if (!frame.__brTitleBound) {
+        frame.__brTitleBound = true;
+        frame.addEventListener('load', syncTitleFromFrame);
+      }
       frame.src = currentSrc || window.BRAppRuntime.readerUrl(bookKey);
     }
     updateUrl('reader', bookKey, currentSrc, push !== false);
@@ -2669,13 +2712,19 @@ TITLE_GUARD_JS = r"""
 (function () {
   'use strict';
   var HIDDEN_TITLE = '百度一下，你就知道';
-  var realTitle = document.title || '';
+  /* 真实标题放在全局，APP_ROUTER_JS 进入阅读视图时更新为书名；
+     切走标签只改 document.title，切回来恢复当前视图的名字而不是初始的“书库”。 */
+  window.__BR_REAL_TITLE__ = document.title || '';
   function apply() {
     try {
       if (document.hidden) { document.title = HIDDEN_TITLE; }
-      else { document.title = realTitle; }
+      else { document.title = window.__BR_REAL_TITLE__ || document.title; }
     } catch (e) {}
   }
+  window.__BR_SET_REAL_TITLE__ = function (t) {
+    window.__BR_REAL_TITLE__ = String(t || '');
+    apply();
+  };
   /* 只用 visibilitychange + document.hidden 判断“切换标签/最小化”。
      不要用 blur 兜底：点击页面内的 iframe 阅读区时顶层 window 也会 blur，
      会把仍可见页面的标题误改成“百度一下”。 */
@@ -3751,7 +3800,7 @@ _PORTAL_JS = r"""
                 if (!b._hasPath || !isBackendBookKey(b.book_key)) { openOfflineBook(b.book_key, b); return; }
                 var openFull = function () {
                     if (b.book_key && window.BRAppRouter) {
-                        openWithFrame(function () { window.BRAppRouter.showReader(b.book_key, '', true); });
+                        openWithFrame(function () { window.BRAppRouter.showReader(b.book_key, '', true, b.title || b.novel_title || b.name || ''); });
                     } else {
                         openOfflineBook(b.book_key, b);
                     }
@@ -3772,11 +3821,11 @@ _PORTAL_JS = r"""
                 hideLoading(); return;
             }
             if (ref && ref.indexOf('file:') === 0) {
-                openWithFrame(function () { window.BRAppRouter.showReader(b.book_key, ref, true); });
+                openWithFrame(function () { window.BRAppRouter.showReader(b.book_key, ref, true, b.title || b.novel_title || b.name || ''); });
                 return;
             }
             if (!b.book_key) { hideLoading(); return; }
-            openWithFrame(function () { window.BRAppRouter.showReader(b.book_key, '', true); });
+            openWithFrame(function () { window.BRAppRouter.showReader(b.book_key, '', true, b.title || b.novel_title || b.name || ''); });
         });
         return card;
     }
@@ -4268,7 +4317,7 @@ _PORTAL_JS = r"""
         if (autoBook && OFFLINE) {
             var target = OFFLINE_BOOKS.filter(function (b) { return b.book_key === autoBook; })[0];
             if (target && target.reader_url) {
-                window.BRAppRouter.showReader(autoBook, target.reader_url, false);
+                window.BRAppRouter.showReader(autoBook, target.reader_url, false, target.title || '');
                 return;
             }
         }
