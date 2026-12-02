@@ -29,6 +29,7 @@ from src.config.default_config import SUPPORTED_FORMATS
 from src.utils.book_duplicate_detector_optimized import OptimizedBookDuplicateDetector, DuplicateGroup
 from src.utils.book_duplicate_detector_ultra import UltraBookDuplicateDetector  # 新增：超高性能检测器
 from src.utils import dedup_staging
+from src.utils.file_utils import FileUtils
 from src.utils.logger import get_logger
 from src.utils.string_utils import normalize_match_text
 from src.ui.utils.cell_text_utils import category_text, format_categories_for_cell
@@ -302,6 +303,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         table.add_column(get_global_i18n().t("common.bookshelf"), key="title")
         table.add_column(get_global_i18n().t("common.author"), key="author")
         table.add_column(get_global_i18n().t("common.format"), key="format")
+        table.add_column(get_global_i18n().t("common.size"), key="size", width=10)
         table.add_column(get_global_i18n().t("common.crawl_time"), key="crawl_time")
         table.add_column(get_global_i18n().t("common.tag"), key="tags")
         table.add_column(get_global_i18n().t("common.categories"), key="categories", width=20)
@@ -545,6 +547,10 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             # 格式化标签显示，直接显示逗号分隔的字符串
             tags_display = book.tags if book.tags else ""
 
+            # 文件大小：优先用数据库里的 file_size，历史数据回退到扫描得到的 size
+            size_bytes = self._book_size_bytes(book)
+            size_display = FileUtils.format_file_size(size_bytes) if size_bytes else ""
+
             # 分类：竖线分隔，超长截断；完整内容放入单元格 tooltip
             categories_full = category_text(getattr(book, "categories", []))
             if categories_full:
@@ -575,6 +581,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 book.title,
                 book.author,
                 book.format.upper() if book.format else "",
+                size_display,
                 crawl_time_display,
                 tags_display,
                 categories_display,
@@ -761,6 +768,26 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 self._move_cursor_to_position(target_position)
             event.stop()
 
+    @staticmethod
+    def _book_size_bytes(book: Any) -> int:
+        """文件大小（字节）：优先用数据库里的 file_size，历史数据回退到 size。"""
+        try:
+            return int(getattr(book, "file_size", 0) or getattr(book, "size", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _column_key_of(event, table: DataTable) -> str:
+        """按列键识别点击列（与书库页面一致），避免新增列后索引错位。"""
+        try:
+            return str(event.cell_key.column_key.value or "")
+        except Exception:
+            try:
+                key = table.ordered_columns[event.coordinate.column].key
+                return str(key.value if hasattr(key, "value") else key)
+            except Exception:
+                return ""
+
     def on_data_table_cell_selected(self, event) -> None:
         """
         单元格选择事件：设置光标位置，支持点击筛选和选中状态切换
@@ -796,44 +823,26 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         if not book:
             return
         
-        # 计算列索引
-        try:
-            # 确保使用正确的列键类型
-            if hasattr(table, 'columns') and table.columns:
-                total_columns = len(table.columns)
-            elif hasattr(table, 'ordered_columns') and table.ordered_columns:
-                total_columns = len(table.ordered_columns)
-            else:
-                total_columns = 0
-        except Exception:
-            total_columns = 0
-        
-        # 列索引映射：
-        # 0=索引, 1=书名, 2=作者, 3=格式, 4=爬取时间, 5=标签, 6=查看文件按钮, 7=预览按钮, 8=已选择列
-        
-        # 处理查看文件按钮列的点击（索引6）
-        if event.coordinate.column == 6:
+        # 按列键分发，避免新增列后固定索引错位（与书库页面保持一致）
+        column_key = self._column_key_of(event, table)
+
+        if column_key == "view_action":
             self._view_file(book.path)
             event.stop()
             return
-        
-        # 处理预览按钮列的点击（索引7）
-        if event.coordinate.column == 7:
+
+        if column_key == "preview_action":
             self._preview_book(book.path)
             event.stop()
             return
-        
-        # 处理已选择列的点击（最后一列）
-        if event.coordinate.column == total_columns - 1:
-            # 执行切换并阻止事件进一步影响其他处理器
+
+        if column_key == "selected":
             self._toggle_book_selection(str(book_id), table, row_index)
             event.stop()
             return
-        
-        # 处理筛选列的点击（作者、格式、标签）
-        # 列索引从0开始：2=作者, 3=格式, 5=标签
-        if event.coordinate.column in [2, 3, 5]:
-            self._handle_column_filter(event.coordinate.column, book)
+
+        if column_key in ("author", "format", "tags"):
+            self._handle_column_filter(column_key, book)
             event.stop()
     
     def _toggle_book_selection(self, book_id: str, table: DataTable[str], row_index: int) -> None:
@@ -888,24 +897,24 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             except Exception:
                 pass
     
-    def _handle_column_filter(self, column_key: int, book) -> None:
+    def _handle_column_filter(self, column_key: str, book) -> None:
         """处理列筛选功能
         
         Args:
-            column_key: 列索引
+            column_key: 列键（author / format / tags）
             book: 书籍对象
         """
         try:
-            # 根据列索引处理不同的筛选逻辑
-            if column_key == 2:  # 作者列
+            # 按列键处理不同的筛选逻辑
+            if column_key == "author":
                 filter_value = book.author
                 filter_type = "author"
                 filter_display = f"作者: {filter_value}"
-            elif column_key == 3:  # 格式列
+            elif column_key == "format":
                 filter_value = book.format.lower().lstrip('.')
                 filter_type = "format"
                 filter_display = f"格式: {filter_value.upper()}"
-            elif column_key == 5:  # 标签列
+            elif column_key == "tags":
                 filter_value = book.tags if book.tags else ""
                 filter_type = "tags"
                 filter_display = f"标签: {filter_value}"
@@ -1029,8 +1038,8 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
 
             logger.debug(f"表头点击事件: column={column_key}")
 
-            # 只对特定列进行排序：序号、标题、作者、格式、标签
-            sortable_columns = ["index", "title", "author", "format", "crawl_time", "tags"]
+            # 只对特定列进行排序：序号、标题、作者、格式、大小、标签
+            sortable_columns = ["index", "title", "author", "format", "size", "crawl_time", "tags"]
 
             if column_key in sortable_columns:
                 # 切换排序方向
@@ -1046,18 +1055,25 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 # 重新加载表格显示
                 self._load_books()
 
-                # 显示排序提示
-                sort_direction = "倒序" if self._sort_reverse else "正序"
+                # 显示排序提示（列名与书库页面保持同一套文案）
+                t = get_global_i18n().t
+                sort_direction = t("common.desc") if self._sort_reverse else t("common.asc")
                 column_names = {
-                    "index": "序号",
-                    "title": "标题",
-                    "author": "作者",
-                    "format": "格式",
-                    "tags": "标签"
+                    "index": "ID",
+                    "title": t("common.book_name"),
+                    "author": t("common.author"),
+                    "format": t("common.format"),
+                    "size": t("common.size"),
+                    "crawl_time": t("common.crawl_time"),
+                    "tags": t("common.tag")
                 }
                 column_name = column_names.get(column_key, column_key)
                 status_label = self.query_one("#batch-ops-status", Label)
-                current_status = status_label.renderable
+                current_status = str(
+                    getattr(status_label, "renderable", None)
+                    or getattr(status_label, "content", "")
+                    or ""
+                )
                 status_label.update(f"已按 {column_name} {sort_direction} 排列 | {current_status}")
 
         except Exception as e:
@@ -1085,6 +1101,9 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 elif column_key == "format":
                     # 格式排序，转换为小写进行比较
                     return book.format.lower() if book.format else ""
+                elif column_key == "size":
+                    # 大小排序，使用原始字节数（与书库页面一致）
+                    return self._book_size_bytes(book)
                 elif column_key == "crawl_time":
                     # 爬取时间排序，按 ISO 时间字符串比较（字典序即时间序）
                     return book.add_date or ""
