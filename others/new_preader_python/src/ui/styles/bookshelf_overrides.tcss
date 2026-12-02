@@ -78,7 +78,7 @@ Footer {
 }
 
 .bookshelf-screen .bookshelf-sort-key {
-    width: 15%;
+    width: 12%;
     min-width: 15;
     height: 3;
     background: $surface;
