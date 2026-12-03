@@ -298,7 +298,8 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         # 清除现有列
         table.clear(columns=True)
         
-        # 添加带键的列
+        # 添加带键的列（选中列固定在第一列）
+        table.add_column(get_global_i18n().t("common.selected"), key="selected")
         table.add_column(get_global_i18n().t("batch_ops.index"), key="index")
         table.add_column(get_global_i18n().t("common.bookshelf"), key="title")
         table.add_column(get_global_i18n().t("common.author"), key="author")
@@ -309,7 +310,6 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         table.add_column(get_global_i18n().t("common.categories"), key="categories", width=20)
         table.add_column(get_global_i18n().t("common.view_file"), key="view_action")  # 查看文件按钮列
         table.add_column(get_global_i18n().t("common.preview"), key="preview_action")  # 预览按钮列
-        table.add_column(get_global_i18n().t("common.selected"), key="selected")
         
         # 启用隔行变色效果
         table.zebra_stripes = True
@@ -577,6 +577,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                     crawl_time_display = raw_crawl_time
 
             table.add_row(
+                selection_marker,  # 根据选中状态显示不同的标记（第一列）
                 str(index),  # 序号
                 book.title,
                 book.author,
@@ -587,7 +588,6 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 categories_display,
                 view_file_button,  # 查看文件按钮
                 preview_button,  # 预览按钮
-                selection_marker,  # 根据选中状态显示不同的标记
                 key=book.path
             )
         
@@ -851,44 +851,25 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             # 获取行键对象
             if row_index < len(table.rows):
                 row_key = list(table.rows.keys())[row_index]
-                
-                # 获取列键对象（最后一列，选中状态列）
-                column_key = 'selected'  # 默认列键
-                
-                # 尝试获取列键，兼容不同版本的DataTable
-                column_key = None
-                if hasattr(table, 'ordered_columns') and len(table.ordered_columns) > 0:
-                    last_index = len(table.ordered_columns) - 1
-                    if last_index >= 0:
-                        column_key = table.ordered_columns[last_index].key
-                elif hasattr(table, 'columns') and len(table.columns) > 0:
-                    last_index = len(table.columns) - 1
-                    if last_index >= 0 and hasattr(table.columns[last_index], 'key'):
-                        column_key = table.columns[last_index].key
-                
+
+                # 直接按列键定位选中列，不再依赖它位于表格末尾
+                column_key = "selected"
+
                 if book_id in self.selected_books:
                     self.selected_books.discard(book_id)
-                    if column_key:
-                        try:
-                            table.update_cell(row_key, column_key, "□")
-                        except Exception:
-                            # 如果update_cell失败，重新渲染表格
-                            self._load_books()
-                    else:
-                        # 如果无法获取column_key，重新渲染表格
+                    try:
+                        table.update_cell(row_key, column_key, "□")
+                    except Exception:
+                        # 如果update_cell失败，重新渲染表格
                         self._load_books()
                 else:
                     self.selected_books.add(book_id)
-                    if column_key:
-                        try:
-                            table.update_cell(row_key, column_key, "✓")
-                        except Exception:
-                            # 如果update_cell失败，重新渲染表格
-                            self._load_books()
-                    else:
-                        # 如果无法获取column_key，重新渲染表格
+                    try:
+                        table.update_cell(row_key, column_key, "✓")
+                    except Exception:
+                        # 如果update_cell失败，重新渲染表格
                         self._load_books()
-                
+
                 self._update_status()
         except Exception as e:
             # 如果出错，重新加载表格
@@ -2493,10 +2474,10 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
     def _clear_table_selection(self) -> None:
         """清除表格的视觉选中状态"""
         table = self.query_one("#batch-ops-table", DataTable)
-        
-        # 获取列键对象（最后一列，选中状态列）
-        column_key = table.ordered_columns[-1].key
-        
+
+        # 直接按列键定位选中列，不再依赖它位于表格末尾
+        column_key = "selected"
+
         # 更新所有行的选中状态为未选中
         for row_index, row_key in enumerate(table.rows.keys()):
             table.update_cell(row_key, column_key, "□")
@@ -2507,23 +2488,9 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
     def _update_table_selection(self) -> None:
         """更新表格中的选中状态显示"""
         table = self.query_one("#batch-ops-table", DataTable)
-        
-        # 获取列键对象（最后一列，选中状态列）
-        if hasattr(table, 'ordered_columns') and len(table.ordered_columns) > 0:
-            last_index = len(table.ordered_columns) - 1
-            if last_index >= 0:
-                column_key = table.ordered_columns[last_index].key
-            else:
-                return
-        elif hasattr(table, 'columns') and len(table.columns) > 0:
-            last_index = len(table.columns) - 1
-            if last_index >= 0 and hasattr(table.columns[last_index], 'key'):
-                column_key = table.columns[last_index].key
-            else:
-                return
-        else:
-            # 如果无法获取列键，直接返回
-            return
+
+        # 直接按列键定位选中列，不再依赖它位于表格末尾
+        column_key = "selected"
         
         # 更新所有行的选中状态
         for row_index, row_key in enumerate(table.rows.keys()):
