@@ -2095,7 +2095,7 @@ class FileExplorerScreen(ScreenStyleMixin, Screen[Optional[Union[str, List[str]]
             self._update_file_list_visual_state()
             self._update_selection_status()
 
-            msg = get_global_i18n().t(notify_key, default=default_msg).format(count=count)
+            msg = get_global_i18n().t(notify_key, count=count, default=default_msg)
             self.notify(msg, severity="information")
 
         except Exception as e:
