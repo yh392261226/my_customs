@@ -1345,9 +1345,44 @@ class Bookshelf:
         logger.info(f"验证完成: 删除了 {removed_count} 本不存在的书籍")
         return removed_count, removed_books
 
+    def _get_merge_site_storage_dir(self, site_id: int, title: str) -> Optional[str]:
+        """按指定书籍网站计算合并产物的落盘目录，与爬虫的站点目录布局保持一致。
+
+        站点未配置 storage_folder 时回退到书籍库根目录。站点不存在或配置异常时
+        返回 None，调用方将沿用源书所在目录。
+        """
+        try:
+            from src.utils.storage_layout import get_crawl_storage_dir
+
+            site = self.db_manager.get_novel_site_by_id(int(site_id))
+            if not site:
+                logger.warning(f"合并指定的书籍网站不存在: {site_id}")
+                return None
+            site_name = (site.get("name") or "").strip()
+            if not site_name:
+                return None
+
+            storage_folder = (site.get("storage_folder") or "").strip()
+            if not storage_folder:
+                try:
+                    from src.config.config_manager import ConfigManager
+                    storage_folder = (
+                        ConfigManager.get_instance().get_config()
+                        .get("paths", {}).get("library", "") or ""
+                    )
+                except Exception as e:
+                    logger.debug(f"读取书籍库配置失败，回退到书架数据目录: {e}")
+                    storage_folder = ""
+            base_dir = os.path.expanduser(storage_folder) if storage_folder.strip() else self.data_dir
+            return get_crawl_storage_dir(base_dir, site_name, title)
+        except Exception as e:
+            logger.error(f"计算网站存储目录失败 [site_id={site_id}]: {e}")
+            return None
+
     def merge_books(self, book_paths: List[str], new_title: str, new_author: str = "",
                     new_tags: str = "", *, batch_id: Optional[str] = None,
-                    operation: str = OP_MERGE) -> Optional[Book]:
+                    operation: str = OP_MERGE,
+                    site_id: Optional[int] = None) -> Optional[Book]:
         """
         合并多本书籍为一个新文件。
 
@@ -1362,6 +1397,8 @@ class Bookshelf:
             new_tags: 新书籍的标签（可选）
             batch_id: 外部批次 id（批量合并时整批共用一个 id）
             operation: 操作类型（merge / batch_merge）
+            site_id: 指定的书籍网站 ID；提供时合并产物按该网站的存储目录落盘，
+                     否则沿用第一本源书所在目录
 
         Returns:
             Optional[Book]: 合并后的新书籍对象，如果合并失败则返回None
@@ -1391,13 +1428,18 @@ class Bookshelf:
                 logger.error("有效的可合并书籍数量不足")
                 return None
             
-            # 获取被合并书籍的目录（使用第一本书籍的目录）
-            first_book_dir = os.path.dirname(books_to_merge[0].path)
-            
+            # 落盘目录：指定了书籍网站时按该网站目录存放，否则沿用第一本源书的目录
+            target_dir = os.path.dirname(books_to_merge[0].path)
+            if site_id is not None:
+                site_dir = self._get_merge_site_storage_dir(site_id, new_title)
+                if site_dir:
+                    target_dir = site_dir
+
             # 生成新的文件名
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             new_filename = f"{new_title}_{timestamp}.txt"
-            new_filepath = os.path.join(first_book_dir, new_filename)
+            new_filepath = os.path.join(target_dir, new_filename)
+            os.makedirs(target_dir, exist_ok=True)
             
             # 合并书籍内容：每本书先统一重排（无论新旧格式），再用空行分隔拼接
             merged_content = []

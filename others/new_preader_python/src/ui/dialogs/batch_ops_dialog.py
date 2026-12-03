@@ -3007,6 +3007,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                     new_tags.strip() if new_tags else "",
                     batch_id=batch_id,
                     operation=OP_MERGE,
+                    site_id=site_id,
                 )
                 
                 if new_book:

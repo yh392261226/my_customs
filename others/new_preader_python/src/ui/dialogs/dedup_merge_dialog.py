@@ -666,6 +666,7 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
                 tags,
                 batch_id=batch_id,
                 operation=OP_BATCH_MERGE,
+                site_id=site_id,
             )
             if not new_book:
                 self.notify(t("batch_ops.merge_failed"), severity="error", timeout=3)
