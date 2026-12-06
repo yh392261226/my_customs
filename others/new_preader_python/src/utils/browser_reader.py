@@ -5082,19 +5082,19 @@ class BrowserReader:
 
     <!-- 阅读统计 -->
     <div class="reading-stats" id="readingStats">
-        <p><script>document.write(t('browser_reader.reading_time'));</script> <span id="readingTime">0:00</span></p>
+        <p><script>document.write(t('browser_reader.reading_time'));</script> <span id="readingTime">0 秒</span></p>
         <p><script>document.write(t('browser_reader.word_count'));</script> <span id="wordCount">0</span></p>
-        <p><script>document.write(t('browser_reader.reading_speed'));</script> <span id="readingSpeed">0</span> 字/分</p>
+        <p><script>document.write(t('browser_reader.reading_speed'));</script> <span id="readingSpeed">0 字/分</span></p>
     </div>
     
     <!-- 增强的阅读统计面板 -->
     <div class="reading-stats-enhanced" id="readingStatsEnhanced">
         <h4><script>document.write(t('browser_reader.stats_title'));</script></h4>
-        <p><script>document.write(t('browser_reader.stats_total_time'));</script> <span class="stat-value" id="totalReadingTime">0:00</span></p>
-        <p><script>document.write(t('browser_reader.stats_session_time'));</script> <span class="stat-value" id="sessionReadingTime">0:00</span></p>
+        <p><script>document.write(t('browser_reader.stats_total_time'));</script> <span class="stat-value" id="totalReadingTime">0 秒</span></p>
+        <p><script>document.write(t('browser_reader.stats_session_time'));</script> <span class="stat-value" id="sessionReadingTime">0 秒</span></p>
         <p><script>document.write(t('browser_reader.stats_total_words'));</script> <span class="stat-value" id="totalWordCount">0</span></p>
         <p><script>document.write(t('browser_reader.stats_progress'));</script> <span class="stat-value" id="readingProgress">0%</span></p>
-        <p><script>document.write(t('browser_reader.stats_avg_speed'));</script> <span class="stat-value" id="avgReadingSpeed">0</span> 字/分</p>
+        <p><script>document.write(t('browser_reader.stats_avg_speed'));</script> <span class="stat-value" id="avgReadingSpeed">0 字/分</span></p>
         <p><script>document.write(t('browser_reader.stats_estimated_time'));</script> <span class="stat-value" id="estimatedTimeLeft">--</span></p>
     </div>
     
@@ -8655,8 +8655,30 @@ class BrowserReader:
         let readingStartTime = Date.now();
         let sessionStartTime = Date.now();
         let totalReadingTime = parseInt(localStorage.getItem('totalReadingTime') || '0');
-        let lastWordCount = 0;
         let statsPanelVisible = false;
+
+        // 统一格式化阅读时长：超过 24 小时显示“天”，否则按小时/分/秒显示
+        function formatReadingDuration(seconds) {{
+            const totalSeconds = Math.max(0, Math.floor(Number(seconds) || 0));
+            const days = Math.floor(totalSeconds / 86400);
+            const hours = Math.floor((totalSeconds % 86400) / 3600);
+            const minutes = Math.floor((totalSeconds % 3600) / 60);
+            const secs = totalSeconds % 60;
+
+            const parts = [];
+            if (days > 0) {{
+                parts.push(days + ' 天');
+                parts.push(String(hours).padStart(2, '0') + ' 小时');
+                parts.push(String(minutes).padStart(2, '0') + ' 分');
+            }} else if (hours > 0) {{
+                parts.push(String(hours).padStart(2, '0') + ' 小时');
+                parts.push(String(minutes).padStart(2, '0') + ' 分');
+            }} else if (minutes > 0) {{
+                parts.push(String(minutes).padStart(2, '0') + ' 分');
+            }}
+            parts.push(String(secs).padStart(2, '0') + ' 秒');
+            return parts.join(' ');
+        }}
         
         // 切换统计面板：showEnhanced=true 显示大面板，false 显示小面板
         function setStatsPanel(showEnhanced) {{
@@ -8720,28 +8742,16 @@ class BrowserReader:
             const sessionElapsed = Math.floor((currentTime - sessionStartTime) / 1000);
             const totalElapsed = totalReadingTime + sessionElapsed;
             
-            // 格式化时间显示
-            const formatTime = (seconds) => {{
-                const hours = Math.floor(seconds / 3600);
-                const minutes = Math.floor((seconds % 3600) / 60);
-                const secs = seconds % 60;
-                
-                if (hours > 0) {{
-                    return hours + ':' + minutes.toString().padStart(2, '0') + ':' + secs.toString().padStart(2, '0');
-                }} else {{
-                    return minutes + ':' + secs.toString().padStart(2, '0');
-                }}
-            }};
-            
             // 更新时间显示
-            document.getElementById('totalReadingTime').textContent = formatTime(totalElapsed);
-            document.getElementById('sessionReadingTime').textContent = formatTime(sessionElapsed);
+            document.getElementById('totalReadingTime').textContent = formatReadingDuration(totalElapsed);
+            document.getElementById('sessionReadingTime').textContent = formatReadingDuration(sessionElapsed);
             
             // 计算进度
             const scrollTop = window.scrollY;
             const scrollHeight = document.documentElement.scrollHeight;
             const clientHeight = window.innerHeight;
-            const progress = Math.min(100, Math.max(0, (scrollTop / (scrollHeight - clientHeight)) * 100));
+            const scrollableHeight = Math.max(scrollHeight - clientHeight, 1);
+            const progress = Math.min(100, Math.max(0, (scrollTop / scrollableHeight) * 100));
             
             document.getElementById('readingProgress').textContent = progress.toFixed(1) + '%';
             
@@ -8754,39 +8764,22 @@ class BrowserReader:
                 document.getElementById('totalWordCount').textContent = readWords.toLocaleString();
                 
                 // 计算平均阅读速度
+                let avgSpeed = 0;
                 if (sessionElapsed > 0) {{
-                    const avgSpeed = Math.round(readWords / (sessionElapsed / 60));
-                    document.getElementById('avgReadingSpeed').textContent = avgSpeed;
+                    avgSpeed = Math.round(readWords / (sessionElapsed / 60));
+                    document.getElementById('avgReadingSpeed').textContent = avgSpeed.toLocaleString() + ' 字/分';
                 }}
                 
                 // 估算剩余时间
                 if (avgSpeed > 0) {{
                     const remainingWords = totalWords - readWords;
                     const estimatedMinutes = Math.ceil(remainingWords / avgSpeed);
-                    document.getElementById('estimatedTimeLeft').textContent = formatTime(estimatedMinutes * 60);
+                    document.getElementById('estimatedTimeLeft').textContent = formatReadingDuration(estimatedMinutes * 60);
                 }}
             }}
         }}
         
-        // 阅读时间统计
-        function updateReadingStats() {{
-            const elapsed = Math.floor((Date.now() - readingStartTime) / 1000);
-            const minutes = Math.floor(elapsed / 60);
-            const seconds = elapsed % 60;
-            document.getElementById('readingTime').textContent = minutes + '分' + seconds + '秒';
-
-            // 计算阅读速度（字/分）
-            const wordCountElement = document.getElementById('wordCount');
-            const currentWordCount = parseInt(wordCountElement.textContent) || 0;
-            if (minutes > 0 && currentWordCount > lastWordCount) {{
-                const wordsRead = currentWordCount - lastWordCount;
-                const speed = Math.round(wordsRead / minutes);
-                document.getElementById('readingSpeed').textContent = speed;
-            }}
-        }}
-
-        // 低频兜底更新阅读统计（秒级刷新由阅读计时器负责）
-        setInterval(updateReadingStats, 30000);
+        // 阅读时间统计统一由下方 updateReadingStats 每秒更新，这里不再重复定义或定时刷新
 
         
         // 更新进度条
@@ -10223,17 +10216,24 @@ class BrowserReader:
 
         function updateReadingStats() {{
             const elapsedTime = Math.floor((Date.now() - readingStartTime) / 1000);
-            const minutes = Math.floor(elapsedTime / 60);
-            const seconds = elapsedTime % 60;
 
-            document.getElementById('readingTime').textContent =
-                minutes + ':' + seconds.toString().padStart(2, '0');
+            document.getElementById('readingTime').textContent = formatReadingDuration(elapsedTime);
+
+            // 大面板展开时同步刷新时间，其余统计仍由低频定时器更新
+            if (statsPanelVisible) {{
+                const sessionElapsed = Math.floor((Date.now() - sessionStartTime) / 1000);
+                document.getElementById('totalReadingTime').textContent =
+                    formatReadingDuration(totalReadingTime + sessionElapsed);
+                document.getElementById('sessionReadingTime').textContent =
+                    formatReadingDuration(sessionElapsed);
+            }}
 
             // 计算已读字数（基于滚动位置）
             const scrollTop = window.scrollY;
             const scrollHeight = document.documentElement.scrollHeight;
             const clientHeight = window.innerHeight;
-            const progress = scrollTop / (scrollHeight - clientHeight);
+            const scrollableHeight = Math.max(scrollHeight - clientHeight, 1);
+            const progress = Math.min(1, Math.max(0, scrollTop / scrollableHeight));
 
             // 估算总字数
             const content = document.getElementById('content');
@@ -10241,6 +10241,11 @@ class BrowserReader:
                 const totalWords = content.textContent.replace(/\\s+/g, '').length;
                 const readWords = Math.floor(totalWords * progress);
                 document.getElementById('wordCount').textContent = readWords;
+
+                // 用累计时长计算平均阅读速度，避免刚过整分钟时才显示速度
+                const elapsedMinutes = elapsedTime / 60;
+                const speed = elapsedMinutes > 0 ? Math.round(readWords / elapsedMinutes) : 0;
+                document.getElementById('readingSpeed').textContent = speed.toLocaleString() + ' 字/分';
             }}
         }}
         
