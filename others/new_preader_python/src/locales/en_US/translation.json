@@ -1344,6 +1344,7 @@
     "select_current_page_all": "Selected all {count} books on current page",
     "select_recommended": "Select Recommended",
     "select_recommended_current_group": "Selected {count} recommended books to delete in the current group",
+    "skipped_group_cannot_select": "This group is skipped; its books cannot be selected",
     "select_recommended_current_group_none": "No recommended books to delete in the current group",
     "some_delete_failed": ", {count} books failed to delete",
     "status_info": "Total selected: {total_selected} | Current group selected: {current_group_selected}",

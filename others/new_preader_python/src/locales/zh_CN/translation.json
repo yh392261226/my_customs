@@ -1344,6 +1344,7 @@
     "select_current_page_all": "已全选当前页 {count} 本书籍",
     "select_recommended": "选择推荐项",
     "select_recommended_current_group": "已选中当前组推荐的 {count} 本删除书籍",
+    "skipped_group_cannot_select": "当前组已跳过，无法选择其中书籍",
     "select_recommended_current_group_none": "当前组没有推荐删除的书籍",
     "some_delete_failed": "，其中 {count} 本删除失败",
     "status_info": "总计已选择: {total_selected} | 当前组已选择: {current_group_selected}",

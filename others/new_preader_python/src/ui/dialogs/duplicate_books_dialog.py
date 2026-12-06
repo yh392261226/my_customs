@@ -9,6 +9,7 @@ from textual.screen import ModalScreen
 from textual.app import ComposeResult
 from textual.containers import Container, Vertical, Horizontal
 from textual.widgets import Header, Footer, Button, Label, DataTable, Input
+from textual.coordinate import Coordinate
 from textual import on
 
 from src.locales.i18n_manager import get_global_i18n
@@ -22,6 +23,49 @@ from src.utils import dedup_staging
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+class ClickSelectDataTable(DataTable):
+    """单击任意单元格即发出 CellSelected 的 DataTable。
+
+    Textual 默认只有再次点击“当前光标格”才发 CellSelected，导致点击第一列
+    复选框时经常看起来没反应。这里在点击了新的单元格时补发一次选择消息。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._suppress_next_selected_post = False
+
+    def _post_selected_message(self) -> None:
+        # Textual 会把基类和子类的 Click 处理器都注册进来，同一次点击
+        # 可能走到这里两次；抑制第二次，避免选中状态被来回切换。
+        if self._suppress_next_selected_post:
+            self._suppress_next_selected_post = False
+            return
+        super()._post_selected_message()
+
+    async def _on_click(self, event) -> None:
+        before = self.cursor_coordinate
+        await super()._on_click(event)
+        try:
+            meta = event.style.meta
+            row_index = meta.get("row")
+            column_index = meta.get("column")
+            if row_index is None or column_index is None:
+                return
+            if row_index == -1 or column_index == -1 or meta.get("out_of_bounds", False):
+                return
+            if self.cursor_type != "cell":
+                return
+
+            clicked = Coordinate(row_index, column_index)
+            if clicked != before:
+                # 绕过本类的抑制逻辑，直接补发一次；随后抑制重复的第二次。
+                super()._post_selected_message()
+            self._suppress_next_selected_post = True
+        except Exception:
+            pass
+
 
 class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
     """重复书籍对话框（支持取消后台任务）"""
@@ -173,7 +217,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                 *elapsed_row,
 
                 # 书籍对比表格
-                DataTable(id="duplicate-books-table"),
+                ClickSelectDataTable(id="duplicate-books-table"),
                 
                 # 操作按钮：拆成两行，避免按钮过多时在窄终端里被挤出去
                 Horizontal(
@@ -501,7 +545,8 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             # 清除现有列
             table.clear(columns=True)
             
-            # 添加列
+            # 添加列（选中列固定在第一列，与系统其他 DataTable 保持一致）
+            table.add_column(get_global_i18n().t("common.checked"), key="selected", width=5)
             table.add_column(get_global_i18n().t("batch_ops.index"), key="index")
             table.add_column(get_global_i18n().t("common.bookshelf"), key="title")
             table.add_column(get_global_i18n().t("common.author"), key="author")
@@ -511,7 +556,6 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             table.add_column(get_global_i18n().t("duplicate_books.recommended"), key="recommended")
             table.add_column(get_global_i18n().t("common.view_file"), key="view_action")  # 查看文件按钮列
             table.add_column(get_global_i18n().t("common.preview"), key="preview")  # 预览按钮列
-            table.add_column(get_global_i18n().t("common.checked"), key="selected")
             
             # 启用隔行变色效果
             table.zebra_stripes = True
@@ -598,8 +642,9 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             return
         
         # 记录当前光标位置：下面会清空并重建所有行，光标会被重置到第一行
-        prev_cursor_row = getattr(table, "cursor_row", None)
-        prev_cursor_column = getattr(table, "cursor_column", None)
+        cursor = getattr(table, "cursor_coordinate", None)
+        prev_cursor_row = getattr(cursor, "row", None)
+        prev_cursor_column = getattr(cursor, "column", None)
         
         # 准备所有行数据和选中的键
         rows_data = []
@@ -648,6 +693,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             try:
                 rows_data.append(
                     (book.path,  # 键
+                    "✓" if is_selected else "□",  # 选中标记（第一列）
                     str(i + 1),
                     book.title,
                     book.author,
@@ -656,8 +702,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                     book.format.upper() if book.format else "",
                     recommended_text,
                     view_file_button,  # 查看文件按钮
-                    preview_button,    # 预览按钮
-                    "✓" if is_selected else "□")  # 直接在这里设置选中标记
+                    preview_button)    # 预览按钮
                 )
             except Exception as e:
                 # 如果出错，跳过这本书
@@ -675,16 +720,16 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                 
                 # 添加行，使用书籍路径作为键
                 table.add_row(
-                    str(row_data[1]),  # 索引
-                    row_data[2],       # 书名
-                    row_data[3],       # 作者
-                    row_data[4],       # 大小
-                    row_data[5],       # 爬取时间
-                    row_data[6],       # 格式
-                    row_data[7],       # 推荐
-                    row_data[8],       # 查看文件按钮
-                    row_data[9],       # 预览按钮
-                    row_data[10],      # 选中标记（已在准备数据时设置）
+                    row_data[1],       # 选中标记（第一列）
+                    str(row_data[2]),  # 索引
+                    row_data[3],       # 书名
+                    row_data[4],       # 作者
+                    row_data[5],       # 大小
+                    row_data[6],       # 爬取时间
+                    row_data[7],       # 格式
+                    row_data[8],       # 推荐
+                    row_data[9],       # 查看文件按钮
+                    row_data[10],      # 预览按钮
                     key=book_path      # 使用书籍路径作为键
                 )
             except Exception as add_error:
@@ -726,15 +771,21 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         """判断某书籍路径是否属于任一被跳过的组"""
         return any(path in key for key in self.skipped_groups)
 
-    def _select_book(self, path: str) -> bool:
-        """加入选中集合；属于被跳过组的书一律拒绝（返回是否成功加入）。
+    def _unskip_path(self, path: str) -> bool:
+        """用户主动选择书籍时，自动取消该书所在组的跳过状态。"""
+        for key in list(self.skipped_groups):
+            if path in key:
+                self.skipped_groups.discard(key)
+                return True
+        return False
 
-        跳过组的书在跳过那一刻已从选中集合移除，但之后可能被「全选」「选中推荐」
-        等操作重新加回来。把所有加选入口统一收敛到这里，保证跳过状态与选中状态
-        始终一致：只要一本书出现在任一被跳过组里，就永远不会被选中。
+    def _select_book(self, path: str) -> bool:
+        """加入选中集合；若该书属于被跳过组，先自动取消该组的跳过状态。
+
+        跳过只是暂时的「暂不处理」，用户在当前组主动勾选 / 全选 / 选中推荐
+        即表示改变主意，应允许重新选中，而不是静默拒绝。
         """
-        if self._is_path_skipped(path):
-            return False
+        self._unskip_path(path)
         self.selected_books.add(path)
         return True
 
@@ -811,7 +862,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             table = self.query_one("#duplicate-books-table", DataTable)
             
             # 获取当前光标所在的行
-            current_row_index = getattr(table, 'cursor_row', None)
+            current_row_index = getattr(getattr(table, "cursor_coordinate", None), "row", None)
             
             # 如果无法确定当前行，显示提示信息
             if current_row_index is None or not (0 <= current_row_index < len(table.rows)):
@@ -930,7 +981,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             table = self.query_one("#duplicate-books-table", DataTable)
             
             # 获取当前光标所在的行
-            current_row_index = getattr(table, 'cursor_row', None)
+            current_row_index = getattr(getattr(table, "cursor_coordinate", None), "row", None)
             
             if current_row_index is None or not (0 <= current_row_index < len(table.rows)):
                 self.notify("请先选择一行", severity="warning")
@@ -974,7 +1025,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             table = self.query_one("#duplicate-books-table", DataTable)
 
             # 获取当前光标所在的行
-            current_row_index = getattr(table, 'cursor_row', None)
+            current_row_index = getattr(getattr(table, "cursor_coordinate", None), "row", None)
 
             if current_row_index is None or not (0 <= current_row_index < len(table.rows)):
                 self.notify(get_global_i18n().t("duplicate_books.view_file_no_row"), severity="warning")
@@ -1016,6 +1067,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             group = self.duplicate_groups[self.current_group_index]
             recommended_paths = {book.path for book in group.recommended_to_delete}
             keep_paths = {book.path for book in group.recommended_to_keep}
+            before = set(self.selected_books)
 
             # 先把当前组「推荐保留」但已被选中的项去掉，避免误删保留书
             for path in keep_paths:
@@ -1031,7 +1083,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                 )
                 return
 
-            # 将当前组推荐删除的书籍加入选中集合（跳过组的书不加入）
+            # 将当前组推荐删除的书籍加入选中集合（若该组已跳过会自动取消跳过）
             for path in recommended_paths:
                 self._select_book(path)
 
@@ -1039,10 +1091,11 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             self._display_duplicate_group(self.current_group_index)
             self._update_status()
 
+            added = len(set(self.selected_books) - before)
             self.notify(
                 get_global_i18n().t(
                     "duplicate_books.select_recommended_current_group",
-                    count=len(recommended_paths),
+                    count=added,
                 ),
                 severity="information",
             )
@@ -1058,7 +1111,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                 return
 
             table = self.query_one("#duplicate-books-table", DataTable)
-            current_row_index = getattr(table, 'cursor_row', None)
+            current_row_index = getattr(getattr(table, "cursor_coordinate", None), "row", None)
 
             if current_row_index is None or not (0 <= current_row_index < len(table.rows)):
                 self.notify(get_global_i18n().t("duplicate_books.copy_title_no_row"), severity="warning")
@@ -1627,22 +1680,12 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             row_keys = list(table.rows.keys())
             row_key = row_keys[row_index]
             
-            # 获取书籍路径 - 现在row key格式为 {group_index}_{i}_{book.path}
+            # 行键就是书籍路径本身（add_row 时 key=book.path），
+            # 不能按 "_" 切分：真实文件路径里常包含下划线，切分会得到错误路径。
             if hasattr(row_key, 'value') and row_key.value:
-                row_key_str = str(row_key.value)
+                book_path = str(row_key.value)
             else:
-                row_key_str = str(row_key)
-            
-            # 从row key中提取书籍路径（格式：group_index_i_book_path）
-            if '_' in row_key_str:
-                # 分割字符串，最后一部分是书籍路径
-                parts = row_key_str.split('_', 2)  # 最多分割成3部分
-                if len(parts) >= 3:
-                    book_path = parts[2]  # 获取书籍路径部分
-                else:
-                    book_path = row_key_str
-            else:
-                book_path = row_key_str
+                book_path = str(row_key)
             
             # 获取当前组的书籍
             if not self.duplicate_groups or self.current_group_index < 0 or self.current_group_index >= len(self.duplicate_groups):
@@ -1658,23 +1701,35 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             if not book:
                 return
             
-            # 列索引映射：
-            # 0=索引, 1=书名, 2=作者, 3=大小, 4=爬取时间, 5=格式, 6=推荐, 7=查看文件按钮, 8=预览按钮, 9=已选择列
-            
-            # 处理查看文件按钮列的点击（索引7）
-            if event.coordinate.column == 7:
+            # 列行为按 key 判断，避免调整列顺序后索引判断失效；
+            # 选中列已移到第一列，view_action / preview / selected 均为带 key 的列。
+            column_key = ""
+            try:
+                column_key = str(event.cell_key.column_key.value)
+            except Exception:
+                pass
+            if not column_key:
+                try:
+                    columns = getattr(table, "ordered_columns", None) or table.columns
+                    key_obj = columns[event.coordinate.column].key
+                    column_key = str(getattr(key_obj, "value", key_obj))
+                except Exception:
+                    column_key = ""
+
+            # 处理查看文件按钮列的点击
+            if column_key == "view_action":
                 self._view_file(book.path)
                 event.stop()
                 return
-            
-            # 处理预览按钮列的点击（索引8）
-            if event.coordinate.column == 8:
+
+            # 处理预览按钮列的点击
+            if column_key == "preview":
                 self._preview_book(book)
                 event.stop()
                 return
-            
-            # 处理已选择列的点击（最后一列，索引9）
-            if event.coordinate.column == 9:
+
+            # 处理选中列的点击/回车（第一列）
+            if column_key == "selected":
                 # 切换选中状态
                 if book_path in self.selected_books:
                     self.selected_books.remove(book_path)
