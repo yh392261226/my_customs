@@ -63,6 +63,9 @@ class BookViewData:
     # 可选：页面注入专用浏览器阅读入口（复用表格按钮的逻辑）；
     # 未注入时弹窗走 book_view_utils.open_book_in_browser，同样读取系统浏览器设置。
     browser_read_callback: Optional[Callable[[], None]] = None
+    # 可选：保存编辑后回调（参数为文件路径），供来源页面刷新列表/缓存；
+    # 未注入时弹窗仍提供通用的内置编辑 / 浏览器编辑 / 系统编辑器入口。
+    edit_callback: Optional[Callable[[str], None]] = None
 
 
 class BookViewDialog(ModalScreen[None]):
@@ -78,6 +81,9 @@ class BookViewDialog(ModalScreen[None]):
         ("V", "toggle_preview", _binding_desc("book_view.preview_full", "预览全部")),
         ("F", "view_file", _binding_desc("common.view_file", "查看文件")),
         ("b", "browser_read", _binding_desc("common.browser_read", "浏览器阅读")),
+        ("e", "edit", _binding_desc("common.edit", "编辑")),
+        ("B", "browser_edit", _binding_desc("editor.edit_in_browser", "浏览器编辑")),
+        ("E", "system_edit", _binding_desc("book_view.edit_in_system", "编辑器编辑")),
         ("j", "scroll_down", _binding_desc("common.scroll_down", "向下滚动")),
         ("k", "scroll_up", _binding_desc("common.scroll_up", "向上滚动")),
     ]
@@ -121,13 +127,17 @@ class BookViewDialog(ModalScreen[None]):
                         id="bv-preview-text", wrap=True, markup=False,
                         auto_scroll=False, classes="bv-preview-text",
                     )
-            with Horizontal(id="bv-buttons", classes="btn-row"):
-                yield Button(t("book_view.details_tab"), id="bv-details-btn")
-                yield Button(t("book_view.preview_tab"), id="bv-preview-btn")
-                yield Button(t("book_view.preview_full"), id="bv-full-btn")
-                yield Button(t("book_view.view_file"), id="bv-view-file-btn")
-                yield Button(t("common.browser_read"), id="bv-browser-btn")
-                yield Button(t("common.close"), id="bv-close-btn", variant="primary")
+            with Vertical(id="bv-buttons"):
+                with Horizontal(id="bv-buttons-view-row", classes="bv-button-row btn-row"):
+                    yield Button(t("book_view.details_tab"), id="bv-details-btn")
+                    yield Button(t("book_view.preview_tab"), id="bv-preview-btn")
+                    yield Button(t("book_view.preview_full"), id="bv-full-btn")
+                    yield Button(t("book_view.view_file"), id="bv-view-file-btn")
+                    yield Button(t("common.browser_read"), id="bv-browser-btn")
+                    yield Button(t("common.edit"), id="bv-edit-btn")
+                    yield Button(t("editor.edit_in_browser"), id="bv-browser-edit-btn", variant="success")
+                    yield Button(t("book_view.edit_in_system"), id="bv-system-edit-btn", variant="success")
+                    yield Button(t("common.close"), id="bv-close-btn", variant="primary")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -288,9 +298,11 @@ class BookViewDialog(ModalScreen[None]):
         except Exception:
             pass
         try:
-            self.query_one("#bv-browser-btn", Button).disabled = not os.path.isfile(
-                self.file_path
-            )
+            file_ready = bool(self.file_path) and os.path.isfile(self.file_path)
+            self.query_one("#bv-browser-btn", Button).disabled = not file_ready
+            self.query_one("#bv-edit-btn", Button).disabled = not file_ready
+            self.query_one("#bv-browser-edit-btn", Button).disabled = not file_ready
+            self.query_one("#bv-system-edit-btn", Button).disabled = not file_ready
         except Exception:
             pass
 
@@ -370,6 +382,54 @@ class BookViewDialog(ModalScreen[None]):
             self.notify(f"{get_global_i18n().t('common.action_failed')}: {e}",
                         severity="error")
 
+    def _check_editable_file(self) -> bool:
+        if not self.file_path or not os.path.isfile(self.file_path):
+            self.notify(get_global_i18n().t("book_view.file_not_exist"), severity="warning")
+            return False
+        return True
+
+    def action_edit(self) -> None:
+        """e 键 —— 打开内置文本编辑器（与爬取管理的编辑一致）。"""
+        if not self._check_editable_file():
+            return
+        try:
+            from src.ui.utils.book_view_utils import edit_book_in_editor
+
+            def on_saved(path: str) -> None:
+                callback = self.data.edit_callback
+                if callback is not None:
+                    callback(path)
+
+            edit_book_in_editor(self, self.file_path, self.theme_manager, on_saved)
+        except Exception as e:
+            logger.error(f"弹窗内编辑失败: {e}")
+            self.notify(f"{get_global_i18n().t('common.action_failed')}: {e}",
+                        severity="error")
+
+    def action_browser_edit(self) -> None:
+        """B 键 —— 用浏览器编辑器编辑当前文件。"""
+        if not self._check_editable_file():
+            return
+        try:
+            from src.ui.utils.book_view_utils import edit_book_in_browser
+            edit_book_in_browser(self, self.file_path)
+        except Exception as e:
+            logger.error(f"弹窗内浏览器编辑失败: {e}")
+            self.notify(f"{get_global_i18n().t('common.action_failed')}: {e}",
+                        severity="error")
+
+    def action_system_edit(self) -> None:
+        """E 键 —— 用系统默认编辑器编辑当前文件。"""
+        if not self._check_editable_file():
+            return
+        try:
+            from src.ui.utils.book_view_utils import edit_book_in_system_editor
+            edit_book_in_system_editor(self, self.file_path)
+        except Exception as e:
+            logger.error(f"弹窗内系统编辑器编辑失败: {e}")
+            self.notify(f"{get_global_i18n().t('common.action_failed')}: {e}",
+                        severity="error")
+
     def action_scroll_down(self) -> None:
         try:
             self.query_one("#bv-preview-text", RichLog).scroll_down()
@@ -394,9 +454,12 @@ class BookViewDialog(ModalScreen[None]):
             "bv-full-btn": self._toggle_full_preview,
             "bv-view-file-btn": self.action_view_file,
             "bv-browser-btn": self.action_browser_read,
+            "bv-edit-btn": self.action_edit,
+            "bv-browser-edit-btn": self.action_browser_edit,
+            "bv-system-edit-btn": self.action_system_edit,
             "bv-close-btn": self.action_close,
         }
-        handler = handlers.get(event.button.id)
+        handler = handlers.get(event.button.id or "")
         if handler:
             handler()
 

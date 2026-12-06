@@ -155,6 +155,92 @@ def open_book_in_browser(screen: Any, file_path: str,
         return False
 
 
+def edit_book_in_editor(screen: Any, file_path: str,
+                        theme_manager: Optional[ThemeManager] = None,
+                        on_saved: Optional[Callable[[str], None]] = None) -> bool:
+    """在内置文本编辑器中编辑文件（与爬取管理的「编辑」一致）。"""
+    t = get_global_i18n().t
+    path = os.path.abspath(os.path.expanduser(file_path or ""))
+    if not path or not os.path.isfile(path):
+        screen.notify(t("editor.not_found"), severity="warning")
+        return False
+
+    try:
+        from src.ui.dialogs.text_editor_dialog import TextEditorModal
+        manager = (theme_manager or getattr(screen, "theme_manager", None)
+                   or getattr(getattr(screen, "app", None), "theme_manager", None)
+                   or ThemeManager())
+        title = f"{t('common.edit')} - {os.path.basename(path)}"
+
+        def _on_edited(result: object) -> None:
+            if result is None:
+                return
+            if on_saved is not None:
+                on_saved(path)
+
+        screen.app.push_screen(
+            TextEditorModal(
+                theme_manager=manager,
+                title=title,
+                file_path=path,
+                language="markdown",
+            ),
+            _on_edited,
+        )
+        return True
+    except Exception as e:
+        logger.error(f"打开文本编辑器失败: {path}: {e}")
+        screen.notify(f"{t('common.action_failed')}: {e}", severity="error")
+        return False
+
+
+def edit_book_in_browser(screen: Any, file_path: str) -> bool:
+    """用浏览器编辑器打开文件（与爬取管理编辑弹窗中的按钮一致）。"""
+    t = get_global_i18n().t
+    path = os.path.abspath(os.path.expanduser(file_path or ""))
+    if not path or not os.path.isfile(path):
+        screen.notify(t("book_view.file_not_exist"), severity="warning")
+        return False
+
+    try:
+        from src.utils.browser_editor import open_book_in_browser_editor
+        url = open_book_in_browser_editor(path)
+        ok = bool(url)
+        screen.notify(
+            t("editor.open_in_browser_ok", title=os.path.basename(path)) if ok
+            else t("editor.open_in_browser_fail"),
+            severity="information" if ok else "error",
+        )
+        return ok
+    except Exception as e:
+        logger.error(f"打开浏览器编辑器失败: {path}: {e}")
+        screen.notify(f"{t('common.action_failed')}: {e}", severity="error")
+        return False
+
+
+def edit_book_in_system_editor(screen: Any, file_path: str) -> bool:
+    """用系统默认文本编辑器打开文件。"""
+    t = get_global_i18n().t
+    path = os.path.abspath(os.path.expanduser(file_path or ""))
+    if not path or not os.path.isfile(path):
+        screen.notify(t("book_view.file_not_exist"), severity="warning")
+        return False
+
+    try:
+        from src.utils.file_helpers import open_in_system_editor
+        ok = open_in_system_editor(path)
+        screen.notify(
+            t("editor.open_in_system_ok", title=os.path.basename(path)) if ok
+            else t("editor.open_in_system_fail"),
+            severity="information" if ok else "error",
+        )
+        return ok
+    except Exception as e:
+        logger.error(f"打开系统编辑器失败: {path}: {e}")
+        screen.notify(f"{t('common.action_failed')}: {e}", severity="error")
+        return False
+
+
 def clean_preview_text(text: str) -> str:
     """清洗预览文本，移除可能破坏 Textual 渲染的控制/格式字符与乱码。"""
     if not text:
@@ -282,7 +368,8 @@ def build_view_data(file_path: str, *, title: Optional[str] = None,
                     source: Optional[str] = None,
                     allow_preview: bool = True,
                     max_chars: int = PREVIEW_CHARS,
-                    content: Optional[str] = None) -> "BookViewData":
+                    content: Optional[str] = None,
+                    edit_callback: Optional[Callable[[str], None]] = None) -> "BookViewData":
     """组装统一视图数据：详情、预览内容、metadata 一次备齐。"""
     from src.ui.widgets.book_view_dialog import BookViewData
 
@@ -321,6 +408,7 @@ def build_view_data(file_path: str, *, title: Optional[str] = None,
         allow_preview=allow_preview and bool(content),
         allow_full_preview=allow_preview and exists,
         allow_view_file=bool(path),
+        edit_callback=edit_callback,
     )
 
 
@@ -356,7 +444,8 @@ def open_book_view_for_path(app: Any, file_path: str, *,
                             source: Optional[str] = None,
                             allow_preview: bool = True,
                             max_chars: int = PREVIEW_CHARS,
-                            content: Optional[str] = None) -> bool:
+                            content: Optional[str] = None,
+                            edit_callback: Optional[Callable[[str], None]] = None) -> bool:
     """按文件路径打开统一视图（详情或预览），失败时给出统一提示。"""
     try:
         data = build_view_data(
@@ -370,6 +459,7 @@ def open_book_view_for_path(app: Any, file_path: str, *,
             allow_preview=allow_preview,
             max_chars=max_chars,
             content=content,
+            edit_callback=edit_callback,
         )
         if data.file_path and not os.path.exists(data.file_path):
             try:

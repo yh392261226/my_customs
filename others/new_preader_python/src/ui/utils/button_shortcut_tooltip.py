@@ -90,6 +90,10 @@ BUTTON_ACTION_OVERRIDES: Dict[str, Dict[str, str]] = {
         "bv-preview-btn": "show_preview",
         "bv-full-btn": "toggle_preview",
         "bv-view-file-btn": "view_file",
+        "bv-browser-btn": "browser_read",
+        "bv-edit-btn": "edit",
+        "bv-browser-edit-btn": "browser_edit",
+        "bv-system-edit-btn": "system_edit",
         "bv-close-btn": "close",
     },
     # 兼容类名（BookDetailsDialog / BookPreviewDialog 继承自 BookViewDialog）
@@ -98,6 +102,10 @@ BUTTON_ACTION_OVERRIDES: Dict[str, Dict[str, str]] = {
         "bv-preview-btn": "show_preview",
         "bv-full-btn": "toggle_preview",
         "bv-view-file-btn": "view_file",
+        "bv-browser-btn": "browser_read",
+        "bv-edit-btn": "edit",
+        "bv-browser-edit-btn": "browser_edit",
+        "bv-system-edit-btn": "system_edit",
         "bv-close-btn": "close",
     },
     "BookPreviewDialog": {
@@ -105,6 +113,10 @@ BUTTON_ACTION_OVERRIDES: Dict[str, Dict[str, str]] = {
         "bv-preview-btn": "show_preview",
         "bv-full-btn": "toggle_preview",
         "bv-view-file-btn": "view_file",
+        "bv-browser-btn": "browser_read",
+        "bv-edit-btn": "edit",
+        "bv-browser-edit-btn": "browser_edit",
+        "bv-system-edit-btn": "system_edit",
         "bv-close-btn": "close",
     },
     # 回收站

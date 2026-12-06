@@ -3211,6 +3211,8 @@ class CrawlerManagementScreen(Screen[None]):
             # 弹窗内的「浏览器阅读」复用表格按钮的同一入口，确保使用
             # 系统设置里的浏览器类型/路径与浏览器阅读服务配置。
             browser_read_callback=lambda: self._read_book_in_browser(history_item),
+            # 弹窗内「编辑」保存后复用表格编辑的刷新逻辑，保持文件大小与列表同步
+            edit_callback=lambda path: self._on_history_edited(history_item, path),
         )
 
     def _view_book_details(self, row_key: str) -> None:
@@ -5177,14 +5179,7 @@ class CrawlerManagementScreen(Screen[None]):
             def _on_edited(result: object) -> None:
                 if result is None:
                     return
-                # 更新内存中的文件大小并重绘表格
-                try:
-                    from src.utils.file_utils import FileUtils
-                    history_item['file_size'] = FileUtils.get_file_size(file_path)
-                except Exception:
-                    pass
-                self._update_history_table()
-                self._update_status(get_global_i18n().t('editor.saved_success'), "success")
+                self._on_history_edited(history_item, file_path)
 
             self.app.push_screen(
                 TextEditorModal(
@@ -5197,6 +5192,16 @@ class CrawlerManagementScreen(Screen[None]):
             )
         except Exception as e:
             self._update_status(f"{get_global_i18n().t('common.open_book_failed')}: {str(e)}", "error")
+
+    def _on_history_edited(self, history_item: Dict[str, Any], file_path: str) -> None:
+        """编辑保存后的统一刷新：更新文件大小、重绘表格并提示。"""
+        try:
+            from src.utils.file_utils import FileUtils
+            history_item['file_size'] = FileUtils.get_file_size(file_path)
+        except Exception:
+            pass
+        self._update_history_table()
+        self._update_status(get_global_i18n().t('editor.saved_success'), "success")
 
     def _read_book_in_browser(self, history_item: Dict[str, Any]) -> None:
         """使用浏览器阅读书籍"""

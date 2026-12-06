@@ -251,6 +251,43 @@ def reveal_in_file_manager(file_path: str) -> bool:
         logger.error(f"在文件管理器中显示文件失败: {file_path}, 错误: {e}")
         return False
 
+def open_in_system_editor(file_path: str) -> bool:
+    """用系统默认文本编辑器打开文件。
+
+    macOS 使用 ``open -t``（默认文本编辑器），Windows 使用 ``os.startfile``，
+    Linux/其他平台优先使用 ``$VISUAL`` / ``$EDITOR``，否则回退到 ``xdg-open``。
+    """
+    import platform
+    import shlex
+    import subprocess
+
+    try:
+        if not file_path:
+            return False
+        path = os.path.abspath(os.path.expanduser(file_path))
+        if not os.path.isfile(path):
+            logger.warning(f"文件不存在，无法用系统编辑器打开: {path}")
+            return False
+
+        system = platform.system()
+        kwargs = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        if system == "Darwin":
+            subprocess.Popen(["open", "-t", path], **kwargs)
+        elif system == "Windows":
+            os.startfile(path)  # type: ignore[attr-defined]
+        else:
+            editor = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+            if editor:
+                subprocess.Popen(shlex.split(editor) + [path], **kwargs)
+            else:
+                subprocess.Popen(["xdg-open", path], **kwargs)
+        logger.info(f"已在系统默认编辑器中打开文件: {path}")
+        return True
+    except Exception as e:
+        logger.error(f"用系统默认编辑器打开文件失败: {file_path}, 错误: {e}")
+        return False
+
+
 def write_text_file(file_path: str, content: str) -> bool:
     """
     写入文本文件

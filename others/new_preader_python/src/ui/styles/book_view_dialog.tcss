@@ -100,9 +100,14 @@ BookViewDialog Footer {
 
 #bv-buttons {
     width: 100%;
+    height: auto;
+    margin-top: 1;
+}
+
+.bv-button-row {
+    width: 100%;
     height: 3;
     align: center middle;
-    margin-top: 1;
 }
 
 #bv-buttons Button {
