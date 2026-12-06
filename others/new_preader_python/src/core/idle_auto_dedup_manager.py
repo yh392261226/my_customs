@@ -210,17 +210,62 @@ class IdleAutoDedupManager:
         with self._lock:
             return self._dedup_active
 
-    def _finish(self) -> None:
-        """一次自动去重结束：释放锁、记录完成时间（供冷却期使用）并从完成时刻重新计时。"""
-        logger.info("静置自动批量去重结束，释放跨实例锁")
+    def _finish(self, mark_last_run: bool = True) -> None:
+        """一次去重结束：释放锁、按需记录完成时间并从完成时刻重新计时。"""
+        logger.info("批量去重结束，释放跨实例锁")
         with self._lock:
             was_active = self._dedup_active
             self._dedup_active = False
             self._last_activity = time.monotonic()
         self._release_dedup_lock()
-        if was_active:
-            # 只有真正执行过（占用过资源）才写入标记，供跨实例冷却期共享
+        if was_active and mark_last_run:
+            # 只有真正执行过（占用过资源）才写入标记，供跨实例冷却期共享；
+            # 手动静默去重不应影响静置自动去重的冷却期。
             self._mark_last_run()
+
+    def start_manual_silent_dedup(self, timeout_minutes: Optional[int] = None) -> bool:
+        """手动触发一次静默去重：后台检测、暂存结果、完成后全局通知一次。
+
+        Returns:
+            True 表示已启动；False 表示已有去重任务在执行中。
+        """
+        if self._is_active():
+            return False
+        with self._lock:
+            if self._dedup_active:
+                return False
+            self._dedup_active = True
+            self._last_activity = time.monotonic()
+
+        if timeout_minutes is None:
+            timeout_minutes = self._read_config()[2]
+
+        try:
+            self.app.call_later(
+                self._run_auto_dedup, timeout_minutes, True, "manual_silent"
+            )
+        except Exception as e:
+            logger.error(f"启动手动静默去重失败: {e}")
+            self._finish(mark_last_run=False)
+            return False
+        return True
+
+    def _notify_manual(self, key: str, severity: str = "information", **kwargs) -> None:
+        """手动静默去重的全局通知（线程安全）。"""
+        if not getattr(self, "app", None):
+            return
+
+        def push() -> None:
+            try:
+                from src.locales.i18n_manager import get_global_i18n
+                self.app.notify(get_global_i18n().t(key, **kwargs), severity=severity, timeout=8)
+            except Exception as e:
+                logger.debug(f"推送静默去重通知失败（可忽略）: {e}")
+
+        try:
+            self.app.call_from_thread(push)
+        except Exception as e:
+            logger.debug(f"推送静默去重通知失败（可忽略）: {e}")
 
     # ------------------------------------------------------------------
     # 定时检测
@@ -290,8 +335,17 @@ class IdleAutoDedupManager:
     # ------------------------------------------------------------------
     # 执行：后台线程检测 + 静默暂存
     # ------------------------------------------------------------------
-    def _run_auto_dedup(self, timeout_minutes: int = 15) -> None:
-        """UI 线程只负责启动后台线程，绝不在这里读文件/读书库/做检测。"""
+    def _run_auto_dedup(
+        self,
+        timeout_minutes: int = 15,
+        notify_on_complete: bool = False,
+        source: str = "idle_auto_dedup",
+    ) -> None:
+        """UI 线程只负责启动后台线程，绝不在这里读文件/读书库/做检测。
+
+        notify_on_complete=True 用于手动静默去重：完成后推送一次全局通知。
+        """
+        manual = source == "manual_silent"
 
         def worker() -> None:
             try:
@@ -301,12 +355,15 @@ class IdleAutoDedupManager:
                 # 书库快照、暂存读写全部在后台线程完成
                 books = list(self.app.bookshelf.get_all_books())
                 if len(books) < 2:
-                    logger.info("书籍不足 2 本，跳过静置自动去重")
+                    logger.info("书籍不足 2 本，跳过批量去重")
+                    if manual:
+                        self._notify_manual("duplicate_books.need_at_least_two", "warning")
                     return
 
-                # 已有人工处理进度的暂存绝不覆盖，否则会丢失人工选择。
+                # 静置自动任务绝不覆盖已有人工处理进度；手动静默去重在入口处
+                # 已经确认过覆盖，这里检查结果一致性即可。
                 existing = dedup_staging.load_staging()
-                if existing:
+                if existing and not manual:
                     state = existing.get("state", {}) or {}
                     if (state.get("selected_books") or state.get("skipped_groups")
                             or state.get("viewed_groups")):
@@ -427,7 +484,7 @@ class IdleAutoDedupManager:
                         timeout_timer.cancel()
 
                 logger.info(
-                    f"静置自动去重检测结束: {len(groups)} 组, "
+                    f"{'手动静默' if manual else '静置自动'}去重检测结束: {len(groups)} 组, "
                     f"耗时 {time.monotonic() - started:.1f} 秒, 超时={timed_out.is_set()}"
                 )
                 snapshot = dedup_staging.build_snapshot(
@@ -443,50 +500,47 @@ class IdleAutoDedupManager:
                     processing_remaining=timed_out.is_set(),
                     elapsed_seconds=time.monotonic() - started,
                 )
-                # 标记为自动任务生成，便于后续人工处理区分来源。
-                snapshot["source"] = "idle_auto_dedup"
+                # 标记结果来源，便于后续人工处理区分自动/手动静默任务。
+                snapshot["source"] = source
 
                 # 执行期间若暂存被用户改动（清除/另存），不覆盖用户的结果。
                 current = dedup_staging.load_staging()
                 current_saved_at = current.get("saved_at") if current else None
                 if current_saved_at != existing_saved_at:
                     logger.info("暂存文件在执行期间被其他操作修改，跳过自动写入")
+                    if manual:
+                        self._notify_manual("duplicate_books.silent_staging_changed", "warning")
                     return
 
-                if dedup_staging.save_staging(snapshot):
-                    logger.info(f"静置自动去重结果已暂存: {len(groups)} 组")
-                    # 通知已打开的批量操作页面刷新「继续上次去重」按钮，
-                    # 用户无需退出/重进系统。
-                    def refresh_ui() -> None:
-                        try:
-                            from src.ui.dialogs.batch_ops_dialog import BatchOpsDialog
-                            from src.locales.i18n_manager import get_global_i18n
-                            t = get_global_i18n().t
-                            for screen in self.app.screen_stack:
-                                if isinstance(screen, BatchOpsDialog):
-                                    summary = screen._refresh_resume_buttons()
-                                    if summary:
-                                        screen.notify(
-                                            t("duplicate_books.staging_hint",
-                                              count=summary["count"],
-                                              saved_at=summary["saved_at"]),
-                                            timeout=6,
-                                        )
-                        except Exception as e:
-                            logger.debug(f"刷新批量操作页面暂存按钮失败（可忽略）: {e}")
-
-                    try:
-                        self.app.call_from_thread(refresh_ui)
-                    except Exception as e:
-                        logger.debug(f"通知自动去重完成失败（可忽略）: {e}")
+                # 静默模式没有重复结果时清掉旧暂存，避免残留的「继续上次去重」入口。
+                if manual and not groups:
+                    dedup_staging.clear_staging()
+                    saved = True
                 else:
-                    logger.error("静置自动去重结果暂存失败")
+                    saved = dedup_staging.save_staging(snapshot)
+
+                if saved:
+                    logger.info(f"批量去重结果已暂存: {len(groups)} 组")
+                    if manual:
+                        # 静默去重全程不弹窗，只在结束时全局通知一次
+                        if groups:
+                            self._notify_manual(
+                                "duplicate_books.silent_complete", "success", count=len(groups)
+                            )
+                        else:
+                            self._notify_manual("duplicate_books.silent_no_duplicates", "success")
+                else:
+                    logger.error("批量去重结果暂存失败")
+                    if manual:
+                        self._notify_manual("duplicate_books.silent_failed", "error")
             except Exception as e:
-                logger.error(f"静置自动去重执行失败: {e}", exc_info=True)
+                logger.error(f"批量去重执行失败: {e}", exc_info=True)
+                if manual:
+                    self._notify_manual("duplicate_books.silent_failed", "error")
             finally:
                 # 无论成功、跳过还是异常，都必须释放锁并重置计时，
                 # 否则管理器会永久停在「执行中」，手动去重也一直被拦截。
-                self._finish()
+                self._finish(mark_last_run=not manual)
 
         try:
             threading.Thread(

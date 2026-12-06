@@ -1,0 +1,52 @@
+/* 去重方式选择对话框样式 */
+
+#dedup-mode-contain {
+    align: center middle;
+    background: $surface 30%;
+}
+
+#dedup-mode-container {
+    width: 80%;
+    height: auto;
+    max-height: 80%;
+    border: round $primary;
+    background: $surface;
+    padding: 1 2;
+}
+
+#dedup-mode-title {
+    width: 100%;
+    height: auto;
+}
+
+#dedup-mode-description {
+    width: 100%;
+    height: auto;
+    margin: 1 0;
+}
+
+#dedup-mode-staging-info {
+    width: 100%;
+    height: auto;
+    margin: 1 0;
+}
+
+#dedup-mode-staging-buttons {
+    width: 100%;
+    height: auto;
+}
+
+#dedup-mode-staging-buttons Button {
+    margin: 0 2;
+    min-width: 16;
+}
+
+#dedup-mode-buttons {
+    width: 100%;
+    height: auto;
+}
+
+#dedup-mode-buttons Button {
+    margin: 1 2;
+    min-width: 16;
+}

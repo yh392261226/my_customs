@@ -7,7 +7,7 @@ import os
 import json
 import asyncio
 from datetime import datetime, date
-from typing import List, Set, Optional, Dict, Any, Tuple
+from typing import Callable, List, Set, Optional, Dict, Any, Tuple
 from textual.screen import ModalScreen
 from textual.app import ComposeResult
 from textual.containers import Container, Vertical, Horizontal, Center
@@ -25,6 +25,7 @@ from src.core.library_filter import UNKNOWN_AUTHORS, LibraryFilter, filter_books
 from src.ui.dialogs.confirm_dialog import ConfirmDialog
 from src.ui.dialogs.category_picker_dialog import CategoryPickerDialog
 from src.ui.dialogs.duplicate_books_dialog import DuplicateBooksDialog
+from src.ui.dialogs.dedup_mode_dialog import DedupModeDialog
 from src.config.default_config import SUPPORTED_FORMATS
 from src.utils.book_duplicate_detector_optimized import OptimizedBookDuplicateDetector, DuplicateGroup
 from src.utils.book_duplicate_detector_ultra import UltraBookDuplicateDetector  # 新增：超高性能检测器
@@ -220,8 +221,6 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                     Button(get_global_i18n().t("common.merge_mode"), id="merge-mode-btn", variant="primary"),
                     Button(get_global_i18n().t("common.compare_read"), id="compare-read-btn", variant="success"),
                     Button(get_global_i18n().t("common.batch_dedupe"), id="find-duplicates-btn", variant="primary"),
-                    Button(get_global_i18n().t("duplicate_books.resume_dedup"), id="resume-dedup-btn", variant="success", classes="hidden"),
-                    Button(get_global_i18n().t("duplicate_books.discard_staging"), id="clear-dedup-staging-btn", classes="hidden"),
                     Button(get_global_i18n().t("common.set_author"), id="set-author-btn", variant="primary"),
                     Button(get_global_i18n().t("common.set_tags"), id="set-tags-btn", variant="primary"),
                     Button(get_global_i18n().t("common.batch_set_categories"), id="set-categories-btn", variant="primary"),
@@ -323,61 +322,48 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         except Exception:
             pass
 
-        # 若存在上次去重的进度暂存，显示「继续上次去重」并提示，避免重复检测
-        summary = self._refresh_resume_buttons()
-        if summary:
-            self.notify(
-                get_global_i18n().t(
-                    "duplicate_books.staging_hint",
-                    count=summary["count"],
-                    saved_at=summary["saved_at"],
-                ),
-                timeout=6,
-            )
-
     # ─── 批量去重暂存 ───────────────────────────────────────
-
-    def _refresh_resume_buttons(self) -> Optional[Dict[str, Any]]:
-        """按是否存在暂存显示/隐藏「继续上次去重」「清除暂存」按钮"""
-        summary = dedup_staging.staging_summary()
-        for btn_id in ("#resume-dedup-btn", "#clear-dedup-staging-btn"):
-            try:
-                btn = self.query_one(btn_id, Button)
-                if summary:
-                    btn.remove_class("hidden")
-                else:
-                    btn.add_class("hidden")
-            except Exception:
-                pass
-        return summary
 
     def _run_dedup_detection(self) -> None:
         """启动一次完整（耗时）的重复检测"""
         asyncio.create_task(self._find_duplicate_books())
 
     def _start_dedup_flow(self) -> None:
-        """点击「批量去重」：已有暂存时先确认是否覆盖，避免误丢进度 / 白白重扫"""
-        t = get_global_i18n().t
+        """点击「批量去重」：先让用户选择静默 / 非静默方式。"""
+        self.app.push_screen(DedupModeDialog(self.theme_manager), self._on_dedup_mode_selected)
 
-        # 静置自动去重正在执行时不重复发起，避免两轮全量检测互相抢资源
+    def _on_dedup_mode_selected(self, mode: Optional[str]) -> None:
+        """去重方式选择回调"""
+        if not mode:
+            return
+        if mode == "silent":
+            self._start_silent_dedup()
+        elif mode == "resume":
+            self._resume_dedup_staging()
+        else:
+            self._continue_dedup_flow()
+
+    def _is_dedup_busy(self) -> bool:
+        """是否已有后台去重任务在执行"""
         try:
             from src.core.idle_auto_dedup_manager import is_idle_auto_dedup_running
-            if is_idle_auto_dedup_running(self.app):
-                self.notify(t("duplicate_books.auto_dedup_in_progress"), severity="warning")
-                return
+            return bool(is_idle_auto_dedup_running(self.app))
         except Exception as e:
-            logger.debug(f"查询静置自动去重状态失败（可忽略）: {e}")
+            logger.debug(f"查询后台去重状态失败（可忽略）: {e}")
+            return False
 
+    def _confirm_overwrite_staging(self, on_confirmed: Callable[[], None]) -> None:
+        """存在暂存时先确认覆盖，避免误丢人工进度"""
+        t = get_global_i18n().t
         summary = dedup_staging.staging_summary()
         if not summary:
-            self._run_dedup_detection()
+            on_confirmed()
             return
 
         def on_confirm(confirmed: Optional[bool]) -> None:
             if confirmed:
                 dedup_staging.clear_staging()
-                self._refresh_resume_buttons()
-                self._run_dedup_detection()
+                on_confirmed()
 
         self.app.push_screen(
             ConfirmDialog(
@@ -389,12 +375,40 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             on_confirm,
         )
 
+    def _start_silent_dedup(self) -> None:
+        """静默去重：后台检测并暂存结果，完成后全局通知一次。"""
+        t = get_global_i18n().t
+        if self._is_dedup_busy():
+            self.notify(t("duplicate_books.auto_dedup_in_progress"), severity="warning")
+            return
+
+        def start() -> None:
+            try:
+                from src.core.idle_auto_dedup_manager import get_idle_auto_dedup_manager
+                manager = get_idle_auto_dedup_manager(self.app)
+                if manager.start_manual_silent_dedup():
+                    self.notify(t("duplicate_books.silent_started"), timeout=4)
+                else:
+                    self.notify(t("duplicate_books.auto_dedup_in_progress"), severity="warning")
+            except Exception as e:
+                logger.error(f"启动静默去重失败: {e}")
+                self.notify(t("duplicate_books.silent_failed"), severity="error")
+
+        self._confirm_overwrite_staging(start)
+
+    def _continue_dedup_flow(self) -> None:
+        """非静默：沿用当前去重检测 + 重复书籍对话框流程。"""
+        t = get_global_i18n().t
+        if self._is_dedup_busy():
+            self.notify(t("duplicate_books.auto_dedup_in_progress"), severity="warning")
+            return
+        self._confirm_overwrite_staging(self._run_dedup_detection)
+
     def _resume_dedup_staging(self) -> None:
         """从暂存恢复检测结果与人工进度，跳过耗时的重复检测"""
         t = get_global_i18n().t
         snapshot = dedup_staging.load_staging()
         if not snapshot:
-            self._refresh_resume_buttons()
             self.notify(t("duplicate_books.staging_none"), severity="warning", timeout=3)
             return
 
@@ -405,7 +419,6 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             str(e.get("duplicate_type") or "") == "TITLE_SIMILAR" for e in entries
         ):
             dedup_staging.clear_staging()
-            self._refresh_resume_buttons()
             self.notify(t("duplicate_books.staging_invalid"), severity="warning", timeout=5)
             return
 
@@ -419,7 +432,6 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
 
         if not groups:
             dedup_staging.clear_staging()
-            self._refresh_resume_buttons()
             self.notify(t("duplicate_books.staging_invalid"), severity="warning", timeout=5)
             return
 
@@ -435,8 +447,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         self.app.push_screen(dialog, self._on_resumed_dialog_closed)
 
     def _on_resumed_dialog_closed(self, result: dict) -> None:
-        """从暂存恢复的对话框关闭后，刷新按钮与书籍列表"""
-        self._refresh_resume_buttons()
+        """从暂存恢复的对话框关闭后刷新书籍列表"""
         if not result:
             return
         try:
@@ -448,12 +459,6 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             self._update_status()
         except Exception as e:
             logger.debug(f"刷新批量操作列表失败（可忽略）: {e}")
-
-    def _clear_dedup_staging(self) -> None:
-        """丢弃上次的去重进度（书库发生较大变化时使用）"""
-        dedup_staging.clear_staging()
-        self._refresh_resume_buttons()
-        self.notify(get_global_i18n().t("duplicate_books.staging_cleared"), timeout=3)
 
     def _load_books(self) -> None:
         """加载书籍数据"""
@@ -1791,12 +1796,12 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         asyncio.create_task(self._compare_read_selected_books())
 
     def action_deduplicate(self) -> None:
-        """u键 - 批量去重（已有暂存时先询问是否覆盖）"""
+        """u键 - 批量去重（打开前置选择弹窗）"""
         self._start_dedup_flow()
 
     def action_resume_dedup(self) -> None:
-        """ctrl+d - 从上次暂存的进度继续，跳过重复检测"""
-        self._resume_dedup_staging()
+        """ctrl+d - 打开批量去重前置弹窗，可选择从暂存继续"""
+        self._start_dedup_flow()
 
     def action_set_author(self) -> None:
         """w键 - 设置作者"""
@@ -1850,10 +1855,6 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             await self._compare_read_selected_books()
         elif event.button.id == "find-duplicates-btn":
             self._start_dedup_flow()
-        elif event.button.id == "resume-dedup-btn":
-            self._resume_dedup_staging()
-        elif event.button.id == "clear-dedup-staging-btn":
-            self._clear_dedup_staging()
         elif event.button.id == "mark-crawled-btn":
             self._mark_selected_as_crawled()
         elif event.button.id == "unmark-crawled-btn":
@@ -3529,9 +3530,6 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                                 severity="information"
                             )
 
-                        # 对话框关闭时会自动暂存，刷新「继续上次去重」按钮状态
-                        self._refresh_resume_buttons()
-                    
                     dialog = DuplicateBooksDialog(
                         self.theme_manager, 
                         self._shown_duplicate_groups,
