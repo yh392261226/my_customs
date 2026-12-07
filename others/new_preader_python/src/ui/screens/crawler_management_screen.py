@@ -1290,6 +1290,12 @@ class CrawlerManagementScreen(Screen[None]):
         
         # 应用搜索过滤
         self.crawler_history = self._filter_history(self.crawler_history)
+
+        # 数据变化或筛选后若当前页已越界，回退到最后一页，避免显示空表。
+        total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+        if self.current_page > total_pages:
+            self.current_page = total_pages
+
         self._update_history_table(from_search=from_search)
     
     def _filter_history(self, history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1566,6 +1572,11 @@ class CrawlerManagementScreen(Screen[None]):
                 if smart_search_enabled:
                     logger.debug(f"[普通搜索]使用原始词: '{raw_keyword}'")
             
+            # 搜索总是从第一页开始展示结果，避免沿用搜索前的页码导致结果
+            # 被偏移（命中不足一页时甚至会显示空表）。
+            self.current_page = 1
+            self._pending_page_cursor = None
+
             # 重新加载历史记录并应用搜索过滤
             self._load_crawl_history(from_search=True)
             
@@ -1603,6 +1614,10 @@ class CrawlerManagementScreen(Screen[None]):
             self._similar_search_core = ""
             self._crawler_filter = CrawlerFilter()
             search_input.focus()
+
+            # 清除搜索后同样回到第一页
+            self.current_page = 1
+            self._pending_page_cursor = None
 
             # 重新加载历史记录
             self._load_crawl_history(from_search=True)
