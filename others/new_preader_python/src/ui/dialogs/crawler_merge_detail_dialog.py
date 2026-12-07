@@ -1477,7 +1477,7 @@ class CrawlerMergeDetailDialog(ModalScreen[Dict[str, Any]]):
         """
         使用网站配置的搜索连接地址，以光标所在行的书名（经智能搜索规范化）为关键词在浏览器中搜索章节。
 
-        - 关键词处理与爬取管理页面的智能搜索一致：使用 normalize_book_title 规范化书名。
+        - 关键词处理与爬取管理页面的智能搜索一致：使用 normalize_search_keyword 规范化书名。
         - 搜索连接地址中的 {keyword} 占位符会被替换为 URL 编码后的关键词。
         - 若网站未配置搜索连接地址，提示"未配置搜索连接"。
         """
@@ -1511,10 +1511,10 @@ class CrawlerMergeDetailDialog(ModalScreen[Dict[str, Any]]):
             self.notify(self.i18n.t('crawler.search_title_empty'), severity="warning", timeout=2)
             return
 
-        # 智能搜索处理：规范化书名为搜索关键词（与爬取管理页面智能搜索一致）
+        # 智能搜索处理：保留完整书名（含内部分隔符），只剥章节/作者/包裹符号
         try:
-            from src.ui.dialogs.crawler_merge_mode_dialog import normalize_book_title
-            keyword = normalize_book_title(raw_title)
+            from src.utils.book_title_utils import normalize_search_keyword
+            keyword = normalize_search_keyword(raw_title)
         except Exception as e:
             logger.debug(f"规范化书名失败，使用原始书名: {e}")
             keyword = raw_title

@@ -33,6 +33,7 @@ from src.utils import dedup_staging
 from src.utils.file_utils import FileUtils
 from src.utils.logger import get_logger
 from src.utils.string_utils import normalize_match_text
+from src.utils.book_title_utils import normalize_book_title
 from src.ui.utils.cell_text_utils import category_text, format_categories_for_cell
 from src.ui.dialogs.log_viewer_popup import LogViewerPopup  # noqa: F401 兼容旧导入路径
 
@@ -139,7 +140,8 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         ("ctrl+d", "resume_dedup", get_global_i18n().t('duplicate_books.resume_dedup')),
         ("w", "set_author", get_global_i18n().t('common.set_author')),
         ("t", "set_tags", get_global_i18n().t('common.set_tags')),
-        ("T", "clear_tags", get_global_i18n().t('common.clear_tags')),
+        ("ctrl+t", "clear_tags", get_global_i18n().t('common.clear_tags')),
+        ("T", "find_similar", get_global_i18n().t('common.shortcut_T')),
         ("c", "convert_traditional", get_global_i18n().t('batch_ops.shortcut_c')),
         ("r", "delete_selected", get_global_i18n().t('common.delete_selected')),
         ("R", "remove_missing", get_global_i18n().t('batch_ops.shortcut_R')),
@@ -180,6 +182,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         
         # 搜索相关属性
         self._search_keyword = ""
+        self._similar_search_core = ""  # T键同类搜索的核心书名键；非空时走精确匹配
         self._selected_format = "all"
         self._selected_author = "all"
         # 高级筛选条件（无作者、无标签、阅读状态等），由「筛选」对话框设置
@@ -1110,31 +1113,14 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
     def _filter_books(self, books: List[Any]) -> List[Any]:
         """根据搜索关键词、文件格式和作者过滤书籍"""
         filtered_books = books
-        
-        # 按名称搜索（支持标题、拼音、作者、标签；简繁与大小写统一）
-        if self._search_keyword:
-            keywords = [normalize_match_text(k.strip())
-                        for k in self._search_keyword.split(',') if k.strip()]
-            
-            if keywords:
-                def _book_hits(book: Any) -> bool:
-                    fields = (
-                        normalize_match_text(getattr(book, 'title', '') or ''),
-                        normalize_match_text(getattr(book, 'author', '') or ''),
-                        normalize_match_text(getattr(book, 'pinyin', '') or ''),
-                        normalize_match_text(getattr(book, 'tags', '') or ''),
-                    )
-                    return any(k and k in field for k in keywords for field in fields)
-                
-                filtered_books = [book for book in filtered_books if _book_hits(book)]
-        
+
         # 按文件格式过滤
         if self._selected_format != "all":
             filtered_books = [
                 book for book in filtered_books
                 if book.format and hasattr(book.format, 'lower') and book.format.lower() and book.format.lower().lstrip('.') == (self._selected_format.lower() if self._selected_format else "")
             ]
-        
+
         # 按作者过滤（简繁 / 大小写统一）
         if self._selected_author != "all":
             selected_author = normalize_match_text(self._selected_author or "")
@@ -1144,11 +1130,39 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             ]
 
         # 应用书库高级筛选条件（与书库页面共用同一套判定逻辑）
-        return filter_books(
+        filtered_books = filter_books(
             filtered_books,
             self._library_filter,
             reading_info_getter=getattr(self.bookshelf, "get_book_reading_info", None),
         )
+
+        # T 键同类搜索：在当前筛选结果内按规范化核心书名键精确匹配。
+        # 搜索框仅作为可视提示，不参与普通子串匹配，避免短名误命中大量无关书。
+        if getattr(self, '_similar_search_core', ''):
+            core = self._similar_search_core
+            return [
+                book for book in filtered_books
+                if normalize_book_title(getattr(book, 'title', '') or '') == core
+            ]
+
+        # 按名称搜索（支持标题、拼音、作者、标签；简繁与大小写统一）
+        if self._search_keyword:
+            keywords = [normalize_match_text(k.strip())
+                        for k in self._search_keyword.split(',') if k.strip()]
+
+            if keywords:
+                def _book_hits(book: Any) -> bool:
+                    fields = (
+                        normalize_match_text(getattr(book, 'title', '') or ''),
+                        normalize_match_text(getattr(book, 'author', '') or ''),
+                        normalize_match_text(getattr(book, 'pinyin', '') or ''),
+                        normalize_match_text(getattr(book, 'tags', '') or ''),
+                    )
+                    return any(k and k in field for k in keywords for field in fields)
+
+                filtered_books = [book for book in filtered_books if _book_hits(book)]
+
+        return filtered_books
     
     def _update_pagination_info(self) -> None:
         """更新分页信息"""
@@ -1321,6 +1335,70 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         except Exception as e:
             logger.error(f"复制当前行书籍名失败: {e}")
             self.notify(f"复制标题失败: {e}", severity="error")
+
+    def action_find_similar(self) -> None:
+        """T 键 - 在批量操作列表内搜索当前光标书籍的其他章节（同类搜索）。
+
+        取当前行书名，用与合并模式相同的规范化规则提取核心书名键，然后按
+        【键完全相等】过滤当前筛选结果。搜索框仅作为可视提示，不参与普通
+        子串匹配，避免短名误命中大量无关书。
+        """
+        table = self.query_one("#batch-ops-table", DataTable)
+        row_index = getattr(table, 'cursor_row', None)
+        if row_index is None or row_index < 0 or row_index >= len(table.rows):
+            self.notify(get_global_i18n().t('common.find_similar_no_row'), severity="warning")
+            return
+
+        try:
+            row_key = list(table.rows.keys())[row_index]
+        except Exception:
+            self.notify(get_global_i18n().t('common.find_similar_no_row'), severity="warning")
+            return
+        book_path = str(getattr(row_key, 'value', None) or row_key)
+
+        # 表格可排序，优先按行键（书籍路径）反查数据源
+        book = next((b for b in self._all_books if getattr(b, 'path', None) == book_path), None)
+        if book is None:
+            index = (self._current_page - 1) * self._books_per_page + row_index
+            if 0 <= index < len(self._all_books):
+                candidate = self._all_books[index]
+                if getattr(candidate, 'path', None) == book_path:
+                    book = candidate
+
+        raw_title = (getattr(book, 'title', '') or '').strip() if book is not None else ''
+        if not raw_title:
+            try:
+                raw_title = str(table.get_cell(row_key, 'title') or '').strip()
+            except Exception:
+                raw_title = ''
+        # 与复制标题一致：去掉文件缺失标记前缀
+        for prefix in ("[🈚] ", "[书籍文件不存在] "):
+            if raw_title.startswith(prefix):
+                raw_title = raw_title[len(prefix):]
+                break
+        if not raw_title:
+            return
+
+        core = normalize_book_title(raw_title)
+        if not core:
+            self.notify(get_global_i18n().t('common.find_similar_no_key'), severity="warning")
+            return
+
+        # 进入同类搜索模式：写入搜索框作为可视提示，重置分页并重新加载
+        self._similar_search_core = core
+        self._search_keyword = raw_title
+        try:
+            search_input = self.query_one("#search-input-field", Input)
+            search_input.value = raw_title
+        except Exception:
+            pass
+        self._current_page = 1
+        self._load_books()
+        count = len(self._all_books)
+        self.notify(
+            get_global_i18n().t('common.find_similar_result', title=core, count=count),
+            severity="information",
+        )
 
     def _copy_title_to_clipboard(self, title: str) -> None:
         """把书名写入系统剪贴板（pyperclip 优先，失败则回退到平台命令）"""
@@ -1814,7 +1892,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         asyncio.create_task(self._set_tags_for_selected_books())
 
     def action_clear_tags(self) -> None:
-        """T键 - 清空标签"""
+        """Ctrl+T键 - 清空标签"""
         import asyncio
         asyncio.create_task(self._clear_tags_for_selected_books())
 
@@ -2427,6 +2505,8 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
     
     def _perform_search(self) -> None:
         """执行搜索操作"""
+        # 用户手动搜索时退出 T 键的同类精确匹配模式
+        self._similar_search_core = ""
         # 获取搜索关键词
         search_input = self.query_one("#search-input-field", Input)
         self._search_keyword = search_input.value.strip()

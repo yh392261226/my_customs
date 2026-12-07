@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 
-from src.utils.string_utils import normalize_match_text
+from src.utils.string_utils import normalize_match_text, to_simplified_text
 
 # ─── 书名尾部附加片段 ───
 # 部分书籍的完整标题在书名之后还带有一段固定的附加文字（来源标注、章节
@@ -67,6 +67,19 @@ def strip_title_suffix(title: str) -> str:
 
 
 # ─── 章节模式正则（按优先级排序） ───
+#
+# 设计原则：只剥离「同一卷内部用来区分章节」的标记，绝不剥离「区分不同卷册」
+# 的标识。否则「狩猎上部（1-10）」和「狩猎下部（1-10）」会被压成同一个键而
+# 错误合并；裸「上/中/下」还会误伤「天下」「七上」这类正常书名。
+#   · 该剥：章节号（1-10）、第X章/第X回、全X章、缺X章、完结状态
+#   · 保留：上部/下部、上/中/下、第一部/第二部、第一卷/第二卷、Ⅰ/Ⅱ 卷号
+VOLUME_UNIT_CHARS = '卷部篇集'   # 卷册单位——不得作为章节剥离
+# （卷册标识 + 数字范围）如（第二卷 32-36）：需要保留「第二卷」、剥掉数字范围。
+# re.compile 只能接收替换字符串之外的参数，故用 (正则, 替换串) 元组单独处理。
+_VOLUME_RANGE_RULE = (
+    re.compile(r'([（(]\s*第[一二三四五六七八九十百千万\d]+[卷部篇集])\s+[\d\s\-–—－]+([）)])'),
+    r'\1\2',
+)
 CHAPTER_PATTERNS = [
     # （序-数字）如（序-21）、（序-6）
     re.compile(r'[（(]\s*序\s*[-–—－]\s*(\d+)\s*[）)]'),
@@ -76,23 +89,28 @@ CHAPTER_PATTERNS = [
     re.compile(r'[（(]\s*(\d+)\s*[-–—－]\s*(\d+)[^）)]*[）)]'),
     # （数字）单独
     re.compile(r'[（(]\s*(\d+)\s*[）)]'),
-    # 第X章 / 第X卷 / 第X节
-    re.compile(r'\s*第\s*[\d一二三四五六七八九十百千万]+\s*[章节卷部篇集回]\s*'),
-    # 第X卷 / 第X部
-    re.compile(r'\s*第\s*[\d一二三四五六七八九十百千万]+\s*[卷部篇集回]\s*'),
-    # 上/中/下/全
-    re.compile(r'\s*[（(]?\s*(?:上|中|下|全|完结|完)\s*[）)]?\s*$'),
-    # 罗马数字 ⅠⅡⅢⅣⅤ
-    re.compile(r'\s*[ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ]\s*$'),
+    # 第X章 / 第X回 —— 章节级单位，剥掉。
+    # 注意：这里【故意不含】卷/部/篇/集。它们标识不同卷册，必须保留在书名键里，
+    # 否则「第一部/第二部」「第一卷/第二卷」会被错误归为同一本书。
+    re.compile(r'\s*第\s*[\d一二三四五六七八九十百千万]+\s*[章节回]\s*'),
+    # 上/中/下 —— 卷册标识，保留（「狩猎上」「狩猎下」应分成两组）。
+    # 早期实现在此剥掉行尾裸「上/中/下」，把「天下」毁成「天」「七上」毁成「七」，
+    # 且令上下部混为一组。仅剥「完结/完」这类状态标记。
+    # 注意：必须排在数字范围规则之后——「11-19完」要先被剥成「11-19」→ 空，
+    # 否则先剥「完」只剩数字，末尾数字规则又只吃掉一段，残留「11」。
+    # 罗马数字卷号 ⅠⅡⅢ —— 经 NFKC 归一化为 i/ii/iii 后作为普通字母保留，
+    # 可区分「狩猎I」「狩猎II」，故不再剥离（原全角规则在归一化后已失效）。
     # 缺章描述（须在数字范围规则之前，否则 "5-20 缺 6-8" 会先被剥掉 6-8 只剩"缺"）
     re.compile(r'\s*缺\s*\d+\s*[-–—－]?\s*\d*\s*[章节回卷话篇]?\s*$'),
     re.compile(r'\s*缺\s*\d+\s*[章节回卷话篇]?\s*$'),
     re.compile(r'\s*缺[章节回卷话篇]?\s*$'),
     # 末尾 "全X章 / 共X章 / X章完"
-    re.compile(r'\s*(?:全|共)\s*\d+\s*[章节回卷话篇]\s*(?:完)?\s*$'),
-    # 末尾空格+数字范围 如 " 3-4"、" 1-46"
-    re.compile(r'\s+\d+\s*[-–—－]\s*\d+\s*$'),
-    # 末尾纯数字或数字范围
+    re.compile(r'\s*(?:全|共)\s*\d+\s*[章节回话篇]\s*(?:完)?\s*$'),
+    # 末尾数字范围（含紧贴书名的情况，如「狩猎11-19」）
+    re.compile(r'\s*\d+\s*[-–—－]\s*\d+\s*$'),
+    # 完结/完 —— 状态标记；放在数字范围之后，处理「11-19完」这类组合
+    re.compile(r'\s*[（(]?\s*(?:完结|完)\s*[）)]?\s*$'),
+    # 末尾纯数字
     re.compile(r'\s*[-–—－]?\s*\d+\s*$'),
     # 末尾空格+数字
     re.compile(r'\s+\d{1,3}\s*$'),
@@ -110,6 +128,9 @@ def remove_chapter_info(title: str) -> str:
     # 内部的数字范围（32-36）才暴露出来被后续规则命中；单次扫描会残留数字。
     prev = None
     for _ in range(6):
+        # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
+        vol_re, vol_repl = _VOLUME_RANGE_RULE
+        result = vol_re.sub(vol_repl, result).strip()
         for pattern in CHAPTER_PATTERNS:
             result = pattern.sub('', result).strip()
         if result == prev:
@@ -129,14 +150,23 @@ def normalize_book_title(title: str) -> str:
     1. 剥离章节信息（1-2、30、第一章、第 1 回、5-20 缺 6-8、全 20 章等）
     2. 剥离书名之后的附加文字与域名等尾部片段（strip_title_suffix）
     3. 去除作者信息（作者：ABC、作者ABC、作 ABC、作：ABC、译:XYZ 等）
-    4. 仅在「句子型标点」处截断主标题（，。？！；：、… 等）
-    5. 破折号仅在后接长描述时截断
-    6. 去除包裹符号 《》【】「」[]（）
-    7. 去掉连接型符号，把复合书名连成整体
-    8. 只保留中英文和数字
+    4. 去除包裹符号 《》【】「」[]（）
+    5. 去掉所有标点/符号，把复合书名连成整体
+    6. 只保留中英文和数字
+
+    重要：不在任何标点处「截断」书名。
+    早期实现用「标点出现在第 N 个字符之后」来猜测哪里是副标题并截断，
+    但书名本身就大量包含标点（「小明，小红，小蓝的假日」、
+    「末世：寄生在校花的神之宫」），截断会把整本书名毁成前缀，
+    导致不同书被错误归为一组、同一本书的不同章节被拆散。
+    书名中的标点统一「移除」而非「截断」，保留全部文字；
+    主标题/副标题变体的合并交由 is_same_book_chapters / _same_book_keys
+    的子串判断处理。
 
     示例:
-        【我都三十五了，系统怎么才来】3-4  -> 我都三十五了
+        【小明，小红，小蓝的假日】（3） -> 小明小红小蓝的假日
+        小明？小红？小蓝的假日        -> 小明小红小蓝的假日
+        【我都三十五了，系统怎么才来】3-4 -> 我都三十五了系统怎么才来
         【半缘-陌上花开】（序-21）作者：修道 -> 半缘陌上花开
         一切为了繁衍-都市-爱丽丝书屋 (ALICESW.COM) -> 一切为了繁衍
         18歲房東智取眾美女房客 | 風雪文學 -> 18岁房东智取众美女房客
@@ -146,35 +176,20 @@ def normalize_book_title(title: str) -> str:
 
     result = normalize_match_text(title.strip(), collapse_spaces=False)
 
-    result = remove_chapter_info(result)
-    result = strip_title_suffix(result)
-
-    # 去除作者信息及之后内容
+    # 先剥作者/译者后缀：否则「11-19完 译者：sunson」这类末尾章节号被作者文字
+    # 挡住，行尾锚定的章节规则无法命中（与 _split_title_segments 同样处理）。
     for sep in ('译者', '作者', '作', '译'):
         author_idx = result.find(sep)
         if author_idx > 0:
             result = result[:author_idx]
             break
 
-    # 仅在句子型标点处截断主标题（连接型符号不截断）
-    for sep in ('，', ',', '。', '？', '?', '！', '!', '；', ';', '：', ':', '、', '…', '...'):
-        idx = result.find(sep)
-        if idx >= 2:
-            result = result[:idx].strip()
-            break
+    result = remove_chapter_info(result)
+    result = strip_title_suffix(result)
 
-    # 破折号：仅当其后是长描述才截断
-    for sep in ('—', '－', '~', '～'):
-        idx = result.find(sep)
-        if idx < 2:
-            continue
-        before = result[:idx].rstrip()
-        after = result[idx + 1:].lstrip()
-        if before and after and before[-1].isdigit() and after[0].isdigit():
-            continue
-        if len(after) >= max(4, len(before)):
-            result = before.strip()
-            break
+    # 不在任何标点处截断书名，标点会在下方统一「移除」而非「截断」。
+    # 书名中的 ，。？！；：、~～— 等都是合法的组成部分，
+    # 按位置猜测副标题会毁掉书名（详见函数 docstring）。
 
     for ch in ('【', '】', '《', '》', '「', '」', '[', ']', '（', '）', '(', ')'):
         result = result.replace(ch, '')
@@ -186,3 +201,56 @@ def normalize_book_title(title: str) -> str:
         '', result,
     )
     return result.strip()
+
+
+def normalize_search_keyword(title: str) -> str:
+    """
+    生成用于「按书名搜索」的关键词：保留完整书名与内部分隔符，只剥噪声。
+
+    与 :func:`normalize_book_title` 的区别：
+    * ``normalize_book_title`` 服务于分组/去重，会在句子型标点处截断主标题、
+      并剥掉全部符号，得到纯文字比较键；
+    * 搜索时逗号、顿号等往往是书名本身的一部分（如「小明，小红，小蓝的假日」），
+      截断会把搜索词毁掉，因此本函数**不做任何截断**，也不把标点统一成 ASCII
+      （全角「，」直接变半角「,」会让站点按原书名搜不到），只做：
+        1. 繁体转简体（不改标点/全半角）
+        2. 剥离章节号、作者/译者后缀、站点后缀
+        3. 去除包裹符号与尾部省略号、折叠多余空白
+
+    内部分隔符（，、。？！；：- 空格等）原样保留，这样站点搜索与爬取历史
+    的字符串匹配都能按原书名的分词方式命中。
+
+    示例：
+        【小明，小红，小蓝的假日】（1）作者：张三 -> 小明，小红，小蓝的假日
+        小明、小红、小蓝的假日 第3章              -> 小明、小红、小蓝的假日
+    """
+    if not title:
+        return ""
+
+    result = to_simplified_text(str(title).strip())
+
+    # 先剥作者/译者，避免其后的文字挡住章节规则的行尾锚定
+    for sep in ('译者', '作者', '作', '译'):
+        i = result.find(sep)
+        if i > 0:
+            result = result[:i]
+            break
+
+    # 直接在原文上反复剥离章节信息，不用 remove_chapter_info
+    # （后者内部会做 NFKC/标点归一化，把「，」变成半角「,」）
+    prev = None
+    for _ in range(6):
+        # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
+        vol_re, vol_repl = _VOLUME_RANGE_RULE
+        result = vol_re.sub(vol_repl, result).strip()
+        for pattern in CHAPTER_PATTERNS:
+            result = pattern.sub('', result).strip()
+        if result == prev:
+            break
+        prev = result
+
+    result = strip_title_suffix(result)
+    for ch in ('【', '】', '《', '》', '「', '」', '[', ']', '（', '）', '(', ')'):
+        result = result.replace(ch, '')
+    result = result.rstrip('·…。.~～ ')
+    return re.sub(r'\s+', ' ', result).strip()

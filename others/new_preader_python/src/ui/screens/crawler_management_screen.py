@@ -14,7 +14,7 @@ from urllib.parse import unquote
 from textual.screen import Screen
 
 from src.locales import i18n
-from src.ui.dialogs.crawler_merge_mode_dialog import normalize_book_title
+from src.utils.book_title_utils import normalize_book_title, normalize_search_keyword
 from textual.containers import Container, Vertical, Horizontal, VerticalScroll
 from textual.widgets import Static, Button, Label, Input, Link, Header, Footer, LoadingIndicator, Select, Switch
 from textual.widgets import DataTable, Log, RichLog
@@ -95,6 +95,7 @@ class CrawlerManagementScreen(Screen[None]):
         ("m", "format_title", get_global_i18n().t('common.format_title')),
         ("b", "browser_read", get_global_i18n().t('common.browser_read')),
         ("S", "search_chapters", get_global_i18n().t('common.search_chapter')),
+        ("T", "find_similar", get_global_i18n().t('common.shortcut_T')),
         ("G", "auto_crawl_books", get_global_i18n().t('crawler.auto_crawl_shortcut')),
         ("N", "rename_novel", get_global_i18n().t('crawler.shortcut_N')),
     ]
@@ -740,6 +741,7 @@ class CrawlerManagementScreen(Screen[None]):
         
         # 搜索相关属性
         self._search_keyword = ""  # 搜索关键词
+        self._similar_search_core = ""  # 同类搜索的核心书名键（T键）；非空时走精确匹配
         self._crawler_filter = CrawlerFilter()  # 高级筛选条件
         
         # 排序相关属性
@@ -1298,6 +1300,15 @@ class CrawlerManagementScreen(Screen[None]):
                 item for item in filtered if self._crawler_filter.matches(item)
             ]
 
+        # 同类搜索（T键）：按规范化核心书名键精确匹配，只保留同一本书的其他章节。
+        # 用键相等而非子串包含，避免「沉沦」命中《御姐总裁的沉沦》等无关书。
+        if getattr(self, '_similar_search_core', ''):
+            core = self._similar_search_core
+            return [
+                item for item in filtered
+                if normalize_book_title(item.get('novel_title', '')) == core
+            ]
+
         if not self._search_keyword:
             return filtered
 
@@ -1530,7 +1541,9 @@ class CrawlerManagementScreen(Screen[None]):
         try:
             search_input = self.query_one("#search-input-field", Input)
             raw_keyword = search_input.value.strip()
-            
+            # 用户手动搜索时退出 T 键的同类精确匹配模式
+            self._similar_search_core = ""
+
             # 检查智能搜索开关状态
             smart_search_enabled = True  # 默认开启
             try:
@@ -1539,9 +1552,10 @@ class CrawlerManagementScreen(Screen[None]):
             except Exception:
                 pass
             
-            # 根据开关决定是否自动清理书名
+            # 根据开关决定是否自动清理书名（搜索关键词必须保留完整书名，
+            # 不能像分组那样在逗号处截断，否则「小明，小红，小蓝的假日」会变成「小明」）
             if raw_keyword and smart_search_enabled:
-                self._search_keyword = normalize_book_title(raw_keyword)
+                self._search_keyword = normalize_search_keyword(raw_keyword)
                 if not self._search_keyword:
                     # 清理后为空则回退到原始关键词
                     self._search_keyword = raw_keyword
@@ -1586,6 +1600,7 @@ class CrawlerManagementScreen(Screen[None]):
             search_input = self.query_one("#search-input-field", Input)
             search_input.value = ""
             self._search_keyword = ""
+            self._similar_search_core = ""
             self._crawler_filter = CrawlerFilter()
             search_input.focus()
 
@@ -3542,7 +3557,7 @@ class CrawlerManagementScreen(Screen[None]):
         """使用网站配置的搜索连接地址，以书名为关键词在浏览器中搜索章节。
 
         功能与「补足缺失章节」弹窗中的「搜索章节」按钮完全一致：
-        - 关键词经 normalize_book_title 智能规范化（与爬取管理页面智能搜索一致）；
+        - 关键词经 normalize_search_keyword 智能规范化（与爬取管理页面智能搜索一致）；
         - 搜索连接地址中的 {keyword} 占位符会被替换为 URL 编码后的关键词；
         - 若网站未配置搜索连接地址，提示「未配置搜索连接」。
         """
@@ -3556,10 +3571,9 @@ class CrawlerManagementScreen(Screen[None]):
             self.notify(get_global_i18n().t('crawler.search_title_empty'), severity="warning", timeout=2)
             return
 
-        # 智能搜索处理：规范化书名为搜索关键词（与爬取管理页面智能搜索一致）
+        # 智能搜索处理：保留完整书名（含内部分隔符），只剥章节/作者/包裹符号
         try:
-            from src.ui.dialogs.crawler_merge_mode_dialog import normalize_book_title
-            keyword = normalize_book_title(raw_title)
+            keyword = normalize_search_keyword(raw_title)
         except Exception as e:
             logger.debug(f"规范化书名失败，使用原始书名: {e}")
             keyword = raw_title
@@ -3606,6 +3620,48 @@ class CrawlerManagementScreen(Screen[None]):
             if 0 <= item_index < len(self.crawler_history):
                 history_item = self.crawler_history[item_index]
                 self._open_search_chapters(history_item.get('novel_title', '') or '')
+
+    def action_find_similar(self) -> None:
+        """T 键 - 在本网站内搜索当前光标书籍的其他章节（同类搜索）。
+
+        取当前行的书名，用与合并模式相同的规范化规则提取核心书名键
+        （去作者/章节号/站点后缀、去全部标点、繁简统一），然后按【键完全相等】
+        过滤本网站爬取历史。等价于「把书名的部分关键字复制到搜索框」，但用
+        精确键匹配而非子串匹配，避免短名误命中大量无关书。
+        """
+        table = self.query_one("#crawl-history-table", DataTable)
+        row = getattr(table, 'cursor_row', None)
+        if row is None or not (0 <= row < len(table.rows)):
+            self._update_status(get_global_i18n().t('common.find_similar_no_row'), "warning")
+            return
+        start_index = (self.current_page - 1) * self.items_per_page
+        idx = start_index + row
+        if not (0 <= idx < len(self.crawler_history)):
+            return
+        history_item = self.crawler_history[idx]
+        raw_title = (history_item.get('novel_title') or '').strip()
+        if not raw_title:
+            return
+
+        core = normalize_book_title(raw_title)
+        if not core:
+            self._update_status(get_global_i18n().t('common.find_similar_no_key'), "warning")
+            return
+
+        # 进入同类搜索模式：写入搜索框作为可视提示，设置精确键供 _filter_history 使用
+        self._similar_search_core = core
+        try:
+            search_input = self.query_one("#search-input-field", Input)
+            search_input.value = raw_title
+        except Exception:
+            pass
+        self.current_page = 1
+        self._load_crawl_history(from_search=True)
+        count = len(self.crawler_history)
+        self._update_status(
+            get_global_i18n().t('common.find_similar_result', title=core, count=count),
+            "information",
+        )
 
     @on(DataTable.RowSelected, "#crawl-history-table")
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:

@@ -28,7 +28,7 @@ from src.core.book_manager import BookManager
 from src.core.library_filter import LibraryFilter, matches_book
 from src.core.statistics_direct import StatisticsManagerDirect
 
-from src.ui.dialogs.crawler_merge_mode_dialog import normalize_book_title
+from src.utils.book_title_utils import normalize_book_title, normalize_search_keyword
 from src.core.database_manager import DatabaseManager
 from src.ui.dialogs.batch_ops_dialog import BatchOpsDialog
 from src.ui.dialogs.category_picker_dialog import CategoryPickerDialog
@@ -70,6 +70,7 @@ class BookshelfScreen(Screen[None]):
         ("b", "open_in_browser", get_global_i18n().t('common.browser_read')),
         ("i", "view_book_details", get_global_i18n().t('book_details.shortcut_i')),
         ("f", "open_library_filter", get_global_i18n().t('library_filter.button')),
+        ("T", "find_similar", get_global_i18n().t('common.shortcut_T')),
     ]
     # 支持的书籍文件扩展名（从配置文件读取）
     SUPPORTED_EXTENSIONS = set(SUPPORTED_FORMATS)
@@ -164,6 +165,7 @@ class BookshelfScreen(Screen[None]):
         # 初始化搜索状态变量
         self._search_keyword = ""
         self._normalized_search_keyword = ""  # 规范化后的搜索关键词（用于实际搜索）
+        self._similar_search_core = ""  # T键同类搜索的核心书名键；非空时走精确匹配
         self._search_format = "all"
         self._search_author = "all"
         # 数据完整性 / 阅读状态等高级筛选条件（无作者、无标签、无文件…）
@@ -510,9 +512,11 @@ class BookshelfScreen(Screen[None]):
         table = self.query_one("#books-table", DataTable)
         
         # 性能优化：检查是否只需要更新当前页数据（分页切换时）
+        # T 键同类搜索使用精确键而非普通关键词；把模式并入缓存键，
+        # 避免退出同类模式后仍复用上一次精确筛选结果。
         current_search_params = (
             f"{search_keyword}_{search_format}_{search_author}_"
-            f"{self._filter_signature()}"
+            f"{getattr(self, '_similar_search_core', '')}_{self._filter_signature()}"
         )
         page_change_only = False
 
@@ -671,14 +675,17 @@ class BookshelfScreen(Screen[None]):
                     # OR逻辑: 关键词1,关键词2
                     keywords = [k.strip() for k in search_keyword.split(",") if k.strip()]
                     search_logic = "or"
-                # 进一步按书名连接符号拆词元并规范化（空词元丢弃）
+                # 进一步按书名连接符号拆词元并规范化（空词元丢弃）。
+                # 注意：这里必须用 normalize_search_keyword 而非 normalize_book_title——
+                # 后者会删光标点（「小明，小红，小蓝的假日」→「小明小红小蓝的假日」），
+                # 而字段侧 normalize_match_text 保留逗号，导致永远匹配不上。
                 split_tokens = []
                 for kw in keywords:
                     for tok in re.split(r'[\s.\-—－~～_·、]+', kw):
                         tok = tok.strip()
                         if not tok:
                             continue
-                        norm = normalize_book_title(tok)
+                        norm = normalize_search_keyword(tok)
                         split_tokens.append(norm if norm else tok.lower())
                 keywords = [t for t in split_tokens if t]
             
@@ -708,8 +715,17 @@ class BookshelfScreen(Screen[None]):
                 library_condition and not library_condition.is_empty()
             )
 
+            # T 键同类搜索：按规范化核心书名键精确匹配，只保留同一本书的其他章节。
+            # 用键相等而非子串包含，避免短名（如「沉沦」）命中大量无关书。
+            if getattr(self, '_similar_search_core', ''):
+                core = self._similar_search_core
+                filtered_books = [
+                    b for b in all_books
+                    if normalize_book_title(getattr(b, 'title', '') or '') == core
+                ]
+                self._show_loading_animation(f"{get_global_i18n().t('book_on_loadding')}", progress=60)
             # 性能优化：批量处理书籍筛选
-            if (actual_search_format == "all" and actual_search_author == "all"
+            elif (actual_search_format == "all" and actual_search_author == "all"
                     and not keywords and not has_library_condition):
                 # 没有搜索条件时，直接使用所有书籍
                 filtered_books = all_books
@@ -1046,6 +1062,8 @@ class BookshelfScreen(Screen[None]):
     
     def _perform_search(self) -> None:
         """执行搜索操作"""
+        # 用户手动搜索时退出 T 键的同类精确匹配模式
+        self._similar_search_core = ""
         # 获取搜索输入框和格式筛选器的值
         search_input = self.query_one("#bookshelf-search-input", Input)
         format_filter = self.query_one("#bookshelf-format-filter", Select)
@@ -1065,7 +1083,7 @@ class BookshelfScreen(Screen[None]):
         # 根据开关决定是否自动清理书名
         if raw_keyword.strip():
             if smart_search_enabled:
-                normalized_keyword = normalize_book_title(raw_keyword.strip())
+                normalized_keyword = normalize_search_keyword(raw_keyword.strip())
                 if normalized_keyword and len(normalized_keyword) >= 1:
                     self._search_keyword = raw_keyword  # 显示原始关键词用于UI展示/历史记录
                     self._normalized_search_keyword = normalized_keyword  # 规范化后的关键词用于实际搜索
@@ -2974,6 +2992,8 @@ class BookshelfScreen(Screen[None]):
     def action_clear_search_params(self) -> None:
         """清除搜索参数"""
         self._search_keyword = ""
+        self._similar_search_core = ""
+        self._normalized_search_keyword = ""
         self._search_format = "all"
         self._search_author = "all"
         self._library_filter = None
@@ -3258,6 +3278,48 @@ class BookshelfScreen(Screen[None]):
             if 0 <= book_index < len(self._all_books):
                 book = self._all_books[book_index]
                 self._preview_book(book.path)
+
+    def action_find_similar(self) -> None:
+        """T 键 - 在书库内搜索当前光标书籍的其他章节（同类搜索）。
+
+        取当前行书名，用与合并模式相同的规范化规则提取核心书名键，然后按
+        【键完全相等】过滤书库。等价于「把书名关键字复制到搜索框」，但用
+        精确键匹配而非子串匹配，避免短名误命中大量无关书。
+        """
+        table = self.query_one("#books-table", DataTable)
+        row = getattr(table, 'cursor_row', None)
+        if row is None or not (0 <= row < len(table.rows)):
+            self.notify(get_global_i18n().t('common.find_similar_no_row'), severity="warning")
+            return
+        start_index = (self._current_page - 1) * self._books_per_page
+        idx = start_index + row
+        if not (0 <= idx < len(self._all_books)):
+            return
+        book = self._all_books[idx]
+        raw_title = (getattr(book, 'title', '') or '').strip()
+        if not raw_title:
+            return
+        core = normalize_book_title(raw_title)
+        if not core:
+            self.notify(get_global_i18n().t('common.find_similar_no_key'), severity="warning")
+            return
+
+        # 进入同类搜索模式：更新搜索框作为可视提示，重置分页并重新加载
+        self._similar_search_core = core
+        self._search_keyword = raw_title
+        self._normalized_search_keyword = raw_title
+        try:
+            search_input = self.query_one("#bookshelf-search-input", Input)
+            search_input.value = raw_title
+        except Exception:
+            pass
+        self._current_page = 1
+        self._load_books(raw_title, self._search_format, self._search_author, from_search=True)
+        count = len(self._all_books)
+        self.notify(
+            get_global_i18n().t('common.find_similar_result', title=core, count=count),
+            severity="information",
+        )
 
     def action_view_current_file(self) -> None:
         """f键 - 查看当前焦点书籍的文件"""
