@@ -143,6 +143,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         ("ctrl+t", "clear_tags", get_global_i18n().t('common.clear_tags')),
         ("T", "find_similar", get_global_i18n().t('common.shortcut_T')),
         ("c", "convert_traditional", get_global_i18n().t('batch_ops.shortcut_c')),
+        ("s", "typeset_books", get_global_i18n().t('batch_ops.shortcut_s')),
         ("r", "delete_selected", get_global_i18n().t('common.delete_selected')),
         ("R", "remove_missing", get_global_i18n().t('batch_ops.shortcut_R')),
         ("v", "preview_book", get_global_i18n().t('common.preview_book')),
@@ -229,6 +230,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                     Button(get_global_i18n().t("common.batch_set_categories"), id="set-categories-btn", variant="primary"),
                     Button(get_global_i18n().t("common.clear_tags"), id="clear-tags-btn", variant="warning"),
                     Button(get_global_i18n().t("common.trad_to_simp"), id="convert-traditional-btn", variant="primary"),
+                    Button(get_global_i18n().t("batch_ops.shortcut_s"), id="typeset-btn", variant="primary"),
                     Button(get_global_i18n().t("crawler.mark_crawled"), id="mark-crawled-btn", variant="primary"),
                     Button(get_global_i18n().t("crawler.unmark_crawled"), id="unmark-crawled-btn"),
                     Button(get_global_i18n().t("common.delete"), id="delete-btn", variant="error"),
@@ -255,8 +257,8 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                     id="search-author-filter",
                     prompt=get_global_i18n().t("bookshelf.select_source")
                 ),
-                    Button(get_global_i18n().t("library_filter.button"), id="filter-btn"),
                     Button(get_global_i18n().t("common.search"), id="search-btn"),
+                    Button(get_global_i18n().t("library_filter.button"), id="filter-btn"),
                     id="batch-ops-search-contain", classes="form-row"
                 ),
                 
@@ -473,22 +475,20 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         
         # 如果有排序列表，根据排序列表重新排序当前页的书籍
         if self._sorted_books:
-            # 创建路径到书籍对象的映射
+            # 按排序列表顺序重排。原实现用 list 做成员检查 + remove，
+            # 2.7 万本书时是 O(n²)（上亿次比较），是弹窗打开慢的主因；
+            # 这里改用 set 记录剩余路径，整体降为 O(n)。
             book_map = {book.path: book for book in filtered_books}
-            
-            # 按照排序列表的顺序重新排列书籍
+            remaining_paths = set(book_map)
             sorted_books = []
-            remaining_books = filtered_books.copy()
-            
-            # 先添加排序列表中的书籍
             for path in self._sorted_books:
-                if path in book_map and book_map[path] in remaining_books:
+                if path in remaining_paths:
                     sorted_books.append(book_map[path])
-                    remaining_books.remove(book_map[path])
-            
-            # 再添加剩余的书籍
-            sorted_books.extend(remaining_books)
-            
+                    remaining_paths.remove(path)
+
+            sorted_books.extend(
+                book for book in filtered_books if book.path in remaining_paths
+            )
             filtered_books = sorted_books
         else:
             # 如果没有排序列表，初始化排序列表为当前显示书籍的顺序
@@ -526,14 +526,16 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         # 创建全局排序序号映射
         global_sort_order = {}
         
-        # 确保排序列表只包含当前显示的书籍
+        # 确保排序列表只包含当前显示的书籍（同样避免 list 成员检查的 O(n²)）
         current_display_paths = [book.path for book in self._all_books]
-        filtered_sorted_books = [path for path in self._sorted_books if path in current_display_paths]
-        
-        # 添加当前显示但不在排序列表中的书籍
+        current_display_set = set(current_display_paths)
+        filtered_sorted_books = [path for path in self._sorted_books if path in current_display_set]
+
+        seen_paths = set(filtered_sorted_books)
         for path in current_display_paths:
-            if path not in filtered_sorted_books:
+            if path not in seen_paths:
                 filtered_sorted_books.append(path)
+                seen_paths.add(path)
         
         # 写回，避免已过滤掉的书籍路径长期残留在排序列表中
         self._sorted_books = filtered_sorted_books
@@ -1901,6 +1903,11 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         import asyncio
         asyncio.create_task(self._convert_traditional_to_simplified())
 
+    def action_typeset_books(self) -> None:
+        """s键 - 按当前排版规则重排选中的书籍"""
+        import asyncio
+        asyncio.create_task(self._typeset_selected_books())
+
     def action_delete_selected(self) -> None:
         """r键 - 删除选中的书籍"""
         self._delete_selected_books()
@@ -1949,6 +1956,8 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             await self._clear_tags_for_selected_books()
         elif event.button.id == "convert-traditional-btn":
             await self._convert_traditional_to_simplified()
+        elif event.button.id == "typeset-btn":
+            await self._typeset_selected_books()
         elif event.button.id == "remove-missing-btn":
             await self._remove_missing_books()
         elif event.button.id == "export-btn":
@@ -2384,6 +2393,50 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             callback=on_confirm
         )
 
+    async def _typeset_selected_books(self) -> None:
+        """按当前排版规则重排选中的 .txt 书籍内容"""
+        if not self.selected_books:
+            self.notify(
+                get_global_i18n().t("common.no_book_selected"),
+                severity="warning"
+            )
+            return
+
+        def on_confirm(confirmed: Optional[bool]) -> None:
+            if not confirmed:
+                return
+
+            async def typeset_async():
+                try:
+                    success_count = self.bookshelf.batch_typeset_books(list(self.selected_books))
+                    self.notify(
+                        get_global_i18n().t("batch_ops.books_typeset", count=success_count),
+                        severity="information"
+                    )
+                    self._load_books()
+                    self.selected_books.clear()
+                    self._clear_table_selection()
+                    self._update_status()
+                    # 文件内容已改动：关闭弹窗时统一刷新书库
+                    self._mark_changed()
+                except Exception as e:
+                    logger.error(f"重排书籍失败: {e}")
+                    self.notify(
+                        get_global_i18n().t("batch_ops.typeset_failed", error=str(e)),
+                        severity="error"
+                    )
+
+            asyncio.create_task(typeset_async())
+
+        self.app.push_screen(
+            ConfirmDialog(
+                theme_manager=self.theme_manager,
+                title=get_global_i18n().t("batch_ops.typeset_confirm"),
+                message=get_global_i18n().t("batch_ops.typeset_confirm_message")
+            ),
+            callback=on_confirm
+        )
+
     async def _clear_tags_for_selected_books(self) -> None:
         """清空选中书籍的标签"""
         if not self.selected_books:
@@ -2628,13 +2681,14 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             all_books = self.bookshelf.get_all_books()
             filtered_books = self._filter_books(all_books)
             current_display_paths = [book.path for book in filtered_books]
+            current_display_set = set(current_display_paths)
             
             # 如果排序列表为空，初始化排序列表为当前显示书籍的顺序
             if not self._sorted_books:
                 self._sorted_books = current_display_paths.copy()
             
             # 确保排序列表只包含当前显示的书籍
-            filtered_sorted_books = [path for path in self._sorted_books if path in current_display_paths]
+            filtered_sorted_books = [path for path in self._sorted_books if path in current_display_set]
             
             # 获取当前项在排序列表中的位置
             current_index = filtered_sorted_books.index(current_book_path)
@@ -2832,13 +2886,14 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         all_books = self.bookshelf.get_all_books()
         filtered_books = self._filter_books(all_books)
         current_display_paths = [book.path for book in filtered_books]
+        current_display_set = set(current_display_paths)
         
         # 如果排序列表为空，初始化排序列表为当前显示书籍的顺序
         if not self._sorted_books:
             self._sorted_books = current_display_paths.copy()
         
         # 确保排序列表只包含当前显示的书籍
-        filtered_sorted_books = [path for path in self._sorted_books if path in current_display_paths]
+        filtered_sorted_books = [path for path in self._sorted_books if path in current_display_set]
         
         # 获取当前光标所在书籍在排序列表中的位置
         if book_path not in filtered_sorted_books:
@@ -2932,13 +2987,14 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         all_books = self.bookshelf.get_all_books()
         filtered_books = self._filter_books(all_books)
         current_display_paths = [book.path for book in filtered_books]
+        current_display_set = set(current_display_paths)
         
         # 如果排序列表为空，初始化排序列表为当前显示书籍的顺序
         if not self._sorted_books:
             self._sorted_books = current_display_paths.copy()
         
         # 确保排序列表只包含当前显示的书籍
-        filtered_sorted_books = [path for path in self._sorted_books if path in current_display_paths]
+        filtered_sorted_books = [path for path in self._sorted_books if path in current_display_set]
         
         # 获取当前光标所在书籍在排序列表中的位置
         if book_path not in filtered_sorted_books:

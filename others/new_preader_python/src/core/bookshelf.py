@@ -1317,6 +1317,71 @@ class Bookshelf:
         
         return success_count
 
+    def batch_typeset_books(self, book_paths: List[str]) -> int:
+        """
+        批量按当前排版规则重排已落盘的 .txt 书籍。
+
+        用于旧文件复用新的排版修复（标点回粘、智能分段、空格/空行清理等）。
+        只处理 .txt；内容与重排结果一致时跳过，避免无谓写盘。
+
+        Args:
+            book_paths: 书籍路径列表
+
+        Returns:
+            int: 成功重排的书籍数量
+        """
+        from src.utils.book_typeset import build_body
+
+        success_count = 0
+        for path in book_paths:
+            abs_path = os.path.abspath(path)
+            normalized_path = os.path.normpath(abs_path)
+
+            matched_path = None
+            for book_path in self.books.keys():
+                if book_path == abs_path or book_path == normalized_path:
+                    matched_path = book_path
+                    break
+                if os.path.exists(abs_path) and os.path.exists(book_path):
+                    try:
+                        if os.path.samefile(book_path, abs_path):
+                            matched_path = book_path
+                            break
+                    except OSError:
+                        pass
+
+            if not matched_path or matched_path not in self.books:
+                continue
+
+            book = self.books[matched_path]
+            if not str(book.path).lower().endswith('.txt'):
+                logger.info(f"跳过非 txt 书籍: {book.title}")
+                continue
+
+            try:
+                content = book.get_content()
+                if not content:
+                    logger.warning(f"无法获取书籍内容: {book.title}")
+                    continue
+
+                typeset_content = build_body(book.title, {'content': content})
+                if typeset_content == content:
+                    logger.info(f"书籍内容无需重排: {book.title}")
+                    continue
+
+                with open(book.path, 'w', encoding='utf-8') as f:
+                    f.write(typeset_content)
+                book.modified_time = datetime.now()
+                if self.db_manager.update_book(book):
+                    success_count += 1
+                    logger.info(f"成功重排书籍: {book.title}")
+                else:
+                    logger.error(f"更新数据库失败: {book.title}")
+            except Exception as e:
+                logger.error(f"重排书籍失败: {book.title}, 错误: {e}")
+
+        return success_count
+
     def verify_and_remove_missing_books(self) -> Tuple[int, List[str]]:
         """
         验证并删除不存在的书籍

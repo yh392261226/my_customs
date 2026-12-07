@@ -115,6 +115,10 @@ _WRAP_OTHER_HEAD = (_OPEN + r'(?:' + _ARABIC + r'|' + _ROMAN + r'|' + _EN_WORD_M
                    + r'(?:' + _UNIT_CH + r'|\s*\S.*)')     # 需后接单位或标题文字
 _WRAP_OTHER_LEAD = _OPEN + r'(?:' + _ARABIC + r'|' + _ROMAN + r'|' + _EN_WORD_MULTI + r')' + _CLOSE
 
+# 数字后接分隔符（12. / 12)）才算章节标记；后面紧跟数字的是小数 / 编号（1.25、0.95），
+# 不能当作章节，否则正文里的数值会被错切成章节标题。
+_NUM_SEP = r'[\.\)）](?!\d)'
+
 # 行级章节标题「核心」：标题行以章节号开头。
 # HEAD 版（用于判定是否为章节标题，允许包裹其它数字后接标题文字）；
 # LEAD 版（用于从已确认标题里取出开头的章节号标记，不做贪心后接）。
@@ -125,7 +129,7 @@ _HEAD_CORE = (
     + r'|' + _PREFIX_CH + _NUM + _UNIT_VOL                       # 第X章/回/节/页…（必须带章节单位）
     + r'|' + _PREFIX_OTHER + _NUM + _UNIT_CH + r'?'
     + r'|(?:' + _ARABIC + r'|' + _CN + r')' + _UNIT_CH          # 12章 / 三章 / III章
-    + r'|(?:' + _ARABIC + r'|' + _CN + r')[\.）\)]'             # 12. / 12) / 12）（去掉枚举逗号、，避免「三、四十岁」误判）
+    + r'|(?:' + _ARABIC + r'|' + _CN + r')' + _NUM_SEP        # 12. / 12) / 12）（排除 1.25 这类数值）
     + r'|(?:' + _ARABIC + r'|' + _CN + r'|' + _ROMAN2 + r')(?:[\s　]|$)'   # 二十 终章 / 12 / XII（后接空白或行尾；罗马需≥2位）
     + r'|' + _ROMAN2 + r'(?:[\.、\)）])?'                       # 罗马数字 XII / III.
 )
@@ -136,7 +140,7 @@ _LEAD_CORE = (
     + r'|' + _PREFIX_CH + _NUM + _UNIT_VOL
     + r'|' + _PREFIX_OTHER + _NUM + _UNIT_CH + r'?'
     + r'|(?:' + _ARABIC + r'|' + _CN + r')' + _UNIT_CH
-    + r'|(?:' + _ARABIC + r'|' + _CN + r')[\.）\)]'
+    + r'|(?:' + _ARABIC + r'|' + _CN + r')' + _NUM_SEP
     + r'|(?:' + _ARABIC + r'|' + _CN + r'|' + _ROMAN2 + r')(?:[\s　]|$)'
     + r'|' + _ROMAN2 + r'(?:[\.、\)）])?'
 )
@@ -154,7 +158,7 @@ _INLINE_SPLIT_RE = re.compile(
     + r'|' + _PREFIX_CH + _NUM + _UNIT_VOL                   # 第X章/回/节/页…（不含卷/篇/部/部分）
     + r'|' + _PREFIX_OTHER + _NUM                           # Chapter/EP/No/#… + 数字
     + r'|(?:' + _ARABIC + r'|' + _CN + r')' + _UNIT_CH      # 12章 / 三章 / III章
-    + r'|(?:' + _ARABIC + r'|' + _CN + r')[\.）\)]'         # 12. / 12) （不含枚举逗号、）
+    + r'|(?:' + _ARABIC + r'|' + _CN + r')' + _NUM_SEP     # 12. / 12) （排除 1.25 这类数值）
     + r'|(?:' + _ARABIC + r'|' + _CN + r'|' + _ROMAN2 + r'|' + _EN_WORD_MULTI + r')' + _UNIT_CH
     + r'|' + _ROMAN2 + r'(?:[\.、\)）])?',
     re.IGNORECASE,
@@ -167,7 +171,7 @@ _CHAPTER_NUMBER_RE = re.compile(
     + r'|' + _PREFIX_CH + _NUM + _UNIT_VOL                   # 第5章 / 第一章
     + r'|' + _PREFIX_OTHER + _NUM + _UNIT_CH + r'?'         # Chapter 3 / 章节 7
     + r'|' + _NUM + _UNIT_CH                               # 单位：12章 / 三章 / III章
-    + r'|' + _NUM + r'[\.）\)]',                           # 分隔符：12. / 12)
+    + r'|' + _NUM + _NUM_SEP,                              # 分隔符：12. / 12)（排除 1.25）
     re.IGNORECASE,
 )
 
@@ -190,6 +194,11 @@ _CLOSE_QUOTES = set('”」』’')
 _LEADIN_TAIL = ('：', ':', '“', '「', '『', '"', '‘', "'", '—', '——', '（', '(')
 # 单段最大字符数：超过则在该句/片段边界处收束另起一段
 _MAX_PARA_LEN = 180
+# 只能依附前文的标点：落在片段/段落开头说明分段点错了，需回粘到上一段末尾。
+# 引号后的「，」「。」「……」、括号收尾的「】」等都属于这种情况。
+_ATTACH_PREV = set('，。、；：？！….,;:!?）」』”’】〉》〕］｝)]}>')
+# 只能依附后文的标点：落在段落结尾说明下一段被错切出去，需把下一段接回来。
+_ATTACH_NEXT = set('“‘「『（(《〈【〔［｛([{<')
 
 
 def _normalize_fullwidth(text: str) -> str:
@@ -216,6 +225,17 @@ def _normalize_fullwidth(text: str) -> str:
         else:
             out.append(ch)
     return ''.join(out)
+
+
+def _normalize_cn_spaces(text: str) -> str:
+    """删除中文之间、中文与中文标点之间的半角空格（英文/数字周围保留）。"""
+    if not text:
+        return text
+    text = re.sub(r'(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])', '', text)
+    text = re.sub(r'(?<=[\u4e00-\u9fff])[ \t]+(?=[，。！？、；：）」』”’】》])', '', text)
+    text = re.sub(r'(?<=[“「『（【])[ \t]+(?=[\u4e00-\u9fff])', '', text)
+    text = re.sub(r'(?<=[，。！？、；：）」』”’】》…])[ \t]+(?=[\u4e00-\u9fff])', '', text)
+    return text
 
 
 def _segment_with_quotes(text: str) -> list:
@@ -276,6 +296,30 @@ def _segment_with_quotes(text: str) -> list:
     return segs
 
 
+def _split_long_text(txt: str, max_len: int) -> list:
+    """超长且缺少句末标点的 text 片段：优先在逗号/顿号处切，最后按长度兜底。
+
+    部分站点正文几乎不加句号，单片段可达上千字；仅靠句末标点切分会产生
+    无法阅读的超长段落。这里只处理 text 片段，引号内的完整引语不受影响。
+    """
+    if len(txt) <= max_len * 2:
+        return [txt]
+    parts = []
+    buf = ''
+    for ch in txt:
+        buf += ch
+        if ch in '，、；：' and len(buf) >= max_len:
+            parts.append(buf)
+            buf = ''
+    if buf:
+        while len(buf) > max_len * 2:
+            parts.append(buf[:max_len])
+            buf = buf[max_len:]
+        if buf:
+            parts.append(buf)
+    return parts
+
+
 def _smart_paragraphs(text: str, max_len: int = _MAX_PARA_LEN) -> list:
     """
     把一段「无换行」的正文智能聚合为多个自然段落（不含缩进）。
@@ -287,7 +331,22 @@ def _smart_paragraphs(text: str, max_len: int = _MAX_PARA_LEN) -> list:
     - 引语结束回到叙述（quote -> text）时另起一段。
     - 连续叙述按长度聚合，超过 max_len 后在片段边界收束，避免一整面“文字墙”。
     """
-    segs = _segment_with_quotes(text)
+    raw_segs = _segment_with_quotes(text)
+    segs = []
+    for idx, (kind, txt) in enumerate(raw_segs):
+        # 嵌在句子中间的短引语（如「想在这用自己的身体“过把瘾”了」）只是
+        # 句中引用/强调，不是对话，不能独立成段。判据：前后都是正文、内部
+        # 不含句末标点且很短；对话式引语（较长或带标点）仍按原规则独立成段。
+        if (kind == 'quote' and 0 < idx < len(raw_segs) - 1
+                and raw_segs[idx - 1][0] == 'text'
+                and raw_segs[idx + 1][0] == 'text'):
+            inner = txt[1:-1]
+            if inner and len(inner) <= 8 and not any(p in inner for p in _SENT_END):
+                kind = 'text'
+        if kind == 'text' and len(txt) > max_len * 2:
+            segs.extend(('text', part) for part in _split_long_text(txt, max_len))
+        else:
+            segs.append((kind, txt))
     paras = []
     cur = []
     cur_len = 0
@@ -297,6 +356,7 @@ def _smart_paragraphs(text: str, max_len: int = _MAX_PARA_LEN) -> list:
         t = txt.strip()
         if not t:
             continue
+        prev_tail = ''.join(cur)[-1] if cur else ''
         break_before = False
         if cur:
             if kind == 'quote':
@@ -308,6 +368,16 @@ def _smart_paragraphs(text: str, max_len: int = _MAX_PARA_LEN) -> list:
             else:  # text：引语结束后的叙述另起一段
                 if last_kind == 'quote':
                     break_before = True
+            # 段落过长则强制断开；延后到此处判断，才能检查下一段是否以续接标点开头
+            if cur_len >= max_len:
+                break_before = True
+            # 「」后紧跟的 ，。』】…… 等必须留在上一段；
+            # 上一段以开引号/括号结尾时，当前片段也必须回并，不能错切成新段。
+            # 但段落已超过 2 倍上限时不能再无限让步，否则会攒出上千字长段；
+            # 段首标点由 _repair_paragraph_boundaries 负责回粘。
+            if ((t[0] in _ATTACH_PREV or prev_tail in _ATTACH_NEXT)
+                    and cur_len < max_len * 2):
+                break_before = False
         if break_before:
             paras.append(''.join(cur))
             cur = []
@@ -318,16 +388,79 @@ def _smart_paragraphs(text: str, max_len: int = _MAX_PARA_LEN) -> list:
         cur_len += len(txt)
         last_kind = kind
         last_tail = t[-1] if t else ''
-        # 段落过长则强制在下一片段前断开
-        if cur_len >= max_len:
-            paras.append(''.join(cur))
-            cur = []
-            cur_len = 0
-            last_kind = None
-            last_tail = ''
     if cur:
         paras.append(''.join(cur))
     return [p for p in paras if p.strip()]
+
+
+_INLINE_QUOTE_RE = re.compile(r'^[“"]([^”"]{1,8})[”"]$')
+
+
+def _merge_inline_quote_paragraphs(paragraphs: list) -> list:
+    """把已经独立成段的句中短引用并回上下文。
+
+    旧文件里「……身体」/「“过把瘾”」/「了。……」已被错切成三段；
+    重排时单看短引用段无法判断它是引用还是对话，这里结合上下文：
+    前一段尚未以句末标点收束时，视为句中引用，前后三段并为一段。
+    """
+    out = []
+    i = 0
+    n = len(paragraphs)
+    while i < n:
+        p = paragraphs[i].strip()
+        m = _INLINE_QUOTE_RE.match(p) if p else None
+        if m and not any(ch in m.group(1) for ch in _SENT_END):
+            if out:
+                prev_tail = out[-1][-1] if out[-1] else ''
+                if prev_tail not in _SENT_END and i + 1 < n:
+                    out[-1] += p + paragraphs[i + 1].strip()
+                    i += 2
+                    continue
+                if prev_tail in _SENT_END:
+                    out[-1] += p
+                    i += 1
+                    continue
+        out.append(p)
+        i += 1
+    return out
+
+
+def _repair_paragraph_boundaries(paragraphs: list) -> list:
+    """修正段落边界上的孤立标点，避免出现「，/。/】」独占一行或挂在段尾。
+
+    - 段首若以只能依附前文的标点开头（如引号后的「，」「。」「……」、
+      括号的收尾「】」），把这些标点回粘到上一段末尾；
+    - 段尾若以开引号/开括号结尾，把下一段接回来；
+    - 全文首段没有上文可依附，直接丢弃这类残留标点。
+    """
+    repaired = []
+    for para in paragraphs:
+        p = para.strip()
+        if not p:
+            continue
+        if not repaired:
+            while p and p[0] in _ATTACH_PREV:
+                p = p[1:].lstrip()
+            if p:
+                repaired.append(p)
+            continue
+
+        # 上一段未闭合的开引号/括号：当前整段都应接回去
+        if repaired[-1][-1] in _ATTACH_NEXT:
+            repaired[-1] += p
+            continue
+
+        moved = False
+        while p and p[0] in _ATTACH_PREV:
+            repaired[-1] += p[0]
+            p = p[1:].lstrip()
+            moved = True
+        if moved and repaired[-1][-1] in _ATTACH_NEXT:
+            repaired[-1] += p
+            continue
+        if p:
+            repaired.append(p)
+    return repaired
 
 
 def reflow_paragraphs(text: str, indent: str = _INDENT,
@@ -347,29 +480,57 @@ def reflow_paragraphs(text: str, indent: str = _INDENT,
 
     paragraphs = []
     for block in blocks:
-        block = block.strip()
-        if not block:
+        # 只去掉换行，保留行首缩进：已排版文本用缩进标记段落起点，
+        # 重复重排时才能识别原有段落边界（见下方多行分支）。
+        block = block.strip('\n')
+        if not block.strip():
             continue
 
         # 跳过残留的 Markdown 标题行（# 书名 / ## 章节）：否则会作为正文段落出现
-        if re.match(r'^#{1,6}\s+\S', block):
+        if re.match(r'^#{1,6}\s+\S', block.lstrip()):
             continue
 
-        # 段落内有换行：合并软换行为一段（去掉每行首尾空白）
+        # 站点残留的孤立竖线分隔符，不是正文
+        if re.fullmatch(r'[|｜]{1,5}', block.strip()):
+            continue
+
+        # 段落内有换行：合并软换行后仍需智能分段。
+        # 旧实现直接把整个 block 拼成一行，导致整章变成一个超长段落（最长见过 10 万字）。
         if '\n' in block:
-            lines = [ln.strip() for ln in block.split('\n')]
-            lines = [ln for ln in lines if ln]
-            if lines:
-                merged = _normalize_fullwidth(''.join(lines))
-                paragraphs.append(indent + merged)
+            groups = []
+            buf = []
+            for ln in block.split('\n'):
+                if not ln.strip():
+                    continue
+                if re.fullmatch(r'[|｜]{1,5}', ln.strip()):
+                    continue
+                # 缩进行视为新段落起点，其余行是上一段的软换行
+                if ln.startswith(indent) and buf:
+                    groups.append(''.join(buf))
+                    buf = []
+                buf.append(ln.strip())
+            if buf:
+                groups.append(''.join(buf))
+            for group in groups:
+                merged = _normalize_cn_spaces(_normalize_fullwidth(group))
+                for p in _smart_paragraphs(merged, max_para_len):
+                    paragraphs.append(p)
             continue
 
         # 单行长文本：智能分段（引号成句、对话独立、按长度收束），
         # 替代原先「见句末标点就换行」的生硬切分。
         for p in _smart_paragraphs(block, max_para_len):
-            paragraphs.append(indent + _normalize_fullwidth(p))
+            paragraphs.append(_normalize_cn_spaces(_normalize_fullwidth(p)))
 
-    return paragraphs
+    paragraphs = _merge_inline_quote_paragraphs(paragraphs)
+    # 句中引用合并后可能把相邻长段拼得过长，再按句/长度收束一次
+    reflowed = []
+    for p in paragraphs:
+        if len(p) > max_para_len * 2:
+            reflowed.extend(_smart_paragraphs(p, max_para_len))
+        else:
+            reflowed.append(p)
+    return [indent + p for p in _repair_paragraph_boundaries(reflowed)]
 
 
 def roman_to_int(s: str):
@@ -559,6 +720,43 @@ def strip_leading_title(content: str, title: str) -> str:
     return '\n'.join(lines[i:])
 
 
+def _strip_leading_meta(content: str, title: str = '') -> str:
+    """剥离正文开头重复的书名 / 作者 / 来源等元信息行。
+
+    站点常在每章正文前重复输出「【书名】(范围) 作者:xxx」这类行，
+    与书籍标题行、章节标题并存会显得很乱。只处理正文最前面几行、
+    以《/【开头且不含句末标点的短行，以及显式的作者/来源行，
+    避免误伤以书名开头的正常叙述。
+    """
+    if not content:
+        return content
+    lines = content.split('\n')
+    i = 0
+    skipped = 0
+    title_s = (title or '').strip()
+    while i < len(lines) and skipped < 6:
+        s = lines[i].strip()
+        if not s:
+            i += 1
+            continue
+        is_meta = False
+        if s.startswith(('【', '《')) and len(s) <= 120 and not any(p in s for p in '。！？!？，'):
+            is_meta = True
+        elif title_s and s == title_s:
+            is_meta = True
+        elif re.match(r'^(作者|来源|首发|字数|价格)[:：]', s) and len(s) <= 120:
+            # 站点偶尔把「作者:xxx 日期 pixiv === 正文」粘在同一行；
+            # 这行长行必须保留，否则会把整段正文一起删掉。
+            is_meta = True
+        if not is_meta:
+            break
+        i += 1
+        skipped += 1
+        while i < len(lines) and not lines[i].strip():
+            i += 1
+    return '\n'.join(lines[i:])
+
+
 def split_chapters(content: str) -> list:
     """
     把正文切分为章节列表 [{'title': ..., 'content': ...}]，
@@ -710,23 +908,24 @@ def typeset_body(title: str, chapters: list = None, single_content: str = None) 
             # 无章节语义的引子/正文块（未命名章节 / 全文）直接作为正文排版，
             # 避免给书籍开头的书名/作者/章节范围说明等凭空生成「章节 1」标题
             if raw_title in ("未命名章节", "全文"):
-                paras = reflow_paragraphs(ch.get('content', ''))
+                paras = reflow_paragraphs(_strip_leading_meta(ch.get('content', ''), title))
                 parts.extend(paras)
                 parts.append("")
                 continue
             label = normalize_chapter_title(raw_title, i + 1)
-            paras = reflow_paragraphs(ch.get('content', ''))
+            paras = reflow_paragraphs(_strip_leading_meta(ch.get('content', ''), title))
             parts.append(label)
             parts.append("")
             parts.extend(paras)
             parts.append("")  # 章节之间空行分隔
     elif single_content:
-        paras = reflow_paragraphs(single_content)
+        paras = reflow_paragraphs(_strip_leading_meta(single_content, title))
         parts.extend(paras)
         parts.append("")
 
     # 合并并去掉尾部多余空行，最后补一个换行
     text = "\n".join(parts).rstrip()
+    text = re.sub(r'\n{3,}', '\n\n', text)   # 章节/段落之间只保留一个空行
     return text + "\n"
 
 
