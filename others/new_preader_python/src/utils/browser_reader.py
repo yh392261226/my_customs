@@ -814,6 +814,9 @@ EXTRA_READER_JS = r"""
     if (!searchResults[idx]) return;
     highlightSearchResult(idx);
   }
+  // 顶层搜索面板在另一个 script 作用域中通过 postMessage 调用本函数；
+  // 只声明在 IIFE 内会让 Ctrl-F 可用但面板跳转报 ReferenceError。
+  window.gotoSearchResult = gotoSearchResult;
 
   function updateActiveSearchItem(index){
     var list = document.getElementById('searchResults');
@@ -13775,7 +13778,7 @@ class BrowserReader:
                 '          if (typeof window.searchText === "function") { window.searchText(); }\n'
                 '          postSearchResults();\n'
                 '        }\n'
-                '        else if (d.action === "search-goto") { gotoSearchResult(parseInt(d.value, 10) || 0); }\n'
+                '        else if (d.action === "search-goto") { var gi = parseInt(d.value, 10) || 0; if (typeof window.gotoSearchResult === "function") { window.gotoSearchResult(gi); } else if (typeof window.highlightSearchResult === "function") { window.highlightSearchResult(gi); } }\n'
                 '        else if (d.action === "searchNext") { window.searchNext(); }\n'
                 '        else if (d.action === "bookmarks-request") { postBookmarks(); }\n'
                 '        else if (d.action === "bookmark-add") {\n'

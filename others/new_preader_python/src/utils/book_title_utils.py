@@ -80,11 +80,37 @@ _VOLUME_RANGE_RULE = (
     re.compile(r'([（(]\s*第[一二三四五六七八九十百千万\d]+[卷部篇集])\s+[\d\s\-–—－]+([）)])'),
     r'\1\2',
 )
+_CHAPTER_NUM = r'[\d一二三四五六七八九十百千万]+'
+_CHAPTER_MARK = rf'第\s*{_CHAPTER_NUM}(?:\s*[-–—－~～]\s*{_CHAPTER_NUM})?'
+# 章节标记后允许紧跟标点、括号、空白、数字或结束；不允许直接跟汉字，
+# 避免把「第1章的秘密」这类以章节字样开头的正常书名误剥。
+_CHAPTER_BOUNDARY = r'(?=\W|\d|$|续写版|续篇|完结版|内容简介|内容|简介|全文)'
+
 CHAPTER_PATTERNS = [
+    # 书名前缀 +「第X章 / 第X-Y章 + 章节标题/标签」整段都是章节信息，
+    # 直接剥离，只保留书名前缀。要求第X章前已有内容，避免把
+    # 「第32章 内门深似海」这种没有书名的章节标题整条删空。
+    (
+        re.compile(
+            rf'^(.+?)\s*[（(]?\s*{_CHAPTER_MARK}\s*[章节回](?:全|完|完结)?'
+            + _CHAPTER_BOUNDARY + r'.*$'
+        ),
+        r'\1',
+    ),
+    # 第X-Y章 / 第X－Y回 —— 章节范围；单个「第X章」规则覆盖不到。
+    # 用后顾/前瞻确保「第X章的秘密」这类以章节字样开头的正常书名不被误剥。
+    re.compile(rf'\s*{_CHAPTER_MARK}\s*[章节回](?:全|完|完结)?{_CHAPTER_BOUNDARY}'),
+    # 通用卷号段：（卷 1.1-1.9）、（卷1.10）。这类只有「卷+编号」，
+    # 不像「第X卷」那样携带卷册区分信息，整段视为章节/卷号噪声剥离。
+    re.compile(r'\s*[（(]\s*卷\s*[\d\s.\-–—－~～]+[）)]'),
     # （序-数字）如（序-21）、（序-6）
     re.compile(r'[（(]\s*序\s*[-–—－]\s*(\d+)\s*[）)]'),
     # （数字.数字-数字.数字）如（1.1-2.155）— 子章节范围
     re.compile(r'[（(]\s*(\d+\.\d+)\s*[-–—－]\s*(\d+\.\d+)[^）)]*[）)]'),
+    # 裸章节范围：1.1-3.1、1-1.5、1~9章、3-4回。书名后直接出现时也属于编号。
+    re.compile(r'\s*\d+\.\d+\s*[-–—－~～]\s*\d+'),
+    re.compile(r'\s*\d+\s*[-–—－~～]\s*\d+\.\d+'),
+    re.compile(r'\s*\d+\s*[-–—－~～]\s*\d+\s*[章节回话]'),
     # （数字-数字+附加内容）如（1-14+番外 欣然篇之迷奸表哥）、（1-47）、(1－28)
     re.compile(r'[（(]\s*(\d+)\s*[-–—－]\s*(\d+)[^）)]*[）)]'),
     # （数字）单独
@@ -92,7 +118,7 @@ CHAPTER_PATTERNS = [
     # 第X章 / 第X回 —— 章节级单位，剥掉。
     # 注意：这里【故意不含】卷/部/篇/集。它们标识不同卷册，必须保留在书名键里，
     # 否则「第一部/第二部」「第一卷/第二卷」会被错误归为同一本书。
-    re.compile(r'\s*第\s*[\d一二三四五六七八九十百千万]+\s*[章节回]\s*'),
+    re.compile(r'\s*第\s*[\d一二三四五六七八九十百千万]+\s*[章节回](?:全|完|完结)?' + _CHAPTER_BOUNDARY),
     # 上/中/下 —— 卷册标识，保留（「狩猎上」「狩猎下」应分成两组）。
     # 早期实现在此剥掉行尾裸「上/中/下」，把「天下」毁成「天」「七上」毁成「七」，
     # 且令上下部混为一组。仅剥「完结/完」这类状态标记。
@@ -108,8 +134,9 @@ CHAPTER_PATTERNS = [
     re.compile(r'\s*(?:全|共)\s*\d+\s*[章节回话篇]\s*(?:完)?\s*$'),
     # 末尾数字范围（含紧贴书名的情况，如「狩猎11-19」）
     re.compile(r'\s*\d+\s*[-–—－]\s*\d+\s*$'),
-    # 完结/完 —— 状态标记；放在数字范围之后，处理「11-19完」这类组合
-    re.compile(r'\s*[（(]?\s*(?:完结|完)\s*[）)]?\s*$'),
+    # 完结/全本/序章等 —— 状态或章节序标记；放在数字范围之后，
+    # 处理「11-19完」「（全本）」「（序章）」这类组合。
+    re.compile(r'\s*[（(]?\s*(?:全本|完本|全集|完结|序章|完|全)\s*[）)]?\s*$'),
     # 末尾纯数字
     re.compile(r'\s*[-–—－]?\s*\d+\s*$'),
     # 末尾空格+数字
@@ -131,8 +158,12 @@ def remove_chapter_info(title: str) -> str:
         # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
         vol_re, vol_repl = _VOLUME_RANGE_RULE
         result = vol_re.sub(vol_repl, result).strip()
-        for pattern in CHAPTER_PATTERNS:
-            result = pattern.sub('', result).strip()
+        for rule in CHAPTER_PATTERNS:
+            if isinstance(rule, tuple):
+                pattern, replacement = rule
+                result = pattern.sub(replacement, result).strip()
+            else:
+                result = rule.sub('', result).strip()
         if result == prev:
             break
         prev = result
@@ -243,8 +274,12 @@ def normalize_search_keyword(title: str) -> str:
         # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
         vol_re, vol_repl = _VOLUME_RANGE_RULE
         result = vol_re.sub(vol_repl, result).strip()
-        for pattern in CHAPTER_PATTERNS:
-            result = pattern.sub('', result).strip()
+        for rule in CHAPTER_PATTERNS:
+            if isinstance(rule, tuple):
+                pattern, replacement = rule
+                result = pattern.sub(replacement, result).strip()
+            else:
+                result = rule.sub('', result).strip()
         if result == prev:
             break
         prev = result
