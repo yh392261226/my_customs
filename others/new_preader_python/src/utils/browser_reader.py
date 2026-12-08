@@ -1057,8 +1057,58 @@ LOCK_SCREEN_JS = r"""
     try { return JSON.parse(localStorage.getItem(brKey(id)) || 'null'); }
     catch(e){ return null; }
   }
-  function brSave(id, data){ localStorage.setItem(brKey(id), JSON.stringify({ locked: true, data: data })); }
-  function brClear(id){ localStorage.removeItem(brKey(id)); }
+  // 大书加密后的密文可能超过 localStorage 配额（约 5MB）。先整体写入；
+  // 配额不足时只保留轻量锁屏标记，密文改存 IndexedDB，避免静默失败。
+  function brSave(id, data){
+    try { localStorage.setItem(brKey(id), JSON.stringify({ locked: true, data: data })); return Promise.resolve(); }
+    catch(e){}
+    try { localStorage.setItem(brKey(id), JSON.stringify({ locked: true, data: '' })); } catch(e2) {}
+    return brIDBPut(id, data);
+  }
+  function brOpenDB(){
+    return new Promise(function(resolve, reject){
+      if(!window.indexedDB){ reject(new Error('当前浏览器不支持 IndexedDB')); return; }
+      var req = indexedDB.open('br_lock_v1_db', 1);
+      req.onupgradeneeded = function(){ var db = req.result; if(!db.objectStoreNames.contains('blobs')) db.createObjectStore('blobs'); };
+      req.onsuccess = function(){ resolve(req.result); };
+      req.onerror = function(){ reject(req.error || new Error('无法打开本地数据库')); };
+    });
+  }
+  function brIDBPut(id, data){
+    return brOpenDB().then(function(db){
+      return new Promise(function(resolve, reject){
+        var tx = db.transaction('blobs', 'readwrite');
+        tx.objectStore('blobs').put(data, id);
+        tx.oncomplete = function(){ db.close(); resolve(); };
+        tx.onerror = function(){ db.close(); reject(tx.error || new Error('写入本地数据库失败')); };
+        tx.onabort = function(){ db.close(); reject(tx.error || new Error('写入本地数据库被中止')); };
+      });
+    });
+  }
+  function brIDBGet(id){
+    return brOpenDB().then(function(db){
+      return new Promise(function(resolve, reject){
+        var tx = db.transaction('blobs', 'readonly');
+        var req = tx.objectStore('blobs').get(id);
+        req.onsuccess = function(){ db.close(); resolve(req.result || ''); };
+        req.onerror = function(){ db.close(); reject(req.error || new Error('读取本地数据库失败')); };
+      });
+    });
+  }
+  function brIDBDel(id){
+    return brOpenDB().then(function(db){
+      return new Promise(function(resolve, reject){
+        var tx = db.transaction('blobs', 'readwrite');
+        tx.objectStore('blobs').delete(id);
+        tx.oncomplete = function(){ db.close(); resolve(); };
+        tx.onerror = function(){ db.close(); reject(tx.error || new Error('删除本地数据库记录失败')); };
+      });
+    });
+  }
+  function brClear(id){
+    try { localStorage.removeItem(brKey(id)); } catch(e) {}
+    brIDBDel(id).catch(function(){});
+  }
   function brB64(bytes){
     var s=''; for (var i=0;i<bytes.length;i++) s+=String.fromCharCode(bytes[i]); return btoa(s);
   }
@@ -1129,19 +1179,29 @@ LOCK_SCREEN_JS = r"""
     if(!brHasCrypto()){ brMsg('当前环境不支持加密锁屏'); return; }
     var id=brBookId(); var rec=brGet(id);
     if(!rec){ brHide(); return; }
-    brDecrypt(rec.data, pwd).then(function(content){
-      var ce=document.getElementById('content'); if(ce) ce.innerHTML=content;
-      // 恢复锁屏前的滚动位置（重插 innerHTML 会重置到顶部）
-      if (brSavedScroll) { requestAnimationFrame(function(){ window.scrollTo(0, brSavedScroll); }); }
-      brHide(); brClear(id); if(pe) pe.value=''; brResetEye('brLockEye', 'brLockPwd'); brMsg('');
-    }).catch(function(){ brMsg('密码错误，请重试'); });
+    // 密文可能存于 localStorage（小书）或 IndexedDB（大书，配额不足时）
+    var dataPromise = rec.data ? Promise.resolve(rec.data) : brIDBGet(id);
+    dataPromise.then(function(data){
+      if(!data){ brMsg('锁屏数据丢失，请重新设置锁屏'); brHide(); return; }
+      return brDecrypt(data, pwd).then(function(content){
+        var ce=document.getElementById('content'); if(ce) ce.innerHTML=content;
+        // 恢复锁屏前的滚动位置（重插 innerHTML 会重置到顶部）
+        if (brSavedScroll) { requestAnimationFrame(function(){ window.scrollTo(0, brSavedScroll); }); }
+        brHide(); brClear(id); if(pe) pe.value=''; brResetEye('brLockEye', 'brLockPwd'); brMsg('');
+      });
+    }).catch(function(e){
+      var en = (e && e.name) || '';
+      brMsg(en === 'OperationError' ? '密码错误，请重试' : ('解锁失败：' + ((e && e.message) || e || '未知错误')));
+    });
   }
   function brLock(pwd){
     if(!brHasCrypto()){ alert('当前浏览器不支持加密锁屏（需通过 https 或本地文件打开）'); return Promise.reject('no-crypto'); }
     var ce=document.getElementById('content'); var content=ce?ce.innerHTML:'';
     brSavedScroll = window.scrollY;  // 锁屏前记录窗口滚动位置
     return brEncrypt(content, pwd).then(function(b64){
-      brSave(brBookId(), b64); if(ce) ce.innerHTML=''; brShow();
+      return brSave(brBookId(), b64);
+    }).then(function(){
+      if(ce) ce.innerHTML=''; brShow();
     });
   }
   function brToggleEye(btnId, inputId){
@@ -1170,7 +1230,11 @@ LOCK_SCREEN_JS = r"""
     var p1=document.getElementById('brSetPwd1'), mm=document.getElementById('brSetPwdMsg');
     var v1=p1?p1.value:'';
     if(!v1){ if(mm) mm.textContent='请输入锁屏密码'; return; }
-    brLock(v1).then(function(){ brCloseSet(); }).catch(function(){});
+    brLock(v1).then(function(){ brCloseSet(); }).catch(function(e){
+      var msg = (e && e.message) ? e.message : String(e || '未知错误');
+      if(mm) mm.textContent = '锁屏失败：' + msg;
+      console.error('[brLock] 锁屏失败', e);
+    });
   }
   function brTrigger(){
     if(document.documentElement.classList.contains('br-locked')) return;
@@ -1178,11 +1242,20 @@ LOCK_SCREEN_JS = r"""
     if(rec && rec.locked){ brShow(); return; }
     brOpenSet();
   }
+  // 统一锁屏入口：键盘快捷键与 App Shell 转发的按键共用。
+  // 开屏密码门禁未通过时不锁屏，避免两个密码弹窗叠加。
+  window.__brLockTrigger = function(){
+    if(document.documentElement.classList.contains('br-locked')) return;
+    if(document.documentElement.classList.contains('br-startup-locked')) return;
+    brTrigger();
+  };
   function brInit(){
     var ub=document.getElementById('brUnlockBtn'); if(ub) ub.addEventListener('click', brUnlock);
     var lp=document.getElementById('brLockPwd');
     if(lp) lp.addEventListener('keydown', function(e){ if(e.key==='Enter'){ e.preventDefault(); brUnlock(); } });
     var ok=document.getElementById('brSetPwdOk'); if(ok) ok.addEventListener('click', brConfirmSet);
+    var sp=document.getElementById('brSetPwd1');
+    if(sp) sp.addEventListener('keydown', function(e){ if(e.key==='Enter'){ e.preventDefault(); brConfirmSet(); } });
     var cx=document.getElementById('brSetPwdCancel'); if(cx) cx.addEventListener('click', brCloseSet);
     var fab=document.getElementById('brLockFab'); if(fab) fab.addEventListener('click', brTrigger);
     var eyeSet=document.getElementById('brSetPwdEye'); if(eyeSet) eyeSet.addEventListener('click', function(){ brToggleEye('brSetPwdEye','brSetPwd1'); });
@@ -1192,14 +1265,24 @@ LOCK_SCREEN_JS = r"""
     else if(window.__BR_LOCK_ENABLED__ === true && !rec){ brOpenSet(); }
   }
   document.addEventListener('keydown', function(e){
-    // 仅"裸按 L"锁屏；若同时按住 Cmd/Ctrl/Alt 等修饰键则不锁屏，
+    // ESC 关闭「设置锁屏密码」弹窗；不关闭已锁屏界面，避免绕过锁屏。
+    if(e.key === 'Escape'){
+      var sm = document.getElementById('brSetPwdModal');
+      if(sm && sm.classList.contains('show')){
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        brCloseSet();
+      }
+      return;
+    }
+    // 仅按 L/Shift+L 锁屏；若同时按住 Cmd/Ctrl/Alt 则不锁屏，
     // 让浏览器默认的 Cmd+L(聚焦地址栏) 等快捷键正常工作，避免冲突。
-    if((e.key==='l') && !e.metaKey && !e.ctrlKey && !e.altKey){
+    if(((e.key==='l')||(e.key==='L')) && !e.metaKey && !e.ctrlKey && !e.altKey){
       var ae=document.activeElement;
       var tag=ae&&ae.tagName?ae.tagName.toLowerCase():'';
       if(tag==='input'||tag==='textarea'||(ae&&ae.isContentEditable)) return;
       e.preventDefault();
-      brTrigger();
+      window.__brLockTrigger();
     }
   });
   // 开屏密码未验证通过时延后锁屏初始化，避免锁屏弹窗与开屏门禁叠加
@@ -4940,7 +5023,7 @@ class BrowserReader:
                 flex-direction: column;
                 align-items: center;
                 justify-content: center;
-                height: calc(100% - 60px);
+                height: calc(100% - 300px);
                 padding-top: 80px;
             }}
             #bossModeBaidu .baidu-main-logo {{
@@ -9520,7 +9603,15 @@ class BrowserReader:
                 document.title = originalTitle;
                 body.style.overflow = '';
             }}
+            // App Shell 中工具栏/书库按钮属于父页面，需通知它同步隐藏并伪装标签标题
+            try {{
+                if (window.parent !== window) {{
+                    window.parent.postMessage({{ source: 'br-reader', type: 'boss-mode', active: isBossMode }}, '*');
+                }}
+            }} catch(e) {{}}
         }}
+        // 供 App Shell 在外壳焦点下转发老板键（/）调用
+        window.__brToggleBossMode = toggleBossMode;
 
         function performBaiduSearch() {{
             const searchInput = document.getElementById('baiduSearchInput');
@@ -13742,6 +13833,9 @@ class BrowserReader:
                 '      try {\n'
                 '        if (d.action === "fontDown") { changeFontSize(-2); }\n'
                 '        else if (d.action === "fontUp") { changeFontSize(2); }\n'
+                '        else if (d.action === "lock") { if (typeof window.__brLockTrigger === "function") { window.__brLockTrigger(); } }\n'
+                '        else if (d.action === "escape") { var sm = document.getElementById("brSetPwdModal"); if (sm && sm.classList.contains("show")) { sm.classList.remove("show"); var mm = document.getElementById("brSetPwdMsg"); if (mm) { mm.textContent = ""; } } }\n'
+                '        else if (d.action === "boss-toggle") { if (typeof window.__brToggleBossMode === "function") { window.__brToggleBossMode(); } }\n'
                 '        else if (d.action === "settings") { toggleFontSettings(); }\n'
                 '        else if (d.action === "legacyToolbar") { if (document.body) { document.body.classList.toggle("br-legacy-toolbar"); } }\n'
                 '        else if (d.action === "editor") {\n'

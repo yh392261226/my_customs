@@ -1149,6 +1149,7 @@ STARTUP_GATE_JS = r"""
     try { localStorage.setItem('br_startup_unlocked_hash', expected); } catch(e){}
     try { document.cookie = 'br_startup_unlocked_hash=' + encodeURIComponent(expected) + '; Path=/; SameSite=Lax'; } catch(e){}
     try { sessionStorage.removeItem('br_startup_unlocked_hash'); } catch(e) {}
+    if (inp) { inp.value = ''; try { inp.blur(); } catch(e) {} }
     document.documentElement.classList.remove('br-startup-locked');
     try { window.dispatchEvent(new Event('br-startup-unlocked')); } catch(e) {}
   }
@@ -1854,6 +1855,13 @@ APP_SHELL_CSS = r"""
 body.app-reader-active .br-scroll-nav { display: none; }
 .br-app-settings { animation: brPanelIn .14s ease-out; }
 @keyframes brPanelIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
+/* 老板键：阅读器进入百度伪装页时，外壳的菜单/书库按钮/面板一并隐藏 */
+html.br-boss-mode #appReaderToolbar,
+html.br-boss-mode #appReaderBackBtn,
+html.br-boss-mode .br-app-settings,
+html.br-boss-mode #appPanelBackdrop,
+html.br-boss-mode .br-scroll-nav { display: none !important; }
+html.br-boss-mode #appReaderFrame { padding-top: 0 !important; }
 @media (max-width: 720px) {
   .br-app-toolbar { left: 8px; right: 8px; transform: none; max-width: none; justify-content: flex-start; }
   .br-app-toolbar button { padding: 5px 8px; font-size: 12px; }
@@ -2601,8 +2609,24 @@ APP_ROUTER_JS = r"""
       });
     }
     document.addEventListener('keydown', function (e) {
-      if (e.key !== 'Escape') { return; }
-      hideAllAppPanels();
+      if (e.key === 'Escape') {
+        hideAllAppPanels();
+        // 焦点可能只在外壳的 iframe 元素上，阅读器收不到 ESC；转发过去关闭弹窗
+        sendReaderAction('escape');
+        return;
+      }
+      // 阅读视图下，焦点可能只在外壳的 iframe 元素或工具栏按钮上（尚未进入 iframe 文档），
+      // 此时阅读器自身的 keydown 收不到按键。裸按 L / 老板键(/) 转发给阅读器。
+      var readerView = document.getElementById('appReaderView');
+      if (!readerView || !readerView.classList.contains('active')) { return; }
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) { return; }
+      var isL = e.key === 'l' || e.key === 'L' || e.code === 'KeyL';
+      var isBoss = e.key === '/' || e.code === 'Slash';
+      if (!isL && !isBoss) { return; }
+      var t = e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) { return; }
+      e.preventDefault();
+      sendReaderAction(isBoss ? 'boss-toggle' : 'lock');
     });
     var tocSearch = document.getElementById('appTocSearch');
     if (tocSearch) {
@@ -2650,9 +2674,19 @@ APP_ROUTER_JS = r"""
       });
     }
   });
+  var brOriginalAppTitle = document.title;
+  function setAppBossMode(active) {
+    try {
+      if (active) { brOriginalAppTitle = document.title; }
+      document.documentElement.classList.toggle('br-boss-mode', !!active);
+      document.title = active ? '百度一下,你就知道' : brOriginalAppTitle;
+      if (active) { hideAllAppPanels(); }
+    } catch (e) {}
+  }
   window.addEventListener('message', function (ev) {
     var d = ev && ev.data;
     if (!d || d.source !== 'br-reader') { return; }
+    if (d.type === 'boss-mode') { setAppBossMode(!!d.active); }
     if (d.type === 'toc') { renderToc(d.items || []); }
     if (d.type === 'search-results') { renderSearchResults(d.items || []); }
     if (d.type === 'bookmarks') { renderBookmarks(d.items || []); }
