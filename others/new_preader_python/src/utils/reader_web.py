@@ -1787,11 +1787,17 @@ APP_SHELL_CSS = r"""
   background: var(--br-page-bg, #fff);
 }
 #appReaderFrame { width: 100%; height: 100%; border: 0; display: block; }
+/* 书库按钮与翻页模式按钮使用同一套透明背景 / hover 变色 */
 #appReaderBackBtn {
   position: fixed; left: 14px; top: 50%; transform: translateY(-50%);
-  z-index: 5200; padding: 9px 12px; border-radius: 20px; cursor: pointer;
-  color: var(--br-page-fg, #222); background: var(--br-card-bg, #fff);
-  border: 1px solid rgba(128,128,128,.35); box-shadow: 0 2px 10px rgba(0,0,0,.18);
+  z-index: 5200; padding: 8px 16px; border-radius: 20px; cursor: pointer;
+  color: var(--reader-text, var(--br-page-fg, #222)); background: transparent;
+  border: 1px solid rgba(128,128,128,.3); box-shadow: 0 2px 5px rgba(0,0,0,.1);
+  transition: all .2s;
+}
+#appReaderBackBtn:hover {
+  background: rgba(255,255,255,.9); color: #000;
+  transform: translateY(-50%) scale(1.05);
 }
 #appPanelBackdrop { position: absolute; inset: 0; z-index: 5203; background: rgba(0,0,0,.28); }
 #appPanelBackdrop[hidden] { display: none; }
@@ -1807,6 +1813,27 @@ APP_SHELL_CSS = r"""
   color: var(--br-page-fg, #222); font-size: 13px;
 }
 .br-app-toolbar button:hover { background: rgba(128,128,128,.12); }
+/* 顶部菜单栏自动收缩：2 秒无操作后收成圆点，点圆点展开，点外部收起 */
+.br-app-toolbar { transition: opacity .18s ease, transform .18s ease; }
+html.br-toolbar-collapsed .br-app-toolbar {
+  opacity: 0; transform: translateX(-50%) translateY(-14px);
+  pointer-events: none;
+}
+#appToolbarToggle {
+  position: absolute; left: 14px; top: 12px; transform: none;
+  z-index: 5206; width: 30px; height: 30px; border-radius: 50%;
+  display: none; align-items: center; justify-content: center;
+  border: 1px solid rgba(128,128,128,.3); background: transparent;
+  color: var(--reader-text, var(--br-page-fg, #222)); cursor: pointer;
+  font-size: 16px; line-height: 1; box-shadow: 0 2px 5px rgba(0,0,0,.1);
+  transition: all .2s;
+}
+#appToolbarToggle:hover {
+  background: rgba(255,255,255,.9); color: #000; transform: scale(1.05);
+}
+html.br-toolbar-collapsed #appToolbarToggle { display: flex; }
+html.br-boss-mode #appToolbarToggle,
+html.br-startup-locked #appToolbarToggle { display: none !important; }
 .br-app-settings {
   position: absolute; right: 16px; top: 58px; z-index: 5205;
   width: 260px; padding: 14px; border-radius: 12px;
@@ -1851,7 +1878,8 @@ APP_SHELL_CSS = r"""
 .app-annotation-list .app-annotation-quote { margin-top: 3px; opacity: .75; font-size: 12px; }
 .app-annotation-list .app-annotation-meta { margin-top: 3px; opacity: .6; font-size: 11px; }
 .app-annotation-list .app-annotation-delete { position: absolute; right: 6px; top: 6px; border: 0; padding: 1px 6px; font-size: 16px; line-height: 1.2; }
-#appReaderFrame { padding-top: 52px; }
+/* 阅读 iframe 顶到页面顶端：不留下外壳背景色的空白条，菜单/圆点悬浮在正文上 */
+#appReaderFrame { padding-top: 0; }
 body.app-reader-active .br-scroll-nav { display: none; }
 .br-app-settings { animation: brPanelIn .14s ease-out; }
 @keyframes brPanelIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
@@ -1970,8 +1998,24 @@ APP_ROUTER_JS = r"""
     else { if (reader) { reader.classList.remove('active'); } if (lib) { lib.classList.add('active'); } }
     document.body.classList.toggle('app-reader-active', !!inReader);
   }
+  /* 顶部菜单栏自动收缩：进入阅读页 2 秒后收成圆点；点圆点展开，点外部收起。 */
+  var toolbarCollapseTimer = null;
+  function setToolbarCollapsed(collapsed) {
+    if (current !== 'reader') { collapsed = false; }
+    document.documentElement.classList.toggle('br-toolbar-collapsed', !!collapsed);
+  }
+  function scheduleToolbarCollapse() {
+    if (toolbarCollapseTimer) { clearTimeout(toolbarCollapseTimer); toolbarCollapseTimer = null; }
+    if (current !== 'reader') { setToolbarCollapsed(false); return; }
+    toolbarCollapseTimer = setTimeout(function () {
+      toolbarCollapseTimer = null;
+      if (current === 'reader') { setToolbarCollapsed(true); }
+    }, 2000);
+  }
   function showLibrary(push) {
     current = 'library';
+    if (toolbarCollapseTimer) { clearTimeout(toolbarCollapseTimer); toolbarCollapseTimer = null; }
+    setToolbarCollapsed(false);
     currentSrc = '';
     syncReaderChrome(false);
     hideAllAppPanels();
@@ -2001,6 +2045,7 @@ APP_ROUTER_JS = r"""
     setTimeout(function () {
       if (current === 'reader') { syncReaderChrome(true); }
     }, 300);
+    scheduleToolbarCollapse();
   }
   /* 设置页用 #settings 作为 hash；它不是阅读路由，APP_ROUTER 必须忽略，
      否则 hashchange → start() 会把它当成「非阅读」而调用 showLibrary()，
@@ -2420,6 +2465,22 @@ APP_ROUTER_JS = r"""
   window.addEventListener('DOMContentLoaded', function () {
     var back = document.getElementById('appReaderBackBtn');
     if (back) { back.addEventListener('click', function () { showLibrary(true); }); }
+    var toolbarToggle = document.getElementById('appToolbarToggle');
+    if (toolbarToggle) {
+      toolbarToggle.addEventListener('click', function (e) {
+        e.stopPropagation();
+        if (toolbarCollapseTimer) { clearTimeout(toolbarCollapseTimer); toolbarCollapseTimer = null; }
+        setToolbarCollapsed(false);
+      });
+    }
+    document.addEventListener('click', function (e) {
+      if (current !== 'reader') { return; }
+      if (document.documentElement.classList.contains('br-toolbar-collapsed')) { return; }
+      var t = e.target;
+      if (t && t.closest && (t.closest('#appToolbarToggle') ||
+          t.closest('#appReaderToolbar') || t.closest('.br-app-settings'))) { return; }
+      setToolbarCollapsed(true);
+    });
     var backdrop = document.getElementById('appPanelBackdrop');
     if (backdrop) { backdrop.addEventListener('click', hideAllAppPanels); }
     ['fullscreenchange', 'webkitfullscreenchange', 'MSFullscreenChange'].forEach(function (evt) {
@@ -2687,6 +2748,8 @@ APP_ROUTER_JS = r"""
     var d = ev && ev.data;
     if (!d || d.source !== 'br-reader') { return; }
     if (d.type === 'boss-mode') { setAppBossMode(!!d.active); }
+    // 点击 iframe 内的阅读内容不会冒泡到父文档，由阅读器通知外壳收起菜单
+    if (d.type === 'reader-click') { setToolbarCollapsed(true); }
     if (d.type === 'toc') { renderToc(d.items || []); }
     if (d.type === 'search-results') { renderSearchResults(d.items || []); }
     if (d.type === 'bookmarks') { renderBookmarks(d.items || []); }
@@ -2918,6 +2981,7 @@ __APP_SHELL_CSS__
 <div id="appReaderView" class="app-view">
   <div id="appPanelBackdrop" hidden aria-hidden="true"></div>
   <button type="button" id="appReaderBackBtn" title="返回书库 / Library">&#8592; 书库</button>
+  <button type="button" id="appToolbarToggle" aria-label="展开菜单" title="展开菜单">&#8943;</button>
   <div class="br-app-toolbar" id="appReaderToolbar" aria-label="阅读工具栏">
     <button type="button" data-shell-action="library" title="书库">书库</button>
     <button type="button" data-shell-action="toc" title="目录">目录</button>

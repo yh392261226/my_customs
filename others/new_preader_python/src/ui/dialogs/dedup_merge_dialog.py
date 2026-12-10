@@ -652,54 +652,76 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
             self.notify(t("dedup_merge.no_bookshelf"), severity="error", timeout=3)
             return
 
-        self._merging = True
+        # 手动合并优先级高于静默去重：暂停它，合并结束后从原进度继续。
+        app = self.app
         try:
-            from src.core.recycle_bin import OP_BATCH_MERGE, get_recycle_bin
-
-            db_manager = getattr(bookshelf, "db_manager", None)
-            batch_id = get_recycle_bin(db_manager).create_batch(OP_BATCH_MERGE, "去重合并选中")
-            tags = self._items[file_paths[0]].get("tags", "") or ""
-            new_book = bookshelf.merge_books(
-                file_paths,
-                title,
-                new_author,
-                tags,
-                batch_id=batch_id,
-                operation=OP_BATCH_MERGE,
-                site_id=site_id,
-            )
-            if not new_book:
-                self.notify(t("batch_ops.merge_failed"), severity="error", timeout=3)
-                self._merging = False
-                return
-
-            # 合并完成后，向所选网站的爬取历史表写入一条合并记录
-            if site_id and db_manager:
-                try:
-                    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    db_manager.add_crawl_history(
-                        site_id=site_id,
-                        novel_id=f"merged_{timestamp}",
-                        novel_title=title,
-                        status="success",
-                        file_path=new_book.path,
-                        error_message="",
-                    )
-                except Exception as e:
-                    logger.error(f"写入合并爬取历史失败 [{title}]: {e}")
-
-            self.notify(t("batch_ops.merge_success", title=title), timeout=3)
-            self.dismiss({
-                "merged": True,
-                "merged_paths": set(file_paths),
-                "merged_book": new_book,
-                "new_title": title,
-                "batch_id": batch_id,
-            })
+            from src.core.idle_auto_dedup_manager import pause_idle_auto_dedup
+            if pause_idle_auto_dedup(app):
+                self.notify("已暂停静默去重，正在合并；完成后自动继续", timeout=4)
         except Exception as e:
-            logger.error(f"去重合并选中失败: {e}")
-            self.notify(t("batch_ops.merge_failed"), severity="error", timeout=3)
-            self._merging = False
+            logger.debug(f"暂停静默去重失败: {e}")
+
+        self._merging = True
+        db_manager = getattr(bookshelf, "db_manager", None)
+        tags = self._items[file_paths[0]].get("tags", "") or ""
+
+        def _worker() -> None:
+            try:
+                from src.core.recycle_bin import OP_BATCH_MERGE, get_recycle_bin
+
+                batch_id = get_recycle_bin(db_manager).create_batch(OP_BATCH_MERGE, "去重合并选中")
+                new_book = bookshelf.merge_books(
+                    file_paths,
+                    title,
+                    new_author,
+                    tags,
+                    batch_id=batch_id,
+                    operation=OP_BATCH_MERGE,
+                    site_id=site_id,
+                )
+                if not new_book:
+                    app.call_from_thread(
+                        self.notify, t("batch_ops.merge_failed"), severity="error", timeout=3
+                    )
+                    return
+
+                # 合并完成后，向所选网站的爬取历史表写入一条合并记录
+                if site_id and db_manager:
+                    try:
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        db_manager.add_crawl_history(
+                            site_id=site_id,
+                            novel_id=f"merged_{timestamp}",
+                            novel_title=title,
+                            status="success",
+                            file_path=new_book.path,
+                            error_message="",
+                        )
+                    except Exception as e:
+                        logger.error(f"写入合并爬取历史失败 [{title}]: {e}")
+
+                app.call_from_thread(self.notify, t("batch_ops.merge_success", title=title), timeout=3)
+                app.call_from_thread(self.dismiss, {
+                    "merged": True,
+                    "merged_paths": set(file_paths),
+                    "merged_book": new_book,
+                    "new_title": title,
+                    "batch_id": batch_id,
+                })
+            except Exception as e:
+                logger.error(f"去重合并选中失败: {e}")
+                app.call_from_thread(
+                    self.notify, t("batch_ops.merge_failed"), severity="error", timeout=3
+                )
+            finally:
+                try:
+                    from src.core.idle_auto_dedup_manager import resume_idle_auto_dedup
+                    resume_idle_auto_dedup(app)
+                except Exception as e:
+                    logger.debug(f"恢复静默去重失败: {e}")
+                app.call_from_thread(setattr, self, "_merging", False)
+
+        app.run_worker(_worker, name="dedup-merge-worker", thread=True)
 
     def _on_cancel(self) -> None:
         self.dismiss({"merged": False})

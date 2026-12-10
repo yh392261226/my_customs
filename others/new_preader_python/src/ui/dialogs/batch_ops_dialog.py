@@ -697,6 +697,10 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 logger.info("用户按ESC，强制停止后台去重检测...")
             
             try:
+                # 0. 同时停止静默去重使用的独立检测器子类
+                from src.core.idle_auto_dedup_manager import request_stop_idle_auto_dedup
+                request_stop_idle_auto_dedup(self.app)
+
                 # 1. 【关键修复】设置所有取消标志（包括V3检测器）
                 from src.utils.book_duplicate_detector_v2 import SmartDuplicateDetectorV3
                 SmartDuplicateDetectorV3.request_cancel()
@@ -1783,7 +1787,15 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         整批合并共用一个回收站批次：源书的记录/关联数据/文件都会被快照，
         新生成的合并文件也登记在该批次，误操作后可按 U 或到回收站整体撤销。
         """
+        # 手动合并优先级高于静默去重：暂停，合并完成后从原进度继续。
         app = self.app
+        try:
+            from src.core.idle_auto_dedup_manager import pause_idle_auto_dedup
+            if pause_idle_auto_dedup(app):
+                self.notify("已暂停静默去重，批量合并完成后自动继续", timeout=4)
+        except Exception:
+            pass
+
         from src.core.recycle_bin import OP_BATCH_MERGE, get_recycle_bin
 
         batch_id = get_recycle_bin(self.bookshelf.db_manager).create_batch(
@@ -1865,6 +1877,12 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                         timeout=6,
                     )
             finally:
+                # 合并结束（无论成功失败）都恢复静默去重，从原进度继续
+                try:
+                    from src.core.idle_auto_dedup_manager import resume_idle_auto_dedup
+                    resume_idle_auto_dedup(app)
+                except Exception:
+                    pass
                 # 合并完成后保持弹窗打开，统一切回主线程重绘列表并累计刷新标志
                 app.call_from_thread(self._mark_changed)
 
@@ -3133,6 +3151,14 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         def execute_merge(title: str, author: str, site_id: Optional[int], new_tags: Optional[str]) -> None:
             """执行合并；确定了书籍网站时补写一条对应网站的爬取历史。"""
             try:
+                # 真正开始合并时才暂停静默去重，取消输入对话框不会误暂停
+                try:
+                    from src.core.idle_auto_dedup_manager import pause_idle_auto_dedup
+                    if pause_idle_auto_dedup(self.app):
+                        self.notify("已暂停静默去重，合并完成后自动继续", timeout=4)
+                except Exception:
+                    pass
+
                 from src.core.recycle_bin import OP_MERGE, get_recycle_bin
                 batch_id = get_recycle_bin(self.bookshelf.db_manager).create_batch(
                     OP_MERGE, f"合并为 {title}"
@@ -3177,7 +3203,13 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             except Exception as e:
                 logger.error(f"合并书籍失败: {e}")
                 self.notify(t("batch_ops.merge_failed"), severity="error")
-        
+            finally:
+                try:
+                    from src.core.idle_auto_dedup_manager import resume_idle_auto_dedup
+                    resume_idle_auto_dedup(self.app)
+                except Exception:
+                    pass
+
         # 弹出输入对话框获取新书籍标题
         def on_title_input(new_title: Optional[str]) -> None:
             if not new_title or not new_title.strip():

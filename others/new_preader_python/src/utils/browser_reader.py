@@ -665,6 +665,12 @@ EXTRA_READER_JS = r"""
       overlay.querySelector('img').src = e.target.src;
       overlay.style.display='flex';
     }
+    // iframe 内点击不会冒泡到父文档：通知外壳收起自动展开的顶部菜单栏
+    try {
+      if (window.parent !== window) {
+        window.parent.postMessage({ source: 'br-reader', type: 'reader-click' }, '*');
+      }
+    } catch(e) {}
   });
 
   /* ---------- 自定义字体上传 ---------- */

@@ -38,6 +38,7 @@ class IdleAutoDedupManager:
     """绑定在 App 实例上的静置自动去重检测器。"""
 
     CHECK_INTERVAL = 3.0
+    MAX_PAUSE_SECONDS = 3600.0  # 合并异常未恢复时的兜底自动恢复时间
 
     def __init__(self, app) -> None:
         self.app = app
@@ -46,6 +47,10 @@ class IdleAutoDedupManager:
         self._browser_busy_until = 0.0
         self._dedup_active = False
         self._dedup_lock: Optional[NonBlockingFileLock] = None
+        self._detector = None
+        self._timeout_timer = None
+        self._paused = False
+        self._pause_started = 0.0
         self._timer = None
         self._started = False
         self._config_cache = None
@@ -210,12 +215,64 @@ class IdleAutoDedupManager:
         with self._lock:
             return self._dedup_active
 
+    def pause(self) -> bool:
+        """暂停静默去重（手动合并优先），不丢弃已完成的检测进度。"""
+        if not self._is_active():
+            return False
+        with self._lock:
+            if self._paused:
+                return True
+            self._paused = True
+            self._pause_started = time.monotonic()
+        logger.info("静默去重已暂停（手动合并优先）")
+        return True
+
+    def resume(self) -> None:
+        """恢复被暂停的静默去重，从原检查点继续。"""
+        with self._lock:
+            if not self._paused:
+                return
+            self._paused = False
+            self._pause_started = 0.0
+        logger.info("静默去重已恢复")
+
+    def should_pause(self) -> bool:
+        """供检测器检查点调用：返回 True 表示当前应阻塞等待。"""
+        with self._lock:
+            if not self._paused:
+                return False
+            if self._pause_started and time.monotonic() - self._pause_started > self.MAX_PAUSE_SECONDS:
+                self._paused = False
+                self._pause_started = 0.0
+                logger.warning("静默去重暂停超过上限，已自动恢复")
+                return False
+            return True
+
+    def request_stop(self) -> bool:
+        """请求中止正在执行的静默去重（ESC 等显式停止入口）。"""
+        if not self._is_active():
+            return False
+        with self._lock:
+            detector = self._detector
+            timeout_timer = self._timeout_timer
+        try:
+            if detector is not None:
+                detector.request_cancel()
+            if timeout_timer is not None:
+                timeout_timer.cancel()
+        except Exception as e:
+            logger.debug(f"请求停止静默去重失败: {e}")
+        logger.info("高优先级操作请求：已通知静默去重停止")
+        return True
+
     def _finish(self, mark_last_run: bool = True) -> None:
         """一次去重结束：释放锁、按需记录完成时间并从完成时刻重新计时。"""
         logger.info("批量去重结束，释放跨实例锁")
         with self._lock:
             was_active = self._dedup_active
             self._dedup_active = False
+            self._paused = False
+            self._pause_started = 0.0
             self._last_activity = time.monotonic()
         self._release_dedup_lock()
         if was_active and mark_last_run:
@@ -394,6 +451,13 @@ class IdleAutoDedupManager:
 
                     @classmethod
                     def is_cancelled(cls) -> bool:
+                        # 合并等重操作优先：在检查点原地挂起，恢复后从当前进度继续，
+                        # 不丢弃已完成的检测结果。
+                        try:
+                            while owner.should_pause():
+                                time.sleep(0.2)
+                        except Exception:
+                            pass
                         # 用户正在操作终端时让出 CPU/磁盘：检测器的指纹计算、
                         # 深度比对等重循环都会调用 is_cancelled()，在此短暂 sleep
                         # 即可整体降速。只在后台子类里做，不影响手动去重。
@@ -414,10 +478,24 @@ class IdleAutoDedupManager:
 
                 detector = _IdleDedupDetector()
                 timed_out = threading.Event()
+                with self._lock:
+                    self._detector = detector
 
                 timeout_timer = None
                 if timeout_minutes and timeout_minutes > 0:
                     def on_timeout() -> None:
+                        nonlocal timeout_timer
+                        # 暂停期间不计时，合并结束后重新计算完整超时窗口
+                        try:
+                            if owner.should_pause():
+                                timeout_timer = threading.Timer(int(timeout_minutes) * 60, on_timeout)
+                                timeout_timer.daemon = True
+                                timeout_timer.start()
+                                with self._lock:
+                                    self._timeout_timer = timeout_timer
+                                return
+                        except Exception:
+                            pass
                         logger.warning(
                             f"静置自动去重超过 {timeout_minutes} 分钟，"
                             f"结束检测并暂存已完成部分"
@@ -428,6 +506,8 @@ class IdleAutoDedupManager:
                     timeout_timer = threading.Timer(int(timeout_minutes) * 60, on_timeout)
                     timeout_timer.daemon = True
                     timeout_timer.start()
+                    with self._lock:
+                        self._timeout_timer = timeout_timer
                 else:
                     logger.info("静置自动去重未设置超时，将完整执行全部 4 级检测")
 
@@ -482,6 +562,10 @@ class IdleAutoDedupManager:
                 finally:
                     if timeout_timer is not None:
                         timeout_timer.cancel()
+
+                # 若合并尚未结束，暂存写入也要等它完成，避免与合并争用文件
+                while owner.should_pause():
+                    time.sleep(0.2)
 
                 logger.info(
                     f"{'手动静默' if manual else '静置自动'}去重检测结束: {len(groups)} 组, "
@@ -538,6 +622,9 @@ class IdleAutoDedupManager:
                 if manual:
                     self._notify_manual("duplicate_books.silent_failed", "error")
             finally:
+                with self._lock:
+                    self._detector = None
+                    self._timeout_timer = None
                 # 无论成功、跳过还是异常，都必须释放锁并重置计时，
                 # 否则管理器会永久停在「执行中」，手动去重也一直被拦截。
                 self._finish(mark_last_run=not manual)
@@ -590,6 +677,54 @@ def is_idle_auto_dedup_running(app=None) -> bool:
     with _ACTIVE_MANAGERS_LOCK:
         managers = tuple(_ACTIVE_MANAGERS)
     return any(manager._is_active() for manager in managers)
+
+
+def pause_idle_auto_dedup(app=None) -> bool:
+    """暂停正在执行的静默去重，供手动合并等高优先级操作调用。"""
+    if app is not None:
+        manager = getattr(app, "_idle_auto_dedup_manager", None)
+        return bool(manager is not None and manager.pause())
+    with _ACTIVE_MANAGERS_LOCK:
+        managers = tuple(_ACTIVE_MANAGERS)
+    paused = False
+    for manager in managers:
+        try:
+            paused = manager.pause() or paused
+        except Exception:
+            pass
+    return paused
+
+
+def resume_idle_auto_dedup(app=None) -> None:
+    """恢复被暂停的静默去重，合并结束后必须调用。"""
+    if app is not None:
+        manager = getattr(app, "_idle_auto_dedup_manager", None)
+        if manager is not None:
+            manager.resume()
+        return
+    with _ACTIVE_MANAGERS_LOCK:
+        managers = tuple(_ACTIVE_MANAGERS)
+    for manager in managers:
+        try:
+            manager.resume()
+        except Exception:
+            pass
+
+
+def request_stop_idle_auto_dedup(app=None) -> bool:
+    """请求停止正在执行的静默去重，供 ESC 等显式停止入口调用。"""
+    if app is not None:
+        manager = getattr(app, "_idle_auto_dedup_manager", None)
+        return bool(manager is not None and manager.request_stop())
+    with _ACTIVE_MANAGERS_LOCK:
+        managers = tuple(_ACTIVE_MANAGERS)
+    stopped = False
+    for manager in managers:
+        try:
+            stopped = manager.request_stop() or stopped
+        except Exception:
+            pass
+    return stopped
 
 
 def stop_idle_auto_dedup_manager(app=None) -> None:
