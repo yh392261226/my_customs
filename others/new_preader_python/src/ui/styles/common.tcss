@@ -195,6 +195,41 @@ TaskProgressPanel #task-actions Button {
     margin: 0 1;
 }
 
+/* HOTFIX-UI08：书库健康面板布局的单一真源。
+   App 层裸规则 Container{height:100%} / DataTable{height:80} /
+   Button{margin:1} 会盖过 Screen 的 DEFAULT_CSS；原先 Screen 里声明的
+   百分比高度（窗口 80%、表格 60%）在 auto 高度上下文里退化成内容高度，
+   容器塌成 2 行，7 行数据被裁、状态行与三个动作按钮被挤出容器。
+   这里在 App 层用 ID 规则显式定高，窗口按内容自适应；七类固定行数
+   => 表格 10 行（表头 1 + 数据 7 + 上下边框 2）。 */
+LibraryHealthScreen #health-window {
+    width: 100%;
+    height: auto;
+    padding: 1;
+}
+LibraryHealthScreen #health-title,
+LibraryHealthScreen #health-subtitle {
+    width: 100%;
+    height: 1;
+}
+LibraryHealthScreen #health-table {
+    width: 100%;
+    height: 10;
+    min-height: 10;
+}
+LibraryHealthScreen #health-status {
+    width: 100%;
+    height: 1;
+}
+LibraryHealthScreen #health-actions {
+    width: 100%;
+    height: 3;
+}
+LibraryHealthScreen #health-actions Button {
+    height: 3;
+    margin: 0 1 0 0;
+}
+
 Dialog {
     width: auto;
     height: auto;

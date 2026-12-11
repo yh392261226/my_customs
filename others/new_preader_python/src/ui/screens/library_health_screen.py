@@ -28,14 +28,11 @@ logger = get_logger(__name__)
 class LibraryHealthScreen(Screen[Optional[Dict[str, Any]]]):
     """展示七类健康问题；点击类别 dismiss 并返回 ``(key, paths)`` 供书架筛选。"""
 
+    # HOTFIX-UI08：布局尺寸统一由 App 层 src/ui/styles/common.tcss 的
+    # LibraryHealthScreen 组件级规则负责（App 层才能覆盖裸 Container /
+    # DataTable / Button 规则），此处只保留 Screen 自身的对齐方式。
     DEFAULT_CSS = """
     LibraryHealthScreen { align: center top; }
-    LibraryHealthScreen > Vertical {
-        width: 100%; height: 1fr; padding: 1;
-    }
-    LibraryHealthScreen #health-table { height: 1fr; min-height: 10; }
-    LibraryHealthScreen #health-status { height: auto; }
-    LibraryHealthScreen Button { width: auto; }
     """
 
     BINDINGS = [("escape", "back", "返回")]
