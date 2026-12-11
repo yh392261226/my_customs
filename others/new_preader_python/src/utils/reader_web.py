@@ -25,7 +25,65 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Optional
+import struct
+import zlib
+from functools import lru_cache
+from typing import Any, Dict, List, Optional
+
+# --------------------------------------------------------------------------- #
+# 0. PWA 图标（P6.12）：纯标准库生成 PNG，不引入外部图片/二进制资源
+# --------------------------------------------------------------------------- #
+PWA_ICON_SIZES = (192, 512)
+PWA_ICON_PATH_PREFIX = "/icons/icon-"
+_ICON_BG = (47, 124, 246)      # 与 manifest theme_color 一致
+_ICON_FG = (255, 255, 255)
+
+
+def pwa_manifest_icons() -> List[Dict[str, str]]:
+    """manifest 的 icons 字段单一真源；路由 path 由同一组尺寸派生。"""
+    return [
+        {"src": f"{PWA_ICON_PATH_PREFIX}{size}.png", "sizes": f"{size}x{size}",
+         "type": "image/png", "purpose": "any maskable"}
+        for size in PWA_ICON_SIZES
+    ]
+
+
+@lru_cache(maxsize=8)
+def pwa_icon_png(size: int) -> bytes:
+    """生成指定边长的方形 PWA 图标 PNG（RGB、无 alpha、纯标准库编码）。
+
+    图案为主题色底 + 白色左右书页 + 中缝，四周留出 maskable 安全边距；
+    同一尺寸只生成一次并缓存，供 ``/icons/icon-<size>.png`` 直接返回。
+    """
+    if size <= 0:
+        raise ValueError("icon size must be positive")
+    pad = size * 0.18
+    left, right = pad, size - pad
+    top, bottom = size * 0.24, size * 0.78
+    mid = size / 2
+    spine = max(1.0, size * 0.018)
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)  # PNG filter type: None
+        for x in range(size):
+            inside = left <= x < right and top <= y < bottom
+            if inside and abs(x - mid) > spine:
+                # 页面上下与外侧留一圈主题色描边，形成书本轮廓
+                edge = max(1.0, size * 0.012)
+                is_border = (x < left + edge or x > right - edge or
+                             y < top + edge or y > bottom - edge)
+                color = _ICON_BG if is_border else _ICON_FG
+            else:
+                color = _ICON_BG
+            rows.extend(color)
+
+    def chunk(tag: bytes, payload: bytes) -> bytes:
+        return (struct.pack(">I", len(payload)) + tag + payload +
+                struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) +
+            chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b""))
 
 # --------------------------------------------------------------------------- #
 # 1. 响应式样式（桌面端零影响，全部规则包在 @media 内）
@@ -393,6 +451,263 @@ MOBILE_HTML = r"""
 # --------------------------------------------------------------------------- #
 # 说明：脚本在主 <script> 之后同步执行，顶层 let 变量（SAVE_PROGRESS_URL 等）
 # 位于全局词法环境，可直接赋值；DOMContentLoaded 尚未触发，因此健康检查会用新地址。
+SYNC_QUEUE_JS = r"""
+/* P6.3–P6.7：离线待传队列（IndexedDB store `sync_queue`）。
+   记录字段：book_key / payload / updated_at / version / status
+   （另含 id / kind / retries / last_error 便于去重与重试）。
+   同一 (kind, book_key) 只保留一条待传记录，重复离线保存递增 version；
+   需要多条独立记录时可传 idKey（如逐词生词），book_key 字段仍保持书籍键。*/
+(function () {
+  'use strict';
+  var DB_NAME = 'br_reader_sync', DB_VERSION = 1, STORE = 'sync_queue';
+  var memory = {}, memoryOnly = false, flushing = null;
+
+  function now() { return Date.now(); }
+  function currentBookKey() {
+    try {
+      return String(window.__BR_ACTIVE_BOOK_KEY__ || window.__BR_BOOK_KEY__ ||
+                    window.__BR_BOOK_ID__ || '');
+    } catch (e) { return ''; }
+  }
+  function recordId(kind, key) {
+    return String(kind || 'progress') + ':' + String(key || currentBookKey());
+  }
+  function clone(v) { try { return JSON.parse(JSON.stringify(v)); } catch (e) { return v; } }
+
+  function openDB() {
+    return new Promise(function (resolve) {
+      if (memoryOnly || !window.indexedDB) { memoryOnly = true; resolve(null); return; }
+      var req;
+      try { req = window.indexedDB.open(DB_NAME, DB_VERSION); }
+      catch (e) { memoryOnly = true; resolve(null); return; }
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains(STORE)) {
+          var os = db.createObjectStore(STORE, { keyPath: 'id' });
+          os.createIndex('by_updated', 'updated_at');
+          os.createIndex('by_status', 'status');
+        }
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { memoryOnly = true; resolve(null); };
+      req.onblocked = function () { memoryOnly = true; resolve(null); };
+    });
+  }
+  function withDB(fn) {
+    return openDB().then(function (db) {
+      return Promise.resolve().then(function () { return fn(db); }).then(
+        function (r) { if (db) { try { db.close(); } catch (e) {} } return r; },
+        function (e) { if (db) { try { db.close(); } catch (e) {} } throw e; }
+      );
+    });
+  }
+  function txDone(tx) {
+    return new Promise(function (resolve) {
+      tx.oncomplete = function () { resolve(true); };
+      tx.onerror = function () { resolve(false); };
+      tx.onabort = function () { resolve(false); };
+    });
+  }
+  function getRaw(db, id) {
+    if (!db) return Promise.resolve(memory[id] ? clone(memory[id]) : null);
+    return new Promise(function (resolve) {
+      var tx = db.transaction(STORE, 'readonly');
+      var req = tx.objectStore(STORE).get(id), out = null;
+      req.onsuccess = function () { out = req.result || null; };
+      txDone(tx).then(function () { resolve(out); });
+    });
+  }
+  function putRaw(db, rec) {
+    if (!db) { memory[rec.id] = clone(rec); return Promise.resolve(clone(rec)); }
+    return new Promise(function (resolve) {
+      var tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).put(rec);
+      txDone(tx).then(function () { resolve(clone(rec)); });
+    });
+  }
+  function deleteRaw(db, id) {
+    if (!db) { delete memory[id]; return Promise.resolve(true); }
+    return new Promise(function (resolve) {
+      var tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).delete(id);
+      txDone(tx).then(function (ok) { resolve(ok); });
+    });
+  }
+  function allRaw(db) {
+    if (!db) return Promise.resolve(Object.keys(memory).map(function (k) { return clone(memory[k]); }));
+    return new Promise(function (resolve) {
+      var tx = db.transaction(STORE, 'readonly');
+      var req = tx.objectStore(STORE).getAll(), out = [];
+      req.onsuccess = function () { out = req.result || []; };
+      txDone(tx).then(function () { resolve(out); });
+    });
+  }
+  function clearRaw(db) {
+    if (!db) { memory = {}; return Promise.resolve(true); }
+    return new Promise(function (resolve) {
+      var tx = db.transaction(STORE, 'readwrite');
+      tx.objectStore(STORE).clear();
+      txDone(tx).then(function (ok) { resolve(ok); });
+    });
+  }
+
+  /* P6.7：idKey 可选，用于同一 (kind, book_key) 下保留多条独立记录（如逐词生词）。*/
+  function enqueue(kind, key, payload, idKey) {
+    var id = recordId(kind, idKey || key), k = String(key || currentBookKey());
+    return withDB(function (db) {
+      return getRaw(db, id).then(function (old) {
+        var rec = {
+          id: id, kind: String(kind || 'progress'), book_key: k,
+          payload: clone(payload || {}), updated_at: now(),
+          version: (old && Number(old.version) || 0) + 1,
+          status: 'pending',
+          retries: (old && Number(old.retries) || 0),
+          last_error: ''
+        };
+        return putRaw(db, rec);
+      });
+    });
+  }
+  function enqueueRequest(kind, key, url, headers, data, method, idKey) {
+    return enqueue(kind, key, {
+      url: url, method: method || 'POST', headers: clone(headers || {}),
+      body: JSON.stringify(data || {}), data: clone(data || {})
+    }, idKey);
+  }
+  function list() { return withDB(allRaw); }
+  function count() { return list().then(function (r) { return r.length; }); }
+  function remove(id) { return withDB(function (db) { return deleteRaw(db, id); }); }
+  function clear() { return withDB(clearRaw); }
+  function markFailed(id, err) {
+    return withDB(function (db) {
+      return getRaw(db, id).then(function (rec) {
+        if (!rec) return null;
+        rec.status = 'pending';
+        rec.retries = Number(rec.retries || 0) + 1;
+        rec.last_error = String(err || 'send-failed').slice(0, 200);
+        return putRaw(db, rec);
+      });
+    });
+  }
+  function postRecord(rec) {
+    var p = (rec && rec.payload) || {};
+    if (!p.url) return Promise.resolve(false);
+    return fetch(p.url, {
+      method: p.method || 'POST',
+      headers: p.headers || { 'Content-Type': 'application/json' },
+      body: p.body !== undefined ? p.body : JSON.stringify(p.data || {})
+    }).then(function (r) { return !!r && r.ok; }).catch(function () { return false; });
+  }
+  function flush(sender) {
+    if (flushing) return flushing;
+    var send = sender || postRecord;
+    flushing = list().then(function (items) {
+      items.sort(function (a, b) { return (a.updated_at || 0) - (b.updated_at || 0); });
+      var sent = 0, failed = 0;
+      return items.reduce(function (chain, rec) {
+        return chain.then(function () {
+          return Promise.resolve().then(function () { return send(rec); })
+            .then(function (ok) {
+              if (ok) { sent += 1; return remove(rec.id); }
+              failed += 1; return markFailed(rec.id, 'send-failed');
+            })
+            .catch(function (e) { failed += 1; return markFailed(rec.id, (e && e.message) || e); });
+        });
+      }, Promise.resolve()).then(function () {
+        return count().then(function (remaining) {
+          return { sent: sent, failed: failed, remaining: remaining };
+        });
+      });
+    }).then(function (r) { flushing = null; return r; },
+            function (e) {
+              flushing = null;
+              return { sent: 0, failed: 0, remaining: -1, error: String(e) };
+            });
+    return flushing;
+  }
+
+  function notify(msg) {
+    window.__BR_SYNC_LAST_MESSAGE__ = String(msg || '');
+    try {
+      var el = document.createElement('div');
+      el.id = 'brSyncQueueToast';
+      el.textContent = msg;
+      el.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:99999;padding:8px 14px;' +
+                         'background:#333;color:#fff;border-radius:6px;font-size:13px;';
+      document.body.appendChild(el);
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 2600);
+    } catch (e) {}
+  }
+
+  /* P6.6：本地进度比服务端新时弹窗询问；ESC / 遮罩默认保留本地，不静默覆盖。*/
+  function resolveProgressConflict(server, local) {
+    var sTs = Number((server && (server.updated_at || server.timestamp)) || 0);
+    var lTs = Number((local && (local.updated_at || local.timestamp)) || 0);
+    /* 进度值一致时不算冲突，避免每次打开书都弹窗。*/
+    var sProg = Number((server && server.progress) || 0);
+    var lProg = Number((local && local.progress) || 0);
+    if (!local || Math.abs(sProg - lProg) < 1e-9) return Promise.resolve('server');
+    if (!(lTs > sTs)) return Promise.resolve('server');
+    return new Promise(function (resolve) {
+      var box = document.createElement('div');
+      box.id = 'brProgressConflictDialog';
+      box.setAttribute('data-choice', 'pending');
+      box.style.cssText = 'position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.45);' +
+                          'display:flex;align-items:center;justify-content:center;';
+      var panel = document.createElement('div');
+      panel.style.cssText = 'background:#fff;color:#222;border-radius:8px;padding:20px;max-width:420px;' +
+                            'box-shadow:0 8px 30px rgba(0,0,0,.3);font:14px/1.6 sans-serif;';
+      var text = document.createElement('div');
+      text.textContent = '检测到本地进度比服务端更新，请选择要使用的进度（默认保留本地）：';
+      panel.appendChild(text);
+      var row = document.createElement('div');
+      row.style.cssText = 'margin-top:16px;display:flex;gap:10px;justify-content:flex-end;';
+      function done(choice) {
+        box.setAttribute('data-choice', choice);
+        window.__BR_SYNC_CONFLICT_OPEN__ = false;
+        if (box.parentNode) box.parentNode.removeChild(box);
+        resolve(choice);
+      }
+      var bLocal = document.createElement('button');
+      bLocal.id = 'brConflictUseLocal'; bLocal.textContent = '使用本地';
+      bLocal.onclick = function () { done('local'); };
+      var bServer = document.createElement('button');
+      bServer.id = 'brConflictUseServer'; bServer.textContent = '使用服务端';
+      bServer.onclick = function () { done('server'); };
+      row.appendChild(bLocal); row.appendChild(bServer);
+      panel.appendChild(row); box.appendChild(panel);
+      box.onclick = function (ev) { if (ev.target === box) done('local'); };
+      document.addEventListener('keydown', function esc(ev) {
+        if (ev.key === 'Escape') {
+          document.removeEventListener('keydown', esc);
+          done('local');
+        }
+      });
+      document.body.appendChild(box);
+      window.__BR_SYNC_CONFLICT_OPEN__ = true;
+    });
+  }
+
+  /* P6.5：网络/后端状态由离线变在线时统一补传；已在线不重复 flush。*/
+  function onReconnect(wasOnline, isOnline) {
+    if (isOnline && !wasOnline) { return flush(); }
+    return Promise.resolve(null);
+  }
+
+  window.BRSyncQueue = {
+    DB_NAME: DB_NAME, DB_VERSION: DB_VERSION, STORE: STORE,
+    get memoryOnly() { return memoryOnly; },
+    enqueue: enqueue, enqueueRequest: enqueueRequest,
+    list: list, count: count, remove: remove, clear: clear,
+    markFailed: markFailed, postRecord: postRecord, flush: flush,
+    notify: notify, onReconnect: onReconnect,
+    resolveProgressConflict: resolveProgressConflict,
+    currentBookKey: currentBookKey
+  };
+  window.addEventListener('online', function () { flush(); });
+})();
+"""
+
 READER_WEB_JS = r"""
 (function () {
     'use strict';
@@ -457,13 +772,17 @@ READER_WEB_JS = r"""
     }
     function checkNet() {
         if (!BACKEND) { netOnline = false; paintNet(); return; }
+        var wasOnline = netOnline;
         var ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         var timer = setTimeout(function () { if (ctrl) { ctrl.abort(); } }, 2500);
         fetch(BACKEND + '/health_check', ctrl ? { signal: ctrl.signal, cache: 'no-store' } : { cache: 'no-store' })
             .then(function (r) { return r.ok ? r.json() : null; })
             .then(function (d) { netOnline = !!(d && d.status === 'ok'); })
             .catch(function () { netOnline = false; })
-            .finally(function () { clearTimeout(timer); paintNet(); });
+            .finally(function () {
+                clearTimeout(timer); paintNet();
+                if (window.BRSyncQueue) { window.BRSyncQueue.onReconnect(wasOnline, netOnline); }
+            });
     }
 
     /* ---------- 正文缓存到 IndexedDB（后端彻底关闭也能重开阅读） ---------- */
@@ -719,9 +1038,14 @@ READER_WEB_JS = r"""
 # 缓存策略：
 #  - 导航请求（/、/reader?...）：网络优先，失败回退缓存；保证后端在线时拿到最新，
 #    后端关闭后依然能打开已访问过的页面。
-#  - /sw.js、/health_check 等不缓存，避免把「离线」误判成「在线」。
+#  - manifest / 图标 / 书单索引接口：网络优先，成功写缓存，失败回退缓存（P6.13）。
+#  - /sw.js、/health_check、其余 /api/* 动态数据不缓存，避免离线误判与脏数据。
 SERVICE_WORKER_JS = r"""
-const CACHE = 'br-reader-v67';
+const CACHE = '__BR_CACHE_VERSION__';
+/* P6.13：书库页 shell（/、manifest、图标）与书单索引接口 network-first + 离线回退；
+   其余 /api/* 动态数据完全不拦截，保持纯 network-first。*/
+const SHELL_PATHS = ['/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
+const INDEX_PATH = '/api/portal/books/index';
 /* ---- 旧缓存页面迁移 ----
    早期窄屏 CSS 把正文字号写成 `font-size: 17px !important`，且设置页滑块还会再调
    `changeFontSize(0)`（按 getComputedStyle 反推字号，配合 body 的 transition 会把
@@ -780,6 +1104,34 @@ function cacheableResponse(res) {
         });
     });
 }
+/* P6.13：PNG 图标是二进制，不能用 .text() 复制，否则会损坏图片。*/
+function cacheableBinaryResponse(res) {
+    var headers = new Headers(res.headers);
+    headers.delete('Content-Encoding');
+    headers.delete('Content-Length');
+    return res.clone().arrayBuffer().then(function (buf) {
+        return new Response(buf, {
+            status: res.status, statusText: res.statusText, headers: headers
+        });
+    });
+}
+/* P6.13：network-first 单一入口：成功且 2xx 时写缓存，网络失败时回退缓存/兜底响应。
+   只在 fetch 成功时缓存，避免 install 预缓存把 401 页面写进缓存。*/
+function putCache(key, res, binary) {
+    if (!res || !res.ok) { return; }
+    (binary ? cacheableBinaryResponse(res) : cacheableResponse(res))
+        .then(function (copy) {
+            return caches.open(CACHE).then(function (c) { return c.put(key, copy); });
+        }).catch(function () {});
+}
+function networkFirst(key, req, binary, fallback) {
+    return fetch(req).then(function (res) {
+        putCache(key, res, binary);
+        return res;
+    }).catch(function () {
+        return caches.match(key).then(function (hit) { return hit || fallback; });
+    });
+}
 /* 不做 install 预缓存：配置了接口密钥时匿名请求 '/' 会拿到 401 页面并污染缓存 */
 self.addEventListener('install', function (e) { self.skipWaiting(); });
 self.addEventListener('activate', function (e) {
@@ -792,20 +1144,31 @@ self.addEventListener('fetch', function (e) {
     if (req.method !== 'GET') { return; }
     var url = new URL(req.url);
     if (url.origin !== self.location.origin) { return; }
-    if (url.pathname === '/sw.js' || url.pathname === '/health_check' || url.pathname === '/manifest.webmanifest') { return; }
+    if (url.pathname === '/sw.js' || url.pathname === '/health_check') { return; }
     /* 书籍下载必须每次回源，不能被离线缓存污染 */
     if (url.pathname === '/download_book') { return; }
+    /* P6.13：书单索引是「精简全量书单」，可缓存供断网展示；其余 /api/* 不拦截。*/
+    if (url.pathname === INDEX_PATH) {
+        e.respondWith(networkFirst(cacheKey(req.url), req, false, new Response(
+            '{"success":false,"items":[]}',
+            { status: 503, headers: { 'Content-Type': 'application/json' } }
+        )));
+        return;
+    }
     if (url.pathname.indexOf('/api/') === 0) { return; }
+    /* P6.13：manifest 与图标静态资源 network-first + 离线回退（图标按二进制复制）。*/
+    if (SHELL_PATHS.indexOf(url.pathname) >= 0) {
+        var binary = url.pathname.indexOf('/icons/') === 0;
+        e.respondWith(networkFirst(cacheKey(req.url), req, binary,
+                                   new Response('', { status: 503 })));
+        return;
+    }
 
     if (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/reader') {
         var key = cacheKey(req.url);
         e.respondWith(
             fetch(req).then(function (res) {
-                if (res && res.ok) {
-                    cacheableResponse(res).then(function (copy) {
-                        return caches.open(CACHE).then(function (c) { return c.put(key, copy); });
-                    }).catch(function () {});
-                }
+                putCache(key, res, false);
                 return res;
             }).catch(function () {
                 return caches.match(key).then(function (hit) {
@@ -824,6 +1187,38 @@ self.addEventListener('fetch', function (e) {
     e.respondWith(caches.match(req).then(function (hit) { return hit || fetch(req); }));
 });
 """
+
+
+# P6.14：SW 缓存版本由静态资源内容哈希生成，不再手工维护 br-reader-vXX。
+# 模板里的 __BR_CACHE_VERSION__ 由 render_service_worker_js() 注入；
+# 任何 CSS / JS / 文案 / 图标变化都会让新 SW 在 activate 时清掉旧缓存。
+@lru_cache(maxsize=1)
+def service_worker_cache_version() -> str:
+    """对本模块注入的全部前端静态资源取 SHA256，返回稳定的短版本号。"""
+    import hashlib
+    h = hashlib.sha256()
+    resources = (
+        RESPONSIVE_CSS, MOBILE_HTML, SYNC_QUEUE_JS, READER_WEB_JS,
+        STARTUP_GATE_CSS, STARTUP_GATE_HTML, STARTUP_GATE_JS,
+        PORTAL_CSS, SCROLL_NAV_CSS, SCROLL_NAV_HTML, SCROLL_NAV_JS,
+        APP_RUNTIME_JS, DATA_SOURCE_JS, APP_SHELL_CSS, APP_ROUTER_JS,
+        TITLE_GUARD_JS, _PORTAL_TEMPLATE, CATEGORY_CLASSIFIER_JS, _PORTAL_JS,
+        SERVICE_WORKER_JS,
+        json.dumps(LABELS, ensure_ascii=False, sort_keys=True),
+        json.dumps(pwa_manifest_icons(), sort_keys=True),
+    )
+    for text in resources:
+        h.update(text.encode("utf-8", "surrogatepass"))
+        h.update(b"\0")
+    for size in PWA_ICON_SIZES:
+        h.update(pwa_icon_png(size))
+    return "br-reader-v" + h.hexdigest()[:12]
+
+
+def render_service_worker_js() -> str:
+    """返回可直接下发的 Service Worker 脚本（含内容哈希缓存版本）。"""
+    return SERVICE_WORKER_JS.replace("__BR_CACHE_VERSION__", service_worker_cache_version())
+
 
 # --------------------------------------------------------------------------- #
 # 5. 文案（前端内联，避免新增后端翻译接口）
@@ -867,6 +1262,10 @@ LABELS: Dict[str, Dict[str, str]] = {
         "portal_clear_cache": "清除离线缓存", "portal_cleared": "已清除",
         "portal_open_failed": "打开失败，请检查后端与密钥",
         "portal_loading": "正在打开书籍",
+        "portal_last_read": "上次在 %s 读到 %d%%", "portal_unknown_device": "其他设备",
+        "portal_export_notes": "导出笔记", "portal_export_notes_md": "导出笔记 MD",
+        "portal_import_notes": "导入笔记", "portal_notes_imported": "导入完成，新增",
+        "portal_notes_failed": "笔记操作失败",
         "portal_confirm_delete_history": "确定删除选中的阅读历史？",
         "portal_confirm_clear_history": "确定清除全部阅读历史？此操作不可恢复。",
         "portal_manage_local": "管理", "portal_select_all": "全选", "portal_delete_selected": "删除选中",
@@ -912,6 +1311,10 @@ LABELS: Dict[str, Dict[str, str]] = {
         "portal_clear_cache": "Clear offline cache", "portal_cleared": "Cleared",
         "portal_open_failed": "Failed to open, check backend and API key",
         "portal_loading": "Opening book",
+        "portal_last_read": "Last read on %s at %d%%", "portal_unknown_device": "another device",
+        "portal_export_notes": "Export notes", "portal_export_notes_md": "Export notes MD",
+        "portal_import_notes": "Import notes", "portal_notes_imported": "Imported, added",
+        "portal_notes_failed": "Notes operation failed",
         "portal_confirm_delete_history": "Delete selected reading history?",
         "portal_confirm_clear_history": "Clear all reading history? This cannot be undone.",
         "portal_manage_local": "Manage", "portal_select_all": "Select all", "portal_delete_selected": "Delete selected",
@@ -945,8 +1348,8 @@ def get_labels(locale: Optional[str] = None) -> Dict[str, str]:
 
 
 def render_reader_web_js(locale: Optional[str] = None) -> str:
-    """把文案注入阅读器 Web JS。"""
-    return READER_WEB_JS.replace("__BR_LABELS__", _js_json(get_labels(locale)))
+    """把文案注入阅读器 Web JS；前置 P6.3 离线待传队列，确保所有阅读页共用一份实现。"""
+    return SYNC_QUEUE_JS + "\n" + READER_WEB_JS.replace("__BR_LABELS__", _js_json(get_labels(locale)))
 
 
 # --------------------------------------------------------------------------- #
@@ -1375,6 +1778,11 @@ html.br-dark .br-local-manage-bar button.br-local-danger{ color:#ff8a80; border-
 }
 .br-portal .book-card .book-categories{
   margin:3px 0 0; font-size:12px; opacity:.75; color:var(--br-accent, #4c8bf5);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+/* P6.16：跨设备继续阅读提示，与分类行同层级但不抢主标题 */
+.br-portal .book-card .book-last-read{
+  margin:4px 0 0; font-size:12px; line-height:1.35; color:var(--br-accent, #4c8bf5);
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
 .book-chips{ display:flex; flex-wrap:wrap; gap:6px; margin-top:9px; }
@@ -2881,6 +3289,16 @@ __APP_SHELL_CSS__
           <span>__PORTAL_UPLOAD__</span>
         </button>
         <input type="file" id="uploadInput" accept=".txt,.md,.html,.htm,.epub,.pdf,.mobi,.azw,.azw3" multiple hidden>
+        <button type="button" id="exportNotesBtn" class="br-portal-icon-btn" title="__PORTAL_EXPORT_NOTES__" aria-label="__PORTAL_EXPORT_NOTES__">
+          <span>__PORTAL_EXPORT_NOTES__</span>
+        </button>
+        <button type="button" id="exportNotesMdBtn" class="br-portal-icon-btn" title="__PORTAL_EXPORT_NOTES_MD__" aria-label="__PORTAL_EXPORT_NOTES_MD__">
+          <span>__PORTAL_EXPORT_NOTES_MD__</span>
+        </button>
+        <button type="button" id="importNotesBtn" class="br-portal-icon-btn" title="__PORTAL_IMPORT_NOTES__" aria-label="__PORTAL_IMPORT_NOTES__">
+          <span>__PORTAL_IMPORT_NOTES__</span>
+        </button>
+        <input type="file" id="importNotesInput" accept=".json,application/json" hidden>
         <button type="button" id="portalFilterBtn" class="br-portal-icon-btn" title="__PORTAL_FILTER__" aria-label="__PORTAL_FILTER__">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
           <span>__PORTAL_FILTER__</span>
@@ -3347,10 +3765,15 @@ _PORTAL_JS = r"""
     }
     function checkNet() {
         if (!backend()) { netOnline = false; paintNet(); return Promise.resolve(false); }
+        var wasOnline = netOnline;
         return window.BRDataSource.http.health()
             .then(function (online) { netOnline = online; return online; })
             .catch(function () { netOnline = false; return false; })
-            .then(function () { paintNet(); return netOnline; });
+            .then(function () {
+                paintNet();
+                if (window.BRSyncQueue) { window.BRSyncQueue.onReconnect(wasOnline, netOnline); }
+                return netOnline;
+            });
     }
 
     /* ---------- 数据层：服务端分页 + 服务端全库搜索 ----------
@@ -3822,6 +4245,18 @@ _PORTAL_JS = r"""
         categories.title = categoriesFull;
         if (categoriesFull) { meta.appendChild(categories); }
 
+        /* P6.16：书库卡片显示「上次在 X 读到 Y%」，进度由后端书单摘要下发 */
+        var pct = Math.round(Number(b.reading_progress || 0) * 100);
+        if (pct > 0) {
+            var lastRead = document.createElement('p');
+            lastRead.className = 'book-last-read';
+            var device = String(b.device_name || '').trim() || L.portal_unknown_device || '其他设备';
+            lastRead.textContent = (L.portal_last_read || '上次在 %s 读到 %d%%')
+                .replace('%s', device).replace('%d%%', pct + '%');
+            lastRead.title = String(b.updated_at || '');
+            meta.appendChild(lastRead);
+        }
+
         var chips = document.createElement('div');
         chips.className = 'book-chips';
         [b.format, b.status].forEach(function (text) {
@@ -4260,8 +4695,69 @@ _PORTAL_JS = r"""
         });
     }
 
+    /* P6.17：书库页笔记/标注导出导入。JSON 可再导入，Markdown 供阅读；
+       后端按 id 去重合并，重复导入不会新增条目。 */
+    function notesUrl(path, params) {
+        return withKey(backend() + path + (params || ''));
+    }
+    function downloadNotes(text, name, type) {
+        var blob = new Blob([text], { type: type });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+    }
+    function notesFailed(e) {
+        setTip((L.portal_notes_failed || '笔记操作失败') + ': ' + (e && e.message ? e.message : e));
+    }
+    function exportNotes(format) {
+        var md = format === 'markdown';
+        fetch(notesUrl('/api/portal/annotations/export', '?format=' + encodeURIComponent(format)),
+              { headers: headers() })
+            .then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.text(); })
+            .then(function (text) {
+                downloadNotes(text, md ? 'newreader_notes.md' : 'newreader_notes.json',
+                              md ? 'text/markdown' : 'application/json');
+            })
+            .catch(notesFailed);
+    }
+    function importNotesFile(file) {
+        var reader = new FileReader();
+        reader.onload = function () {
+            var payload;
+            try {
+                payload = JSON.parse(reader.result);
+                if (!payload || !Array.isArray(payload.books)) { throw new Error('bad format'); }
+            } catch (e) { notesFailed(e); return; }
+            fetch(notesUrl('/api/portal/annotations/import'),
+                  { method: 'POST', headers: headers(), body: JSON.stringify(payload) })
+                .then(function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status); } return r.json(); })
+                .then(function (res) {
+                    if (!res || !res.success) { throw new Error((res && res.error) || 'failed'); }
+                    setTip((L.portal_notes_imported || '导入完成，新增') + ' ' + res.added +
+                           '（重复 ' + res.duplicates + '）');
+                })
+                .catch(notesFailed);
+        };
+        reader.readAsText(file);
+    }
+
     function bind() {
         $('refreshBtn').addEventListener('click', function () { loadBooks(1); });
+        var exportBtn = $('exportNotesBtn'), exportMdBtn = $('exportNotesMdBtn');
+        var importBtn = $('importNotesBtn'), importInput = $('importNotesInput');
+        if (exportBtn) { exportBtn.addEventListener('click', function () { exportNotes('json'); }); }
+        if (exportMdBtn) { exportMdBtn.addEventListener('click', function () { exportNotes('markdown'); }); }
+        if (importBtn && importInput) {
+            importBtn.addEventListener('click', function () { importInput.click(); });
+            importInput.addEventListener('change', function () {
+                if (importInput.files && importInput.files[0]) { importNotesFile(importInput.files[0]); }
+                importInput.value = '';
+            });
+        }
         $('portalFilterBtn').addEventListener('click', openPortalFilter);
         var uploadBtn = $('uploadBtn'), uploadInput = $('uploadInput');
         if (uploadBtn && uploadInput) {
@@ -4455,7 +4951,7 @@ def build_portal_html(locale: Optional[str] = None, secret: str = "",
         category_rules = {}
     replacements = {
         "__LANG__": lang,
-        "__APP_RUNTIME_JS__": APP_RUNTIME_JS,
+        "__APP_RUNTIME_JS__": SYNC_QUEUE_JS + "\n" + APP_RUNTIME_JS,
         "__DATA_SOURCE_JS__": DATA_SOURCE_JS,
         "__APP_SHELL_CSS__": APP_SHELL_CSS,
         "__APP_ROUTER_JS__": APP_ROUTER_JS,
@@ -4487,6 +4983,9 @@ def build_portal_html(locale: Optional[str] = None, secret: str = "",
         "__PORTAL_NEXT__": labels["portal_next"],
         "__PORTAL_REFRESH__": labels["portal_refresh"],
         "__PORTAL_UPLOAD__": labels["portal_upload"],
+        "__PORTAL_EXPORT_NOTES__": labels["portal_export_notes"],
+        "__PORTAL_EXPORT_NOTES_MD__": labels["portal_export_notes_md"],
+        "__PORTAL_IMPORT_NOTES__": labels["portal_import_notes"],
         "__PORTAL_EMPTY__": labels["portal_empty"],
         "__PORTAL_ONLINE_BOOKS__": labels["portal_online_books"],
         "__PORTAL_OFFLINE_BOOKS__": labels["portal_offline_books"],

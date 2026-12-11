@@ -5,6 +5,7 @@ HTTP 工具：JSON 响应、CORS、请求体解析、分页与查询参数辅助
 import json
 from urllib.parse import urlparse, parse_qs
 from typing import Dict, Any, Tuple, Optional
+from src.utils.request_origin_guard import apply_cors_headers
 
 
 def send_json(handler, status: int, obj: Any, cors: bool = True) -> None:
@@ -13,7 +14,7 @@ def send_json(handler, status: int, obj: Any, cors: bool = True) -> None:
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     if cors:
-        handler.send_header("Access-Control-Allow-Origin", "*")
+        apply_cors_headers(handler)
         handler.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         handler.send_header("Access-Control-Allow-Headers", "Content-Type, X-Book-ID, X-API-Key, X-File-Name, X-File-Title")
     handler.send_header("Content-Length", str(len(payload)))

@@ -5,6 +5,7 @@
 import os
 import json
 import time
+import math
 import asyncio
 import threading
 from datetime import datetime
@@ -64,10 +65,30 @@ from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+# P5.13：阅读状态白名单与归一化纯函数，模型层 / 数据库层 / UI 层共用一份定义
+READING_STATUS_VALUES: Tuple[str, ...] = ("未读", "在读", "已读", "搁置")
+DEFAULT_READING_STATUS = "未读"
+
+
+def normalize_reading_status(value: Any) -> str:
+    """把任意输入规整为合法阅读状态；未知值回落到「未读」（纯函数）。"""
+    text = str(value or "").strip()
+    return text if text in READING_STATUS_VALUES else DEFAULT_READING_STATUS
+
+
+def normalize_series_index(value: Any) -> float:
+    """把丛书序号规整为有限浮点数；空值 / 非数字回落到 0（纯函数）。"""
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return result if math.isfinite(result) else 0.0
+
+
 class Book:
     """书籍类，表示一本书籍及其元数据"""
     
-    def __init__(self, path: str, title: Optional[str] = None, author: Optional[str] = None, password: Optional[str] = None, pinyin: Optional[str] = None, tags: Optional[str] = None, categories: Any = None):
+    def __init__(self, path: str, title: Optional[str] = None, author: Optional[str] = None, password: Optional[str] = None, pinyin: Optional[str] = None, tags: Optional[str] = None, categories: Any = None, series: Optional[str] = None, series_index: Any = 0, reading_status: Optional[str] = None):
         """
         初始化书籍对象
         
@@ -120,6 +141,11 @@ class Book:
         self.add_date = datetime.now().isoformat()
         self.password = password  # 存储PDF密码
         self.file_size = self.size  # 文件大小，用于数据库存储
+
+        # P5.13：丛书与阅读状态（与 books 表新列一一对应）
+        self.series: str = str(series or "").strip()
+        self.series_index: float = normalize_series_index(series_index)
+        self.reading_status: str = normalize_reading_status(reading_status)
         
         # 拼音字段
         if pinyin is not None:

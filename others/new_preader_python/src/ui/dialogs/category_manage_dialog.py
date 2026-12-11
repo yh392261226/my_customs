@@ -6,7 +6,7 @@ from typing import Dict, List, Optional
 from textual.app import ComposeResult
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Header, Input, Label
+from textual.widgets import Button, Footer, Header, Input, Label, Static
 
 from src.core.book_categories import (
     add_category,
@@ -63,7 +63,15 @@ class CategoryManageDialog(ModalScreen[None]):
                         yield Button(t("category_manage.save_button"), id=f"manage-save-{idx}")
                         yield Button(t("category_manage.delete_button"), id=f"manage-delete-{idx}")
 
+            # P5.10：关键词规则即时预览（用编辑中的规则，不写配置）
+            yield Label("规则预览（输入书名或标签）", classes="category-manage-section")
+            with Horizontal(classes="category-manage-row"):
+                yield Input(placeholder="书名 / 标签", id="manage-preview-input")
+                yield Button("预览", id="manage-preview-btn")
+                yield Static("", id="manage-preview-result")
+
             with Horizontal(id="category-manage-buttons", classes="btn-row"):
+                yield Button("保存并重分类", id="manage-apply-btn", variant="warning")
                 yield Button(t("common.close"), id="manage-close-btn")
         yield Footer()
 
@@ -96,6 +104,24 @@ class CategoryManageDialog(ModalScreen[None]):
 
         if button_id == "manage-close-btn":
             self.action_cancel()
+            return
+
+        if button_id == "manage-preview-btn":
+            from src.core.book_categories import preview_category_matches
+            hits = preview_category_matches(
+                self._value("manage-preview-input"), rules=self._collect_rules()
+            )
+            self.query_one("#manage-preview-result", Static).update(
+                "、".join(hits) if hits else "无命中"
+            )
+            return
+
+        if button_id == "manage-apply-btn":
+            from src.core.book_categories import apply_category_rules
+            count = apply_category_rules(
+                self._collect_rules(), getattr(self.app, "bookshelf", None)
+            )
+            self.notify(f"分类规则已保存，重分类 {count} 本", severity="information")
             return
 
         if button_id == "manage-add-btn":

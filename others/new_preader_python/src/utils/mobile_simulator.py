@@ -37,6 +37,7 @@ from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse
 import requests
 
 from src.utils.logger import get_logger
+from src.utils.request_origin_guard import apply_cors_headers
 
 logger = get_logger(__name__)
 
@@ -1435,7 +1436,7 @@ class MobileSimulator:
 
             def do_OPTIONS(self) -> None:
                 self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", "*")
+                apply_cors_headers(self)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type")
                 self.send_header("Content-Length", "0")

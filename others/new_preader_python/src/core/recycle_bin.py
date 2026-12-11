@@ -30,8 +30,9 @@ import shutil
 import sqlite3
 import tempfile
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
 
 from send2trash import send2trash
 
@@ -88,6 +89,25 @@ def _table_columns(conn: sqlite3.Connection, table: str) -> List[str]:
 def _quote(name: str) -> str:
     """表名/列名均来自代码内常量或 PRAGMA，仍做一层引号保护。"""
     return '"' + str(name).replace('"', '""') + '"'
+
+
+@dataclass(frozen=True)
+class RecyclePathIndex:
+    """书库路径快照：供扫描/导入等流程判断文件是否属于回收站。"""
+
+    active_paths: FrozenSet[str]
+    recycled_paths: FrozenSet[str]
+
+    @staticmethod
+    def normalize(path: str) -> str:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(path)))
+
+    def should_skip_scan(self, path: str) -> bool:
+        normalized = self.normalize(path)
+        return (
+            normalized in self.recycled_paths
+            and normalized not in self.active_paths
+        )
 
 
 class RecycleBin:
@@ -147,6 +167,11 @@ class RecycleBin:
                     restored_at TEXT
                 )
             """)
+            # 旧库补列：P2.15 的文件覆盖快照保存在 recycle_items.extra
+            if "extra" not in _table_columns(conn, "recycle_items"):
+                conn.execute(
+                    "ALTER TABLE recycle_items ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_recycle_items_batch ON recycle_items(batch_id)"
             )
@@ -158,12 +183,17 @@ class RecycleBin:
     # ------------------------------------------------------------------ 批次
 
     def create_batch(self, operation: str = OP_DELETE, note: str = "",
-                     extra: Optional[Dict[str, Any]] = None) -> str:
-        """创建一次操作批次，返回 batch_id（同一次批量操作共用一个 id）。"""
-        batch_id = uuid.uuid4().hex
+                     extra: Optional[Dict[str, Any]] = None, *,
+                     batch_id: Optional[str] = None) -> str:
+        """创建一次操作批次，返回 batch_id。
+
+        传入 ``batch_id`` 时直接复用该 id（P2.13：与 ``OperationLog`` 的
+        ``operation_id`` 对齐）；已存在时保持幂等，不覆盖原批次。
+        """
+        batch_id = batch_id or uuid.uuid4().hex
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO recycle_batches (batch_id, operation, note, created_at, extra) "
+                "INSERT OR IGNORE INTO recycle_batches (batch_id, operation, note, created_at, extra) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (batch_id, operation, note or "", datetime.now().isoformat(),
                  json.dumps(extra or {}, ensure_ascii=False)),
@@ -199,6 +229,33 @@ class RecycleBin:
             )
             conn.commit()
 
+    def attach_file_backups(self, batch_id: Optional[str],
+                           backups: Sequence[Dict[str, Any]]) -> int:
+        """把文件覆盖快照登记到批次内所有条目的 ``extra``（P2.15）。
+
+        采用合并写入，保留 ``extra`` 中已有的其他键；返回受影响条目数。
+        """
+        if not batch_id:
+            return 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, extra FROM recycle_items WHERE batch_id = ?", (batch_id,)
+            ).fetchall()
+            for row in rows:
+                try:
+                    extra = json.loads(row["extra"] or "{}")
+                except (ValueError, TypeError):
+                    extra = {}
+                if not isinstance(extra, dict):
+                    extra = {}
+                extra["file_backups"] = list(backups)
+                conn.execute(
+                    "UPDATE recycle_items SET extra = ? WHERE id = ?",
+                    (json.dumps(extra, ensure_ascii=False), row["id"]),
+                )
+            conn.commit()
+        return len(rows)
+
     def _ensure_batch(self, conn: sqlite3.Connection, batch_id: Optional[str],
                       operation: str) -> str:
         if batch_id:
@@ -217,9 +274,23 @@ class RecycleBin:
 
     # ------------------------------------------------------------------ 删除
 
-    def _capture_related(self, conn: sqlite3.Connection, path: str) -> Dict[str, List[Dict[str, Any]]]:
+    def _capture_related(
+        self,
+        conn: sqlite3.Connection,
+        path: str,
+        additional_selectors: Optional[Sequence[Tuple[str, str]]] = None,
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """抓取书籍关联数据快照。
+
+        默认覆盖 ``RELATED_TABLES``；``additional_selectors`` 追加额外的
+        ``(表名, 路径列)``，供合并/覆盖类操作扩展，不改变默认行为。
+        """
         result: Dict[str, List[Dict[str, Any]]] = {}
-        for table, column in RELATED_TABLES:
+        selectors = list(RELATED_TABLES)
+        for selector in additional_selectors or ():
+            if selector not in selectors:
+                selectors.append(selector)
+        for table, column in selectors:
             columns = _table_columns(conn, table)
             if column not in columns:
                 continue
@@ -231,7 +302,56 @@ class RecycleBin:
                     result[table] = [dict(r) for r in rows]
             except sqlite3.Error as e:
                 logger.debug(f"回收站快照 {table} 失败: {e}")
+
+        # crawled_novel_ids 没有书籍路径列，需通过 merged_book_sources 反查源站点/小说ID。
+        # 这样合并产物被移入回收站时，也能把「已爬取」标记一并纳入快照和撤销。
+        crawled_rows = self._capture_crawled_novel_ids(conn, path)
+        if crawled_rows:
+            result["crawled_novel_ids"] = crawled_rows
         return result
+
+    @staticmethod
+    def source_novel_ids_for_path(
+        conn: sqlite3.Connection, merged_file_path: str
+    ) -> List[Tuple[Any, Any]]:
+        """按 ``merged_file_path`` 反查源 ``(site_id, novel_id)``（纯查询）。
+
+        合并产物被移入回收站时，用这条路径找回所有源小说的「已爬取」标记；
+        P2.14 把它从 ``_capture_crawled_novel_ids`` 提取成可复用公共方法。
+        """
+        if "site_id" not in _table_columns(conn, "merged_book_sources"):
+            return []
+        try:
+            rows = conn.execute(
+                "SELECT DISTINCT site_id, novel_id FROM merged_book_sources "
+                "WHERE merged_file_path = ?",
+                (merged_file_path,),
+            ).fetchall()
+            return [(row["site_id"], row["novel_id"]) for row in rows]
+        except sqlite3.Error as exc:
+            logger.debug(f"反查合并来源 novel_id 失败: {exc}")
+            return []
+
+    @classmethod
+    def _capture_crawled_novel_ids(
+        cls, conn: sqlite3.Connection, merged_file_path: str
+    ) -> List[Dict[str, Any]]:
+        if "site_id" not in _table_columns(conn, "crawled_novel_ids"):
+            return []
+        try:
+            captured: Dict[Any, Dict[str, Any]] = {}
+            for site_id, novel_id in cls.source_novel_ids_for_path(conn, merged_file_path):
+                rows = conn.execute(
+                    "SELECT * FROM crawled_novel_ids WHERE site_id = ? AND novel_id = ?",
+                    (site_id, novel_id),
+                ).fetchall()
+                for row in rows:
+                    data = dict(row)
+                    captured[data.get("id")] = data
+            return list(captured.values())
+        except sqlite3.Error as exc:
+            logger.debug(f"回收站快照 crawled_novel_ids 失败: {exc}")
+            return []
 
     def _shelve_file_in_place(self, src: str) -> str:
         """在文件原目录内改名（追加 ``.recycled`` 后缀），腾出原路径给覆盖写入。
@@ -303,6 +423,14 @@ class RecycleBin:
                             )
                         except sqlite3.Error as e:
                             logger.debug(f"回收站清理 {table} 失败: {e}")
+                    for crawled in related.get("crawled_novel_ids") or []:
+                        try:
+                            cur.execute(
+                                "DELETE FROM crawled_novel_ids WHERE site_id = ? AND novel_id = ?",
+                                (crawled.get("site_id"), crawled.get("novel_id")),
+                            )
+                        except sqlite3.Error as e:
+                            logger.debug(f"回收站清理 crawled_novel_ids 失败: {e}")
                     # 全文索引：删掉登记与倒排记录，恢复后由后台任务重新补建
                     for sql in (
                         "DELETE FROM search_content WHERE book_id = ?",
@@ -433,8 +561,9 @@ class RecycleBin:
     def get_active_paths(self) -> Set[str]:
         """返回仍在回收站中、由回收站保管物理文件的绝对路径集合。
 
-        供文件列表等场景排除这些文件，避免用户把回收站里的书重新添加进书架。
-        已恢复的条目以及删除时文件并不存在的条目不计入。
+        历史命名：这里的 ``active`` 指「回收站条目仍处于未恢复状态」，
+        不是书架中的有效书籍。供文件列表/扫描流程排除这些文件，避免把
+        回收站里的书重新添加进书架。
         """
         paths: Set[str] = set()
         with self._connect() as conn:
@@ -445,8 +574,21 @@ class RecycleBin:
         for row in rows:
             for value in (row["file_name"], row["book_path"]):
                 if value:
-                    paths.add(os.path.normcase(os.path.abspath(os.path.expanduser(value))))
+                    paths.add(RecyclePathIndex.normalize(value))
         return paths
+
+    def get_path_index(self) -> RecyclePathIndex:
+        """返回可复用的书库/回收站路径快照，供扫描与导入过滤。"""
+        with self._connect() as conn:
+            active_paths = {
+                RecyclePathIndex.normalize(row[0])
+                for row in conn.execute("SELECT path FROM books").fetchall()
+                if row[0]
+            }
+        return RecyclePathIndex(
+            active_paths=frozenset(active_paths),
+            recycled_paths=frozenset(self.get_active_paths()),
+        )
 
     def list_batches(self) -> List[Dict[str, Any]]:
         """按批次聚合（只列出仍有可恢复条目的批次）。"""
@@ -488,19 +630,54 @@ class RecycleBin:
         return f"{base}_restored_{uuid.uuid4().hex[:8]}{ext}"
 
     @staticmethod
-    def _insert_row(conn: sqlite3.Connection, table: str, row: Dict[str, Any]) -> None:
+    def _primary_key_columns(conn: sqlite3.Connection, table: str) -> List[str]:
+        try:
+            return [
+                str(row[1])
+                for row in conn.execute(f"PRAGMA table_info({_quote(table)})").fetchall()
+                if row[5]
+            ]
+        except sqlite3.Error:
+            return []
+
+    @classmethod
+    def _insert_row(cls, conn: sqlite3.Connection, table: str, row: Dict[str, Any]) -> None:
+        """恢复一行快照；主键冲突时用快照字段覆盖当前值，而不是静默丢弃。"""
         columns = _table_columns(conn, table)
         keys = [k for k in row if k in columns]
         if not keys:
             return
         placeholders = ", ".join("?" for _ in keys)
-        sql = (
-            f"INSERT OR IGNORE INTO {_quote(table)} "
-            f"({', '.join(_quote(k) for k in keys)}) VALUES ({placeholders})"
-        )
+        column_sql = ", ".join(_quote(k) for k in keys)
+
+        pk_columns = cls._primary_key_columns(conn, table)
+        conflict_columns = [k for k in pk_columns if k in keys]
+        can_upsert = bool(pk_columns) and len(conflict_columns) == len(pk_columns)
+        if can_upsert:
+            update_keys = [k for k in keys if k not in conflict_columns]
+            conflict_sql = ", ".join(_quote(k) for k in conflict_columns)
+            if update_keys:
+                set_sql = ", ".join(
+                    f"{_quote(k)} = excluded.{_quote(k)}" for k in update_keys
+                )
+                sql = (
+                    f"INSERT INTO {_quote(table)} ({column_sql}) VALUES ({placeholders}) "
+                    f"ON CONFLICT({conflict_sql}) DO UPDATE SET {set_sql}"
+                )
+            else:
+                sql = (
+                    f"INSERT INTO {_quote(table)} ({column_sql}) VALUES ({placeholders}) "
+                    f"ON CONFLICT({conflict_sql}) DO NOTHING"
+                )
+        else:
+            sql = (
+                f"INSERT OR IGNORE INTO {_quote(table)} "
+                f"({column_sql}) VALUES ({placeholders})"
+            )
         conn.execute(sql, [row[k] for k in keys])
 
-    def _restore_one(self, conn: sqlite3.Connection, item: Dict[str, Any]) -> Tuple[bool, str, bool]:
+    def _restore_one(self, conn: sqlite3.Connection, item: Dict[str, Any], *,
+                      restore_files: bool = True) -> Tuple[bool, str, bool]:
         """恢复单条记录，返回 (是否成功, 实际恢复到的路径, 文件是否还原)。"""
         original = item["book_path"]
         actual = item.get("file_name") or original
@@ -530,7 +707,7 @@ class RecycleBin:
                         row[column] = target
 
         file_restored = False
-        if actual and os.path.isfile(actual):
+        if restore_files and actual and os.path.isfile(actual):
             if actual != target:
                 # 原位改名（.recycled）或路径冲突：把文件移回目标路径
                 try:
@@ -617,19 +794,21 @@ class RecycleBin:
             conn.commit()
         return result
 
-    def restore_batch(self, batch_id: str, remove_created: bool = True) -> Dict[str, Any]:
-        """撤销整个操作批次（批量去重 / 合并误操作的统一入口）。
+    def restore_batch(self, batch_id: str, remove_created: bool = True, *,
+                      keep_history: bool = False,
+                      restore_files: bool = True) -> Dict[str, Any]:
+        """撤销整个操作批次：DB 恢复收敛到**单个事务**（P2.16）。
 
-        ``remove_created=True`` 时会同时删除该批次生成的新文件与书籍记录
-        （主要是合并产物），从而完整回到操作前的状态。
+        ``keep_history=True`` 时保留批次与条目供 :meth:`redo_batch` 重做；
+        ``restore_files=False`` 时跳过事务内的文件搬移，由调用方分阶段恢复文件，
+        避免「文件已搬走但 DB 回滚」的不一致（风险 R4）。文件删除在事务外逐项记录。
         """
+        result: Dict[str, Any] = {
+            "ok": 0, "failed": 0, "paths": [], "files": 0,
+            "removed_created": 0, "file_errors": [],
+        }
+        created_paths: List[str] = []
         with self._connect() as conn:
-            ids = [
-                r["id"] for r in conn.execute(
-                    "SELECT id FROM recycle_items WHERE batch_id = ? AND restored_at IS NULL",
-                    (batch_id,),
-                ).fetchall()
-            ]
             batch = conn.execute(
                 "SELECT * FROM recycle_batches WHERE batch_id = ?", (batch_id,)
             ).fetchone()
@@ -637,46 +816,95 @@ class RecycleBin:
                 extra = json.loads(batch["extra"] or "{}") if batch else {}
             except Exception:
                 extra = {}
-            conn.commit()
+            if remove_created:
+                created_paths = [str(p) for p in (extra.get("created_paths") or [])]
 
-        result = self.restore_items(ids)
-
-        removed_created = 0
-        if remove_created:
-            for path in extra.get("created_paths") or []:
+            ids = [
+                row["id"] for row in conn.execute(
+                    "SELECT id FROM recycle_items WHERE batch_id = ? AND restored_at IS NULL",
+                    (batch_id,),
+                ).fetchall()
+            ]
+            for item_id in ids:
+                row = conn.execute(
+                    "SELECT * FROM recycle_items WHERE id = ? AND restored_at IS NULL",
+                    (item_id,),
+                ).fetchone()
+                if row is None:
+                    continue
                 try:
-                    with self._connect() as conn:
-                        conn.execute("DELETE FROM books WHERE path = ?", (path,))
-                        for table, column in RELATED_TABLES:
-                            if column in _table_columns(conn, table):
-                                try:
-                                    conn.execute(
-                                        f"DELETE FROM {_quote(table)} WHERE {_quote(column)} = ?",
-                                        (path,),
-                                    )
-                                except sqlite3.Error:
-                                    pass
+                    ok, path, file_restored = self._restore_one(
+                        conn, dict(row), restore_files=restore_files
+                    )
+                    if ok:
+                        result["ok"] += 1
+                        result["paths"].append(path)
+                        result["files"] += 1 if file_restored else 0
+                    else:
+                        result["failed"] += 1
+                except Exception as exc:
+                    logger.error(f"恢复回收站条目 {item_id} 失败: {exc}")
+                    result["failed"] += 1
+
+            # 合并产物：DB 删除与上述恢复同属一个事务
+            for path in created_paths:
+                conn.execute("DELETE FROM books WHERE path = ?", (path,))
+                for table, column in RELATED_TABLES:
+                    if column in _table_columns(conn, table):
                         try:
                             conn.execute(
-                                "DELETE FROM search_content WHERE book_id = ?", (path,)
+                                f"DELETE FROM {_quote(table)} WHERE {_quote(column)} = ?",
+                                (path,),
                             )
                         except sqlite3.Error:
                             pass
-                        conn.commit()
-                    if os.path.isfile(path):
-                        os.remove(path)
-                    removed_created += 1
-                except Exception as e:
-                    logger.error(f"撤销批次时删除合并产物失败 {path}: {e}")
+                try:
+                    conn.execute(
+                        "DELETE FROM search_content WHERE book_id = ?", (path,)
+                    )
+                except sqlite3.Error:
+                    pass
 
-        with self._connect() as conn:
             conn.execute(
                 "UPDATE recycle_batches SET undone = 1 WHERE batch_id = ?", (batch_id,)
             )
-            self._cleanup_empty_batches(conn)
+            if not keep_history:
+                self._cleanup_empty_batches(conn)
             conn.commit()
 
-        result["removed_created"] = removed_created
+        # 文件删除在事务外，逐项记录成功/失败，不静默跳过
+        for path in created_paths:
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+                result["removed_created"] += 1
+            except Exception as exc:
+                logger.error(f"撤销批次时删除合并产物失败 {path}: {exc}")
+                result["file_errors"].append(f"{path}: {exc}")
+
+        return result
+
+    def redo_batch(self, batch_id: str) -> Dict[str, Any]:
+        """重做已撤销批次：重新删除书籍并激活回收站条目（单事务，P2.17）。"""
+        result: Dict[str, Any] = {"books_deleted": 0, "items_reactivated": 0}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT book_path FROM recycle_items WHERE batch_id = ?", (batch_id,)
+            ).fetchall()
+            for row in rows:
+                cursor = conn.execute(
+                    "DELETE FROM books WHERE path = ?", (row["book_path"],)
+                )
+                result["books_deleted"] += cursor.rowcount
+            cursor = conn.execute(
+                "UPDATE recycle_items SET restored_at = NULL WHERE batch_id = ?",
+                (batch_id,),
+            )
+            result["items_reactivated"] = cursor.rowcount
+            conn.execute(
+                "UPDATE recycle_batches SET undone = 0 WHERE batch_id = ?", (batch_id,)
+            )
+            conn.commit()
         return result
 
     def _cleanup_empty_batches(self, conn: sqlite3.Connection) -> None:

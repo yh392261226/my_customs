@@ -72,12 +72,16 @@
 """
 
 import json
+import queue
 import re
+import threading
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urljoin
 
+from src.utils.error_codes import ErrorCode
 from src.utils.logger import get_logger
-from src.utils.novel_id_extractor import extract_novel_id_from_url
+from src.utils.novel_id_extractor import extract_novel_id_from_url, resolve_novel_id
 
 logger = get_logger(__name__)
 
@@ -137,11 +141,41 @@ FORMAT_AUTO = ''
 FORMAT_JSON = 'json'
 FORMAT_HTML = 'html'
 
+# P3.19：单条规则求值的最长等待时间（秒）。取 5.0 保证死循环规则在 5 秒内
+# 判失败；可通过函数参数或配置注入更小的阈值便于测试。
+DEFAULT_RULE_TIMEOUT_SECONDS = 5.0
+
 _HTML_TAG_RE = re.compile(r'<[^>]+>')
 
 
 class AutoCrawlError(Exception):
     """自动爬取过程中的可预期错误（配置缺失、抓取失败等）"""
+
+
+class AutoCrawlRuleTimeout(AutoCrawlError):
+    """P3.19：规则求值超时，携带专用错误码 ``RULE_TIMEOUT``。"""
+
+    error_code = ErrorCode.RULE_TIMEOUT.value
+
+    def __init__(self, timeout_seconds: float):
+        self.timeout_seconds = float(timeout_seconds)
+        super().__init__(
+            f"规则执行超时（{self.error_code}，超过 {self.timeout_seconds:g} 秒）"
+        )
+
+
+@dataclass(frozen=True)
+class RuleMatch:
+    """P3.18：规则命中的单个条目（正式抓取与规则试运行共用）。
+
+    ``target`` 是交给 ``extract_novel_ids`` 的链接或书籍ID；``url`` 是原始
+    条目链接，``title`` 是列表页标题。三者共同支撑 dry-run 的标题/ID/URL 输出。
+    """
+
+    title: str
+    target: str
+    url: str
+    page: int
 
 
 def _to_int(value: Any, default: int) -> int:
@@ -424,22 +458,56 @@ def _compile_rule(rule: str,
     return run_func
 
 
-def collect_book_urls(site: Dict[str, Any],
-                      proxy_config: Optional[Dict[str, Any]] = None) -> List[str]:
-    """
-    自动爬取的核心入口：抓取页面/接口 -> 按规则过滤 -> 返回符合规则的结果
+def run_rule_with_timeout(func: Callable[[Dict[str, Any]], Any],
+                          ctx: Dict[str, Any],
+                          timeout_seconds: Optional[float] = None) -> Any:
+    """P3.19：在独立 daemon worker 线程求值规则，并限时返回。
 
+    Python 无法强制终止死循环线程，因此这里只保证「调用方按时拿到失败」：
+    超时抛 ``AutoCrawlRuleTimeout``，卡住的线程标为 daemon，不会阻塞 UI
+    事件循环或进程退出。规则内部抛出的异常原样回传给调用方，保持既有
+    「单条目规则异常不影响其它条目」的语义。
+    """
+    limit = (DEFAULT_RULE_TIMEOUT_SECONDS if timeout_seconds is None
+             else max(0.01, float(timeout_seconds)))
+    result_box: "queue.Queue[Tuple[bool, Any]]" = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            result_box.put((True, func(ctx)))
+        except BaseException as exc:  # noqa: BLE001 - 规则可抛任意异常，需回传
+            result_box.put((False, exc))
+
+    thread = threading.Thread(target=worker, daemon=True, name="auto-crawl-rule")
+    thread.start()
+    try:
+        ok, payload = result_box.get(timeout=limit)
+    except queue.Empty as exc:
+        raise AutoCrawlRuleTimeout(limit) from exc
+    if not ok:
+        raise payload
+    return payload
+
+
+def collect_rule_matches(site: Dict[str, Any],
+                         proxy_config: Optional[Dict[str, Any]] = None,
+                         *,
+                         rule_timeout_seconds: float = DEFAULT_RULE_TIMEOUT_SECONDS) -> List[RuleMatch]:
+    """
+    P3.18：抓取页面/接口并按规则过滤，返回结构化命中条目。
+
+    正式自动爬取与规则试运行共用本函数，保证两者的规则判定、分页与去重完全一致。
     自动识别返回内容是 JSON 接口还是 HTML 页面；若配置了下一页规则，
-    则按最大页数逐页抓取。只返回结果，不提取书籍ID；书籍ID由爬取管理调用
-    novel_id_extractor.extract_novel_ids() 统一提取。
+    则按最大页数逐页抓取。本函数只取列表页，不下载书籍正文、不写数据库。
 
     Args:
         site: 书籍网站配置（需含 auto_crawl_url，可选 auto_crawl_rule /
               auto_crawl_pages / auto_crawl_next_rule）
         proxy_config: 代理配置
+        rule_timeout_seconds: 单条规则求值超时（秒），默认 5.0（P3.19）
 
     Returns:
-        List[str]: 去重后的结果列表（链接或书籍ID），保持抓取顺序
+        List[RuleMatch]: 去重后的命中条目（标题/目标/原始链接/页码），保持抓取顺序
 
     Raises:
         AutoCrawlError: 未配置页面地址、首页抓取失败或规则语法错误
@@ -461,7 +529,7 @@ def collect_book_urls(site: Dict[str, Any],
         """规则可用：用统一提取器尝试取书籍ID（取不到通常意味着不是书籍页）"""
         return extract_novel_id_from_url(url, site)
 
-    results: List[str] = []
+    results: List[RuleMatch] = []
     seen = set()
     current_url = page_url
 
@@ -520,7 +588,7 @@ def collect_book_urls(site: Dict[str, Any],
                     # 无规则：HTML模式保留链接；JSON模式仅在条目自带链接时保留
                     target = str(ctx['url'] or '')
                 else:
-                    result = rule_func(ctx)
+                    result = run_rule_with_timeout(rule_func, ctx, rule_timeout_seconds)
                     if result is None or result is False:
                         continue
                     if result is True:
@@ -538,19 +606,26 @@ def collect_book_urls(site: Dict[str, Any],
             if not target or target in seen:
                 continue
             seen.add(target)
-            results.append(target)
+            results.append(RuleMatch(
+                title=str(ctx.get('title') or ''),
+                target=target,
+                url=str(ctx.get('url') or ''),
+                page=page,
+            ))
 
         # 计算下一页
         if next_func is None or page >= max_pages:
             break
         try:
-            next_url = next_func({
+            next_url = run_rule_with_timeout(next_func, {
                 'items': raw_items,
                 'page_url': current_url,
                 'page': page,
                 're': re,
                 'url': current_url,
-            })
+            }, rule_timeout_seconds)
+        except AutoCrawlError:
+            raise
         except Exception as e:
             logger.warning(f"下一页规则执行异常，提前结束分页: {e}")
             break
@@ -564,3 +639,44 @@ def collect_book_urls(site: Dict[str, Any],
 
     logger.info(f"自动爬取共抓取 {pages_done} 页，规则保留 {len(results)} 个结果")
     return results
+
+
+def collect_book_urls(site: Dict[str, Any],
+                      proxy_config: Optional[Dict[str, Any]] = None,
+                      *,
+                      rule_timeout_seconds: float = DEFAULT_RULE_TIMEOUT_SECONDS) -> List[str]:
+    """自动爬取入口：返回 ``collect_rule_matches`` 的目标串列表。
+
+    P3.18 起规则匹配主体收敛到 ``collect_rule_matches``，本函数只做字段投影，
+    保持原有返回值（链接或书籍ID，去重且保序）与调用方语义不变。
+    """
+    return [match.target for match in collect_rule_matches(
+        site, proxy_config, rule_timeout_seconds=rule_timeout_seconds
+    )]
+
+
+def preview_auto_crawl_rules(site: Dict[str, Any],
+                             proxy_config: Optional[Dict[str, Any]] = None,
+                             *,
+                             rule_timeout_seconds: float = DEFAULT_RULE_TIMEOUT_SECONDS) -> List[Dict[str, Any]]:
+    """P3.18：规则试运行（dry-run）。
+
+    复用 ``collect_rule_matches`` 的同一套抓取/过滤/分页结果，只做 ID 解析与
+    字段投影：不写数据库、不下载书籍正文、不发起任何爬取任务。返回每项包含
+    ``title`` / ``novel_id`` / ``url`` / ``page``，供 UI 只读展示。
+    """
+    previews: List[Dict[str, Any]] = []
+    for match in collect_rule_matches(
+        site, proxy_config, rule_timeout_seconds=rule_timeout_seconds
+    ):
+        novel_id = resolve_novel_id(match.target, site) or ''
+        url = (match.target
+               if match.target.startswith(('http://', 'https://', '//'))
+               else match.url)
+        previews.append({
+            'title': match.title,
+            'novel_id': novel_id,
+            'url': url,
+            'page': match.page,
+        })
+    return previews

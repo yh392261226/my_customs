@@ -1,0 +1,58 @@
+/* 统一筛选栏布局（P2.23 FilterBar 的组件级样式，计划外 HOTFIX-UI02）。
+ *
+ * FilterBar 自带的 DEFAULT_CSS 位于 widget 层，优先级低于 App 级
+ * common.tcss 的 `Input { width: 100%; margin: 1; }`：多字段筛选栏里每个
+ * 输入框都会被拉成整行宽，于是只显示第一个输入框，"清除" 按钮与条件摘要
+ * 被挤出容器。这里在 App 样式层统一约束所有宿主（爬取管理页的
+ * #history-filter、AsyncPagedTable 的 #paged-filter 等），避免每个屏幕各写
+ * 一份覆盖规则；屏幕级 CSS_PATH 只设 height，不会覆盖这里的宽度规则。
+ */
+
+FilterBar {
+    width: 100%;
+    height: auto;
+}
+
+/* 抵消 common.tcss 的 .content-area Horizontal { height: 1fr } */
+.content-area FilterBar {
+    height: auto;
+}
+
+FilterBar Input, FilterBar Select {
+    width: 1fr;
+    min-width: 12;
+    height: 3;
+    margin: 0 1 0 0;
+}
+
+/* HOTFIX-UI03：type=radio / checkbox 的控件级布局，与 Input/Select 同一优先级层。
+   RadioSet / 复选项组按内容增高，FilterBar 自身 height:auto 容纳多行控件。 */
+FilterBar RadioSet, FilterBar .filter-option-group {
+    width: 1fr;
+    min-width: 12;
+    height: auto;
+    margin: 0 1 0 0;
+}
+
+FilterBar .filter-option-group {
+    layout: horizontal;
+}
+
+FilterBar .filter-option-group Checkbox {
+    width: auto;
+    height: 1;
+    margin: 0 1 0 0;
+}
+
+FilterBar Button {
+    width: auto;
+    min-width: 8;
+    height: 3;
+}
+
+/* 条件摘要按内容宽度显示，长摘要不反过来挤掉输入框 */
+FilterBar Static {
+    width: auto;
+    max-width: 30%;
+    height: auto;
+}

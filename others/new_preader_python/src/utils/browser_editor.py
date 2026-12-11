@@ -1,7 +1,7 @@
 """
 浏览器文本编辑器
 
-启动一个本地 HTTP 服务（仅监听 127.0.0.1），提供功能全面的纯前端文本编辑器，
+启动一个本地 HTTP 服务（默认仅监听 127.0.0.1，局域网阅读页可指定 0.0.0.0），提供功能全面的纯前端文本编辑器，
 用于在浏览器中编辑书籍文本文件。编辑器完全离线（不依赖任何外部 CDN），
 支持：行号、查找/替换、撤销/重做、自动换行、字体缩放、全屏、Markdown 快捷插入、
 字数/行数统计、自动保存、下载副本等。
@@ -15,16 +15,72 @@
 
 import json
 import os
+import shutil
 import threading
 import time
+from datetime import datetime
+from collections import OrderedDict
 import secrets
 import webbrowser
 import logging
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
-from typing import Optional
+from urllib.parse import urlparse, parse_qs, urlsplit, urlunsplit
+from typing import Optional, Tuple
+from src.utils.request_origin_guard import apply_cors_headers
 
 logger = logging.getLogger(__name__)
+
+
+def rebase_editor_url(url: str, host: str) -> str:
+    """把编辑器 URL 的主机换成当前可达 host，保留端口、路径与 token 查询串。
+
+    编辑器服务可能监听 0.0.0.0 以供局域网访问，但这个地址不能作为浏览器
+    可访问的 URL；同一服务也可能被不同 Host 的阅读页复用，需要按访问 host 重基。
+    IPv6 主机自动补方括号，host 为空或 URL 无主机时原样返回。
+    """
+    if not url or not host:
+        return url
+    parts = urlsplit(url)
+    if not parts.hostname:
+        return url
+    target = host if host.startswith('[') or ':' not in host else f'[{host}]'
+    netloc = target + (f':{parts.port}' if parts.port else '')
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def editor_backup_root() -> str:
+    """编辑器覆盖前备份的根目录：``<config_dir>/backups/editor``。
+
+    与 ``FileSnapshotService.default_backup_root()`` 使用同一配置键
+    ``paths.config_dir``，配置不可用时回退到 ``~/.config/new_preader``。
+    """
+    try:
+        from src.config.config_manager import ConfigManager
+        cfg = ConfigManager.get_instance().get_config() or {}
+        config_dir = (cfg.get("paths") or {}).get("config_dir", "~/.config/new_preader")
+    except Exception:
+        config_dir = "~/.config/new_preader"
+    return os.path.join(os.path.expanduser(config_dir or "~/.config/new_preader"),
+                        "backups", "editor")
+
+
+def backup_editor_file(file_path: str, backup_root: Optional[str] = None) -> str:
+    """保存前把原文件复制到 ``<root>/<book_key>/<timestamp><ext>``，返回备份路径。
+
+    ``book_key`` 复用 ``book_identity.book_key_for_path()``，避免把书籍路径
+    泄漏到备份目录名；时间戳带微秒，保证同一秒内多次自动保存不互相覆盖。
+    源文件不存在时返回空串，备份根目录可注入以便测试。
+    """
+    from src.utils.book_identity import book_key_for_path
+    source = os.path.abspath(str(file_path or ""))
+    if not source or not os.path.isfile(source):
+        return ""
+    folder = os.path.join(backup_root or editor_backup_root(), book_key_for_path(source))
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    target = os.path.join(folder, stamp + os.path.splitext(source)[1])
+    shutil.copyfile(source, target)
+    return target
 
 
 def open_in_browser(url: str) -> None:
@@ -763,7 +819,7 @@ class _EditorHandler(BaseHTTPRequestHandler):
         try:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            apply_cors_headers(self)
             self.end_headers()
             self.wfile.write(body)
         except Exception:
@@ -824,10 +880,19 @@ class _EditorHandler(BaseHTTPRequestHandler):
                 text = data.get("content", "")
             except Exception:
                 text = ""
+            backup_name, backup_error = "", ""
+            try:
+                # P6.10：覆盖前先保留原内容，避免自动保存把书籍正文写坏后无法回溯
+                backup_path = backup_editor_file(self.server.file_path)  # type: ignore[attr-defined]
+                backup_name = os.path.basename(backup_path) if backup_path else ""
+            except Exception as e:
+                backup_error = str(e)
+                logger.warning(f"编辑器保存前备份失败: {e}")
             try:
                 with open(self.server.file_path, "w", encoding="utf-8") as f:  # type: ignore[attr-defined]
                     f.write(text)
-                self._send(200, json.dumps({"success": True}, ensure_ascii=False))
+                self._send(200, json.dumps({"success": True, "backup": backup_name,
+                                           "backup_error": backup_error}, ensure_ascii=False))
                 logger.info(f"浏览器编辑器已保存文件: {self.server.file_path}")  # type: ignore[attr-defined]
             except Exception as e:
                 self._send(500, json.dumps({"success": False, "error": str(e)}, ensure_ascii=False))
@@ -841,16 +906,19 @@ class _EditorHandler(BaseHTTPRequestHandler):
 class BrowserEditorServer:
     """本地浏览器编辑器服务（仅监听 127.0.0.1）"""
 
-    def __init__(self, file_path: str, host: str = "127.0.0.1", idle_timeout: int = 1800):
+    def __init__(self, file_path: str, host: str = "127.0.0.1", idle_timeout: int = 1800,
+                 advertise_host: str = ""):
         """
         Args:
             file_path: 要编辑的文件路径
-            host: 监听地址（默认仅本机 127.0.0.1）
+            host: 监听地址（默认仅本机 127.0.0.1；局域网阅读页用 0.0.0.0）
             idle_timeout: 空闲自动关闭时间（秒），默认 30 分钟
+            advertise_host: 返回给浏览器的可达主机名（监听 0.0.0.0 时必须指定）
         """
         self.file_path = os.path.abspath(file_path)
         self.host = host
         self.idle_timeout = idle_timeout
+        self.advertise_host = advertise_host
         self.token = secrets.token_hex(8)
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -874,7 +942,8 @@ class BrowserEditorServer:
         watchdog = threading.Thread(target=self._watchdog, args=(server,), daemon=True)
         watchdog.start()
 
-        url = f"http://{self.host}:{port}/?token={self.token}"
+        advertise = self.advertise_host or ("127.0.0.1" if self.host == "0.0.0.0" else self.host)
+        url = rebase_editor_url(f"http://{self.host}:{port}/?token={self.token}", advertise)
         logger.info(f"浏览器编辑器已启动: {url}")
         return url
 
@@ -891,12 +960,91 @@ class BrowserEditorServer:
             except Exception:
                 break
 
+    def is_alive(self) -> bool:
+        """服务线程仍在运行且监听套接字未关闭时返回 True。"""
+        return bool(self._server and self._thread and self._thread.is_alive())
+
     def stop(self) -> None:
-        if self._server:
+        server, thread = self._server, self._thread
+        self._server = None
+        if server:
             try:
-                self._server.shutdown()
+                server.shutdown()
+                server.server_close()
             except Exception:
                 pass
+        if thread and thread is not threading.current_thread():
+            try:
+                thread.join(timeout=1)
+            except Exception:
+                pass
+
+
+class EditorServerRegistry:
+    """编辑器服务的 LRU 池：按 (真实路径, 监听地址) 缓存，超过上限关闭最久未用实例。
+
+    同一个全局池同时服务桌面 file:// 阅读页与局域网 HTTP /reader 页面，
+    因此两类页面合计的编辑器实例数也不会超过 ``max_size``；监听地址不同
+    的同一本书各占一项，避免把只监听回环的实例重基给手机使用。
+    """
+
+    def __init__(self, max_size: int = 8):
+        self.max_size = max(1, int(max_size))
+        self._items: "OrderedDict[Tuple[str, str], Tuple[str, BrowserEditorServer]]" = OrderedDict()
+        self._lock = threading.RLock()
+
+    def get_or_start(self, file_path: str, *, host: str = "127.0.0.1",
+                     advertise_host: str = "", idle_timeout: int = 0) -> str:
+        key = (os.path.realpath(str(file_path)), host)
+        with self._lock:
+            cached = self._items.get(key)
+            if cached and cached[1].is_alive():
+                self._items.move_to_end(key)
+                return rebase_editor_url(cached[0], advertise_host) if advertise_host else cached[0]
+            if cached:
+                del self._items[key]
+                try:
+                    cached[1].stop()
+                except Exception as e:
+                    logger.debug(f"关闭失效的编辑器服务失败: {e}")
+            adv = advertise_host or ("127.0.0.1" if host == "0.0.0.0" else host)
+            server = BrowserEditorServer(key[0], host=host, advertise_host=adv,
+                                         idle_timeout=idle_timeout)
+            url = server.start()
+            self._items[key] = (url, server)
+            while len(self._items) > self.max_size:
+                _, (_, old_server) = self._items.popitem(last=False)
+                try:
+                    old_server.stop()
+                except Exception as e:
+                    logger.debug(f"关闭淘汰的编辑器服务失败: {e}")
+            return url
+
+    def urls(self):
+        with self._lock:
+            return [url for url, _ in self._items.values()]
+
+    def stop_all(self) -> None:
+        with self._lock:
+            items = list(self._items.values())
+            self._items.clear()
+        for _, server in items:
+            try:
+                server.stop()
+            except Exception as e:
+                logger.debug(f"关闭编辑器服务失败: {e}")
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._items)
+
+
+_editor_registry = EditorServerRegistry()
+
+
+def get_editor_registry() -> EditorServerRegistry:
+    """返回进程级唯一的编辑器服务 LRU 池（桌面阅读页与局域网阅读页共用）。"""
+    return _editor_registry
 
 
 def open_book_in_browser_editor(file_path: str) -> Optional[str]:

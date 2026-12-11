@@ -38,14 +38,14 @@ class BookOperations:
     
     @staticmethod
     def create_book_from_dict(data: Dict[str, Any]) -> Any:
-    """从字典创建书籍对象"""
-    from src.core.book import Book
-    return Book.from_dict(data)
+        """从字典创建书籍对象"""
+        from src.core.book import Book
+        return Book.from_dict(data)
 
     @staticmethod
     def convert_book_to_dict(book: Any) -> Dict[str, Any]:
         """将书籍对象转换为字典"""
-    return book.to_dict()
+        return book.to_dict()
 
 # 解析器接口
 def get_parser_factory() -> Any:

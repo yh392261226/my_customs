@@ -12,6 +12,7 @@ from src.core.book import Book
 from src.utils.file_utils import FileUtils
 from src.utils.string_utils import StringUtils
 from src.utils.logger import get_logger
+from src.utils.book_duplicate_detector import deprecated_detector
 
 logger = get_logger(__name__)
 
@@ -48,9 +49,10 @@ class BookComparison:
     duplicate_types: List[DuplicateType]
 
 class OptimizedBookDuplicateDetector:
-    """优化的书籍重复检测器"""
+    """优化的书籍重复检测器（检测入口已弃用，统一改用 V3）"""
     
     @staticmethod
+    @deprecated_detector()
     def find_duplicates(books: List[Book], progress_callback=None, batch_callback=None) -> List[DuplicateGroup]:
         """
         查找重复书籍（优化版本）

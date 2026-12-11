@@ -2,8 +2,10 @@
 书籍比较工具类，提供书籍重复检测和内容比较功能
 """
 
+import functools
 import os
-from typing import List, Dict, Tuple, Optional, Set, Any
+import warnings
+from typing import List, Dict, Tuple, Optional, Set, Any, Callable
 from dataclasses import dataclass
 from enum import Enum
 
@@ -13,6 +15,33 @@ from src.utils.string_utils import StringUtils
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# P4.18：当前唯一的生产重复检测入口；V1 / optimized / ultra 的
+# find_duplicates 均已弃用，保留仅为兼容外部历史调用。
+DEDUPLICATION_ENTRY = (
+    "src.utils.book_duplicate_detector_v2."
+    "SmartDuplicateDetectorV3.find_duplicates"
+)
+
+
+def deprecated_detector(replacement: str = DEDUPLICATION_ENTRY):
+    """把旧检测入口标记为弃用：调用时发 ``DeprecationWarning``，行为不变。
+
+    V3 是唯一入口；本装饰器只作用于三个历史 ``find_duplicates``，
+    不改动它们返回的数据模型与算法，也不影响 V1 的模型/比较工具方法。
+    """
+    def decorate(func: Callable) -> Callable:
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            warnings.warn(
+                f"{func.__qualname__} 已弃用，请改用 {replacement}",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return func(*args, **kwargs)
+        wrapper.__deprecated__ = replacement
+        return wrapper
+    return decorate
 
 class DuplicateType(Enum):
     """重复类型"""
@@ -51,6 +80,7 @@ class BookDuplicateDetector:
     """书籍重复检测器"""
     
     @staticmethod
+    @deprecated_detector()
     def find_duplicates(books: List[Book], progress_callback=None) -> List[DuplicateGroup]:
         """
         查找重复书籍

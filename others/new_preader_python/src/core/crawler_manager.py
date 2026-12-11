@@ -4,12 +4,20 @@
 """
 
 import asyncio
+import os
+import time
 from typing import Dict, Any, List, Optional, Callable
 from dataclasses import dataclass
 from enum import Enum
 import threading
 from datetime import datetime
 
+from src.core.task_service import TaskCancelled, TaskError, TaskStatus, TaskWorker
+from src.utils.error_codes import (
+    CrawlErrorClassifier,
+    DEFAULT_CRAWL_ERROR_CLASSIFIER,
+    ErrorCode,
+)
 from src.utils.logger import get_logger
 from src.locales.i18n_manager import get_global_i18n
 
@@ -18,6 +26,7 @@ logger = get_logger(__name__)
 # 任务来源：manual = 页面手动触发；one_click = 一键爬取后台批量任务
 CRAWL_SOURCE_MANUAL = "manual"
 CRAWL_SOURCE_ONE_CLICK = "one_click"
+CRAWL_SOURCE_BATCH_RETRY = "batch_retry"
 
 class CrawlStatus(Enum):
     """爬取状态枚举"""
@@ -40,12 +49,305 @@ class CrawlTask:
     progress: int = 0
     total: int = 0
     current_novel_id: Optional[str] = None
+    # P3.10：章级细粒度进度；全为缺省值时 UI 自动回退书籍级 i/n
+    current_chapter: int = 0
+    chapter_total: int = 0
+    chapter_title: str = ""
+    speed: float = 0.0  # 章/秒
     success_count: int = 0
     failed_count: int = 0
     error_message: Optional[str] = None
     parser_override: Optional[str] = None  # 临时覆盖的解析器名称（不写入数据库）
     force: bool = False  # 是否强制爬取（跳过连续失败次数限制，用于手动重试）
     source: str = CRAWL_SOURCE_MANUAL  # 任务来源，one_click 任务的通知不会广播到各页面 UI
+
+
+# ---------------------------------------------------------------------------
+# N3 / P3.7：爬取任务接入 TaskService 的适配层
+# ---------------------------------------------------------------------------
+# 旧契约（两参数状态回调、五参数逐本成功通知、CrawlStatus、返回 uuid 字符串、
+# get_task_by_id / stop_crawl_task）保持不变；TaskService 负责持久化任务、
+# 并发与取消，worker 在线程里承载原有的 asyncio 爬取协程。
+CRAWL_TASK_KIND = "crawl"
+
+_CRAWL_TO_TASK_STATUS = {
+    CrawlStatus.PENDING: TaskStatus.PENDING,
+    CrawlStatus.RUNNING: TaskStatus.RUNNING,
+    CrawlStatus.COMPLETED: TaskStatus.SUCCEEDED,
+    CrawlStatus.FAILED: TaskStatus.FAILED,
+    CrawlStatus.STOPPED: TaskStatus.CANCELLED,
+}
+
+
+def history_file_missing(record: Optional[Dict[str, Any]]) -> bool:
+    """P3.16：历史记录对应的本地文件是否缺失（纯函数，支持 ``~`` 路径）。
+
+    空路径也视为缺失：有历史行却无文件时同样应全量重建并沿用该行。
+    """
+    if not record:
+        return False
+    path = str(record.get("file_path") or "").strip()
+    return not path or not os.path.exists(os.path.expanduser(path))
+
+
+def full_crawl_history_fields(
+    *,
+    actual_title: str,
+    file_path: str,
+    all_chapters: List[Dict[str, Any]],
+    content_hash: str,
+    file_size: int,
+) -> Dict[str, Any]:
+    """P3.16：全量保存时「新增」与「重建更新」共用的字段（纯函数、单一真源）。"""
+    chapter_count = len(all_chapters)
+    return {
+        "novel_title": actual_title,
+        "file_path": file_path,
+        "book_type": "多章节" if chapter_count > 1 else "短篇",
+        "chapter_count": chapter_count,
+        "last_chapter_index": chapter_count - 1 if chapter_count else -1,
+        "last_chapter_title": all_chapters[-1].get("title", "") if chapter_count else "",
+        "last_chapter_url": all_chapters[-1].get("url", "") if chapter_count else "",
+        "content_hash": content_hash,
+        "serial_mode": chapter_count > 1,
+        "file_size": int(file_size or 0),
+    }
+
+
+def crawl_concurrency_key(site_id: int) -> str:
+    """每站并发键（纯函数）；同站任务共用一把 key 信号量。"""
+    return f"crawl:{int(site_id)}"
+
+
+def crawl_task_payload(task: CrawlTask) -> Dict[str, Any]:
+    """CrawlTask → 可序列化的 TaskJob payload（纯函数）。"""
+    return {
+        "crawl_task_id": task.task_id,
+        "site_id": int(task.site_id),
+        "novel_ids": list(task.novel_ids),
+        "proxy_config": dict(task.proxy_config or {}),
+        "parser_override": task.parser_override,
+        "force": bool(task.force),
+        "source": task.source,
+        "batch_retry": task.source == CRAWL_SOURCE_BATCH_RETRY,
+    }
+
+
+def crawl_progress_ratio(task: CrawlTask) -> float:
+    """整数进度 → 0.0–1.0 比例（纯函数）。"""
+    total = int(task.total or 0)
+    if total <= 0:
+        return 0.0
+    return min(1.0, max(0.0, float(task.progress or 0) / float(total)))
+
+
+def map_crawl_status(status: CrawlStatus) -> TaskStatus:
+    """CrawlStatus → TaskStatus（纯函数；两套枚举不直接互换）。"""
+    return _CRAWL_TO_TASK_STATUS.get(status, TaskStatus.RUNNING)
+
+
+# ---------------------------------------------------------------------------
+# N3 / P3.10：章级细粒度进度（纯函数 + 可复用聚合器）
+# ---------------------------------------------------------------------------
+def chapter_speed(done: int, elapsed_seconds: float) -> float:
+    """章/秒（纯函数）；无进度或计时未开始时为 0。"""
+    if done <= 0 or elapsed_seconds <= 0:
+        return 0.0
+    return float(done) / float(elapsed_seconds)
+
+
+def chapter_eta_seconds(done: int, total: int, speed: float) -> Optional[float]:
+    """剩余章节预计秒数（纯函数）；总数未知、已完成或速度为零时返回 None。"""
+    if total <= 0 or done >= total or speed <= 0:
+        return None
+    return (float(total) - float(done)) / float(speed)
+
+
+def format_duration(seconds: Optional[float]) -> str:
+    """秒 → 语言无关的 ``h:mm:ss`` / ``m:ss`` 文本（纯函数）。"""
+    if seconds is None or seconds < 0:
+        return "—"
+    total = int(round(seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def format_crawl_status(task: CrawlTask, translate: Callable[..., str]) -> str:
+    """爬取状态文案（纯函数 + 注入翻译器）；无章级数据时回退书籍级 i/n。"""
+    book = f"({int(task.progress or 0)}/{int(task.total or 0)}): {task.current_novel_id or ''}".strip()
+    parts = [f"{translate('crawler.crawling')} {book}".strip()]
+    done = int(getattr(task, "current_chapter", 0) or 0)
+    total = int(getattr(task, "chapter_total", 0) or 0)
+    if done > 0:
+        if total > 0:
+            parts.append(translate('crawler.chapter_progress', done=min(done, total), total=total))
+            # 总数未知时标题多为「第 N 章/页」，与数字段重复，故仅在已知总数时补充
+            title = (getattr(task, "chapter_title", "") or "").strip()
+            if title:
+                parts.append(title)
+        else:
+            parts.append(translate('crawler.chapter_progress_unknown', done=done))
+        speed = float(getattr(task, "speed", 0) or 0)
+        if speed > 0:
+            parts.append(translate('crawler.chapter_speed', speed=f"{speed:.2f}"))
+        parts.append(translate(
+            'crawler.chapter_eta',
+            eta=format_duration(chapter_eta_seconds(done, total, speed)),
+        ))
+    return " · ".join(parts)
+
+
+class ChapterProgressReporter:
+    """章级进度聚合器：解析线程回调 → CrawlTask 字段 → 统一状态广播。
+
+    可直接作为 ``chapter_progress_callback(done, total, title)`` 使用；
+    parser 只需上报原始计数，速度/ETA/文案由这里与纯函数单点计算。
+    """
+
+    def __init__(self, manager: "CrawlerManager", task_id: str, *,
+                 clock: Callable[[], float] = time.monotonic):
+        self._manager = manager
+        self._task_id = task_id
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._started_at: Optional[float] = None
+        self._done = 0
+
+    def begin_novel(self) -> None:
+        """换书时清空章级字段与计时；沿用调用方原有的状态广播。"""
+        with self._lock:
+            self._started_at = None
+            self._done = 0
+        task = self._manager.get_task_by_id(self._task_id)
+        if task is not None:
+            self._apply(task, 0, 0, "", 0.0)
+
+    def __call__(self, done: int, total: int = 0, title: str = "") -> None:
+        """``chapter_progress_callback`` 协议实现（线程安全、不抛异常给 parser）。"""
+        try:
+            reported = max(0, int(done or 0))
+            chapter_total = max(0, int(total or 0))
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            if reported <= 0:
+                self._started_at = None
+                self._done = 0
+            else:
+                if self._started_at is None:
+                    self._started_at = self._clock()
+                if chapter_total > 0:
+                    reported = min(reported, chapter_total)
+                self._done = max(self._done, reported)
+            elapsed = 0.0 if self._started_at is None else max(0.0, self._clock() - self._started_at)
+            speed = chapter_speed(self._done, elapsed)
+            task = self._manager.get_task_by_id(self._task_id)
+            if task is None:
+                return
+            self._apply(task, self._done, chapter_total, title or "", speed)
+        self._manager._notify_status_change(self._task_id)
+
+    @staticmethod
+    def _apply(task: CrawlTask, done: int, total: int, title: str, speed: float) -> None:
+        task.current_chapter = done
+        task.chapter_total = total
+        task.chapter_title = title
+        task.speed = speed
+
+
+class CrawlTaskWorker:
+    """``TaskWorker`` 实现：在 TaskService 的线程里跑原 asyncio 爬取协程。"""
+
+    def __init__(self, manager: "CrawlerManager", crawl_task_id: str,
+                 ready: threading.Event):
+        self._manager = manager
+        self._crawl_task_id = crawl_task_id
+        self._ready = ready
+        self._context: Optional[Any] = None
+
+    def __call__(self, context: Any) -> None:
+        # submit() 会立刻起线程；等桥接层写好 id 映射再跑，避免丢进度上报。
+        self._context = context
+        self._ready.wait(timeout=10.0)
+        asyncio.run(self._run())
+
+    def checkpoint(self) -> None:
+        """P3.9：供爬取循环在每本小说之间调用的协作式暂停检查点。"""
+        context = self._context
+        if context is not None:
+            context.checkpoint()
+
+    async def _run(self) -> None:
+        await self._manager._run_crawl_task(self._crawl_task_id)
+        task = self._manager.get_task_by_id(self._crawl_task_id)
+        if task is None:
+            return
+        if task.status == CrawlStatus.FAILED:
+            raise TaskError(
+                ErrorCode.UNEXPECTED.value,
+                task.error_message or "爬取任务失败",
+                False,
+            )
+        if task.status == CrawlStatus.STOPPED:
+            # 让任务中心显示 cancelled，而不是 worker 自然返回后的 succeeded
+            self._manager.crawl_bridge.cancel(self._crawl_task_id)
+
+
+class CrawlTaskBridge:
+    """CrawlerManager ↔ TaskService 桥：登记任务、上报进度、转发取消。"""
+
+    def __init__(self, task_service: Any):
+        self.task_service = task_service
+        self._job_ids: Dict[str, str] = {}
+        self._workers: Dict[str, CrawlTaskWorker] = {}
+        self._lock = threading.Lock()
+
+    def start(self, task: CrawlTask, manager: "CrawlerManager", *,
+              concurrency_key: Optional[str] = None) -> str:
+        ready = threading.Event()
+        worker = CrawlTaskWorker(manager, task.task_id, ready)
+        job = self.task_service.submit(
+            CRAWL_TASK_KIND, crawl_task_payload(task), worker,
+            concurrency_key=concurrency_key,
+        )
+        with self._lock:
+            self._job_ids[task.task_id] = job.id
+            self._workers[task.task_id] = worker
+        ready.set()
+        return job.id
+
+    def job_id(self, crawl_task_id: str) -> Optional[str]:
+        with self._lock:
+            return self._job_ids.get(crawl_task_id)
+
+    def checkpoint(self, crawl_task_id: str) -> None:
+        """P3.9：把 TaskContext 的暂停检查点暴露给爬取循环。"""
+        with self._lock:
+            worker = self._workers.get(crawl_task_id)
+        if worker is not None:
+            worker.checkpoint()
+
+    def report(self, task: CrawlTask) -> None:
+        """把一次状态变化映射为进度上报；终态由 TaskService._run 落库。"""
+        job_id = self.job_id(task.task_id)
+        if job_id:
+            status = map_crawl_status(task.status)
+            message = f"{status.value} {task.current_novel_id or ''}".strip()
+            if int(getattr(task, "current_chapter", 0) or 0) > 0:
+                message = f"{message} | {task.current_chapter}/{task.chapter_total}ch"
+            self.task_service.update_progress(
+                job_id,
+                crawl_progress_ratio(task),
+                message=message,
+            )
+
+    def cancel(self, crawl_task_id: str) -> None:
+        job_id = self.job_id(crawl_task_id)
+        if job_id:
+            self.task_service.cancel(job_id)
 
 
 class CrawlerManager:
@@ -65,12 +367,46 @@ class CrawlerManager:
             self._running_tasks: Dict[str, asyncio.Task] = {}
             self._status_callbacks: List[Callable] = []
             self._notification_callbacks: List[Callable] = []
+            # P3.10：每个爬取任务一个章级进度聚合器，任务结束即清理
+            self._chapter_reporters: Dict[str, ChapterProgressReporter] = {}
             # 一键爬取任务的专用回调：与页面 UI 回调隔离，避免后台任务串改页面状态
             self._one_click_status_callbacks: List[Callable] = []
             self._one_click_notification_callbacks: List[Callable] = []
             self._lock = threading.Lock()
+            # P3.13：失败分类规则可注入，缺省与 DB 层共用同一默认实例
+            self._error_classifier: CrawlErrorClassifier = DEFAULT_CRAWL_ERROR_CLASSIFIER
+            # P3.7：TaskService 可注入（缺省懒加载单例），桥接层随 service 重建
+            self._task_service: Optional[Any] = None
+            self._crawl_bridge: Optional[CrawlTaskBridge] = None
             self._initialized = True
     
+    def set_error_classifier(self, classifier: CrawlErrorClassifier) -> None:
+        """注入失败错误码分类器（P3.13，便于测试与规则替换）。"""
+        self._error_classifier = classifier
+
+    @property
+    def error_classifier(self) -> CrawlErrorClassifier:
+        return self._error_classifier
+
+    def set_task_service(self, task_service: Any) -> None:
+        """注入 TaskService（P3.7，便于测试与复用）；同时重建桥接层。"""
+        self._task_service = task_service
+        self._crawl_bridge = CrawlTaskBridge(task_service)
+
+    @property
+    def task_service(self) -> Any:
+        """缺省懒加载全局单例，避免模块导入时就构造真实 DB。"""
+        if self._task_service is None:
+            from src.core.task_service import TaskService
+            self._task_service = TaskService.get_instance()
+        return self._task_service
+
+    @property
+    def crawl_bridge(self) -> CrawlTaskBridge:
+        if self._crawl_bridge is None:
+            self._crawl_bridge = CrawlTaskBridge(self.task_service)
+        return self._crawl_bridge
+
     def register_status_callback(self, callback: Callable) -> None:
         """注册状态回调函数"""
         with self._lock:
@@ -123,6 +459,11 @@ class CrawlerManager:
         """通知状态变化（一键爬取任务只通知其专用回调，不干扰页面 UI）"""
         task = self._tasks.get(task_id)
         if task:
+            # P3.7：把状态/进度同步到任务中心的数据源；桥接异常不得影响爬取与旧回调
+            try:
+                self.crawl_bridge.report(task)
+            except Exception as e:
+                logger.debug(f"同步任务中心进度失败: {e}")
             with self._lock:
                 callbacks = list(
                     getattr(self, "_one_click_status_callbacks", [])
@@ -198,8 +539,17 @@ class CrawlerManager:
         with self._lock:
             self._tasks[task_id] = task
         
-        # 异步启动爬取任务
-        asyncio.create_task(self._run_crawl_task(task_id))
+        # N3 / P3.7：登记为 TaskService 的 crawl 任务，由 worker 在线程里承载
+        # 原 asyncio 协程；返回给 UI 的仍是原 uuid，旧回调与状态契约不变。
+        try:
+            self.crawl_bridge.start(
+                task, self, concurrency_key=crawl_concurrency_key(site_id)
+            )
+        except Exception as e:
+            # 任务中心不可用时不能让爬取整体失败；此时 submit 尚未启动 worker，
+            # 回退到原有的事件循环执行路径，不会出现双重执行。
+            logger.error(f"登记 TaskService 任务失败，回退 asyncio 执行: {e}")
+            asyncio.create_task(self._run_crawl_task(task_id))
         
         return task_id
     
@@ -217,6 +567,26 @@ class CrawlerManager:
         task.status = CrawlStatus.RUNNING
         task.start_time = datetime.now()
         self._notify_status_change(task_id)
+
+        # P3.11：代理连通性探测放到后台 worker 线程（to_thread 再让出事件循环），
+        # UI 线程不再被同步 requests 阻塞；断网按 4s 预算快速失败。
+        proxy_config = dict(task.proxy_config or {})
+        if proxy_config.get("enabled") and proxy_config.get("proxy_url"):
+            from src.utils.network_checker import check_proxy
+            try:
+                probe = await asyncio.to_thread(check_proxy, proxy_config)
+            except Exception as e:
+                probe = None
+                logger.warning(f"代理探测异常: {e}")
+            if probe is None or not probe.ok:
+                task.status = CrawlStatus.FAILED
+                task.end_time = datetime.now()
+                task.error_message = get_global_i18n().t(
+                    "crawler.proxy_error_url",
+                    proxy_url=proxy_config.get("proxy_url", ""),
+                )
+                self._notify_status_change(task_id)
+                return
         
         try:
             # 导入相关模块
@@ -234,6 +604,29 @@ class CrawlerManager:
                 self._notify_status_change(task_id)
                 return
             
+            # P3.13：站点被标记为异常时不再发起爬取，并为每个目标书籍落一条
+            # SITE_DISABLED 失败历史（DB 层无法从 novel_sites.status 推断该码）。
+            site_status = novel_site.get('status', '正常')
+            if self.error_classifier.is_site_disabled(site_status):
+                reason = f"站点已禁用（状态：{site_status}）"
+                logger.warning(f"爬取任务跳过禁用站点: site_id={task.site_id}, {reason}")
+                for novel_id in task.novel_ids:
+                    db_manager.add_crawl_history(
+                        site_id=task.site_id,
+                        novel_id=novel_id,
+                        novel_title=novel_id,
+                        status="failed",
+                        file_path="",
+                        error_message=reason,
+                        error_code=ErrorCode.SITE_DISABLED.value,
+                    )
+                task.status = CrawlStatus.FAILED
+                task.failed_count = len(task.novel_ids)
+                task.end_time = datetime.now()
+                task.error_message = reason
+                self._notify_status_change(task_id)
+                return
+
             # 获取解析器名称（优先使用临时覆盖的解析器，否则使用网站默认解析器）
             parser_name = task.parser_override or novel_site.get('parser')
             logger.info(
@@ -256,6 +649,14 @@ class CrawlerManager:
                 self._notify_status_change(task_id)
                 return
             
+            # P3.10：注入章级进度回调，聚合器统一写 CrawlTask 并广播状态；
+            # 旧 parser 没有该扩展点时保持原样，UI 自然回退书籍级 i/n。
+            reporter = ChapterProgressReporter(self, task_id)
+            with self._lock:
+                self._chapter_reporters[task_id] = reporter
+            if hasattr(parser, "set_chapter_progress_callback"):
+                parser.set_chapter_progress_callback(reporter)
+
             # 书架实例在整轮爬取中复用：Bookshelf() 构造会初始化数据库并
             # 全量加载所有书籍与阅读信息，逐本重建会让书库越大越慢。
             bookshelf = None
@@ -265,28 +666,46 @@ class CrawlerManager:
                 # 检查是否应该停止
                 if task.status == CrawlStatus.STOPPED:
                     break
+
+                # P3.9：每本小说之间的协作式暂停检查点。放在循环开头保证
+                # 「暂停后当前小说完成即停」，不会开始下一本；to_thread 避免
+                # 暂停等待阻塞该 worker 线程的事件循环。
+                try:
+                    await asyncio.to_thread(self.crawl_bridge.checkpoint, task_id)
+                except TaskCancelled:
+                    task.status = CrawlStatus.STOPPED
+                    break
                 
-                # 检查连续失败次数，如果超过3次则跳过（手动重试 force=True 时跳过此限制）
-                consecutive_failures = db_manager.get_consecutive_failure_count(task.site_id, novel_id)
-                if not task.force and consecutive_failures >= 3:
-                    logger.info(f"跳过小说 {novel_id}，连续失败次数已达 {consecutive_failures} 次")
-                    task.failed_count += 1
-                    
-                    # 保存跳过记录，但不增加连续失败计数（使用特殊标记）
-                    db_manager.add_crawl_history(
-                        site_id=task.site_id,
-                        novel_id=novel_id,
-                        novel_title=novel_id,
-                        status="failed",
-                        file_path="",
-                        error_message=f"连续失败 {consecutive_failures} 次，已跳过"
-                    )
-                    # 跳过这个小说，继续下一个
-                    continue
-                
+                # P3.14：指数退避。attempt / next_retry_at 由 DB 单点持久化，
+                # 所有爬取入口（UI、一键爬取、批量重试）共用同一策略；
+                # force=True 绕过次数上限与退避时间，用于手动重试。
+                if not task.force:
+                    retry_state = db_manager.get_crawl_retry_state(task.site_id, novel_id)
+                    attempt = int(retry_state.get("attempt", 0))
+                    next_retry_at = retry_state.get("next_retry_at")
+                    policy = db_manager.retry_policy
+                    if attempt >= policy.max_attempts:
+                        logger.info(
+                            f"跳过小说 {novel_id}，连续失败 {attempt} 次已达重试上限"
+                        )
+                        task.failed_count += 1
+                        # 不再写「已跳过」占位记录：它会把连续失败计数重置，
+                        # 正是原固定 3 次跳过无法阻止无限重试的根因。
+                        continue
+                    if not policy.should_retry(attempt, next_retry_at, now=datetime.now()):
+                        logger.info(
+                            f"跳过小说 {novel_id}，退避中，下次可重试时间 {next_retry_at}"
+                        )
+                        task.failed_count += 1
+                        continue
+
                 # 更新当前爬取状态
                 task.current_novel_id = novel_id
                 task.progress = i + 1
+                # P3.10：换书时清空上一本的章级进度与计时，避免速度/ETA 串书
+                reporter.begin_novel()
+                if hasattr(parser, "set_chapter_progress_context"):
+                    parser.set_chapter_progress_context(total=0, title="")
                 self._notify_status_change(task_id)
                 
                 try:
@@ -331,7 +750,10 @@ class CrawlerManager:
                                 novel_title=novel_id,
                                 status="failed",
                                 file_path="",
-                                error_message=result.get('error_message', get_global_i18n().t('crawler.unknown_error'))
+                                error_message=result.get('error_message', get_global_i18n().t('crawler.unknown_error')),
+                                error_code=self.error_classifier.resolve(
+                                    result.get('error_code'), error=result,
+                                ),
                             )
                     else:
                         # 解析器成功返回小说内容
@@ -391,7 +813,8 @@ class CrawlerManager:
                         novel_title=novel_id,
                         status="failed",
                         file_path="",
-                        error_message=str(e)
+                        error_message=str(e),
+                        error_code=self.error_classifier.resolve(error=e),
                     )
             
             # 更新任务状态
@@ -409,6 +832,7 @@ class CrawlerManager:
             with self._lock:
                 if task_id in self._running_tasks:
                     del self._running_tasks[task_id]
+                self._chapter_reporters.pop(task_id, None)
             
             # 发送最终状态通知
             self._notify_status_change(task_id)
@@ -517,11 +941,17 @@ class CrawlerManager:
         # 1. 检查历史记录
         last_successful = db_manager.get_last_successful_crawl(site_id, novel_id)
         
+        # P3.16：历史记录存在但本地文件缺失时按「首次爬取」全量重建，
+        # 只是沿用同一 (site_id, novel_id) 历史行，不新增重复键。
+        file_missing = history_file_missing(last_successful)
+
         # 2. 获取最后一章的URL
         last_chapter_url = None
         start_index = 0
         
-        if last_successful and last_successful.get('serial_mode'):
+        if file_missing:
+            logger.info(f"历史文件缺失，按首次爬取全量重建（沿用原历史记录）: {novel_id}")
+        elif last_successful and last_successful.get('serial_mode'):
             # 从 crawl_history 表获取最后一章的URL
             last_chapter_url = last_successful.get('last_chapter_url', '')
             start_index = last_successful.get('last_chapter_index', -1) + 1
@@ -601,7 +1031,7 @@ class CrawlerManager:
         # 4. 保存策略
         duplicate_count = 0  # 默认值，后续可能被覆盖
         if all_chapters:
-            if last_successful and os.path.exists(last_successful['file_path']):
+            if last_successful and not file_missing:
                 if used_incremental_crawl:
                     # 增量爬取模式：读取已有文件，追加新章节
                     old_content = read_text_file(last_successful['file_path'])
@@ -661,28 +1091,53 @@ class CrawlerManager:
                     **update_data
                 )
             else:
-                # 首次爬取：保存完整文件
+                # 首次爬取 / P3.16 文件缺失重建：保存完整文件
                 storage_folder = os.path.expanduser(storage_folder)
                 file_path = parser.save_to_file(result, storage_folder)
-                
-                # 创建爬取历史记录
-                db_manager.add_crawl_history(
-                    site_id=site_id,
-                    novel_id=novel_id,
-                    novel_title=actual_title,
-                    status='success',
+                file_size = 0
+                try:
+                    if file_path:
+                        file_size = os.path.getsize(os.path.expanduser(file_path))
+                except OSError:
+                    file_size = 0
+
+                fields = full_crawl_history_fields(
+                    actual_title=actual_title,
                     file_path=file_path,
-                    error_message='',
-                    book_type='多章节' if len(all_chapters) > 1 else '短篇',
-                    chapter_count=len(all_chapters),
-                    last_chapter_index=len(all_chapters) - 1 if all_chapters else -1,
-                    last_chapter_title=all_chapters[-1].get('title', '') if all_chapters else '',
-                    last_chapter_url=all_chapters[-1].get('url', '') if all_chapters else '',
+                    all_chapters=all_chapters,
                     content_hash=calculate_file_hash(file_path) if file_path else '',
-                    serial_mode=len(all_chapters) > 1  # 多章节自动启用连载模式
+                    file_size=file_size,
                 )
-                
-                logger.info(f"首次爬取，保存 {len(all_chapters)} 个章节")
+                if last_successful:
+                    # P3.16：沿用同一 (site_id, novel_id) 历史行，不新增重复键；
+                    # 同时把 P3.13 / P3.14 的失败与退避状态归零。
+                    rebuild_fields = dict(fields)
+                    now_iso = datetime.now().isoformat()
+                    rebuild_fields.update({
+                        'status': 'success',
+                        'error_message': '',
+                        'error_code': '',
+                        'attempt': 0,
+                        'next_retry_at': None,
+                        'last_update_time': now_iso,
+                        'first_crawl_time': last_successful.get('first_crawl_time') or now_iso,
+                    })
+                    db_manager.update_crawl_history_full(
+                        last_successful['id'], **rebuild_fields
+                    )
+                    logger.info(
+                        f"历史文件缺失，已重建 {len(all_chapters)} 个章节并沿用历史记录 "
+                        f"id={last_successful['id']}"
+                    )
+                else:
+                    db_manager.add_crawl_history(
+                        site_id=site_id,
+                        novel_id=novel_id,
+                        status='success',
+                        error_message='',
+                        **fields,
+                    )
+                    logger.info(f"首次爬取，保存 {len(all_chapters)} 个章节")
         else:
             # 没有新章节
             logger.info(f"没有新章节，跳过爬取（已跳过 {duplicate_count} 个重复章节）")
@@ -744,6 +1199,12 @@ class CrawlerManager:
             else:
                 logger.warning(f"停止任务: 任务 {task_id} 不在运行任务列表中")
             
+            # P3.7：同步取消任务中心的 job（cancelled），旧状态回调语义不变
+            try:
+                self.crawl_bridge.cancel(task_id)
+            except Exception as e:
+                logger.debug(f"取消任务中心任务失败: {e}")
+
             # 发送状态变更通知
             self._notify_status_change(task_id)
             logger.info(f"成功停止任务: {task_id}")

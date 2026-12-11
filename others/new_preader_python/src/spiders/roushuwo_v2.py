@@ -322,8 +322,8 @@ class RoushuwoParser(BaseParser):
         # 尝试使用正则表达式提取章节
         import re
         chapter_patterns = [
-            r'<a[^>]*href=["']([^"']*)["'][^>]*>([^<]+)</a>',
-            r'<li[^>]*><a[^>]*href=["']([^"']*)["'][^>]*>([^<]+)</a></li>',
+            r'''<a[^>]*href=["']([^"']*)["'][^>]*>([^<]+)</a>''',
+            r'''<li[^>]*><a[^>]*href=["']([^"']*)["'][^>]*>([^<]+)</a></li>''',
         ]
         
         for pattern in chapter_patterns:

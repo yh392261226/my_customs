@@ -105,6 +105,21 @@ def list_book_index() -> List[Dict[str, Any]]:
         conn.close()
 
 
+def list_progress_metadata() -> List[Dict[str, Any]]:
+    """一次读出 book_metadata 的进度相关行，供书库卡片聚合跨设备进度（P6.16）。"""
+    conn = get_conn()
+    try:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(book_metadata)").fetchall()}
+        if "book_path" not in cols:
+            return []
+        fields = [c for c in ("book_path", "user_id", "metadata", "last_updated") if c in cols]
+        return rows_to_dicts(conn.execute("SELECT %s FROM book_metadata" % ", ".join(fields)).fetchall())
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
 def query_paginated(collection: str, q: str, page: int, page_size: int, offset: int,
                     extra_where: Optional[str] = None,
                     extra_params: Optional[list] = None,

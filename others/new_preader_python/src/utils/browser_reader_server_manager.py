@@ -19,6 +19,8 @@ from src.utils.book_identity import (
     resolve_path_by_book_key,
 )
 
+from src.utils.request_origin_guard import apply_cors_headers, guard_request_source
+
 logger = get_logger(__name__)
 
 # 当前进程（=当前阅读器实例）的唯一标识。
@@ -104,13 +106,15 @@ _WEB_PAGE_PATHS = ("/", "/reader", "/sw.js", "/manifest.webmanifest")
 _reader_page_cache: Dict[str, str] = {}
 _reader_page_gzip_cache: Dict[str, bytes] = {}
 _reader_page_cache_lock = threading.Lock()
-# HTTP /reader 页面复用同一套浏览器编辑器；按真实文件路径缓存，避免重复启动服务。
-_editor_servers: Dict[str, Tuple[str, Any]] = {}
-_editor_servers_lock = threading.Lock()
-# 每个编辑器服务独占一个线程且 idle_timeout=0（永不自动关闭），必须限制数量，
-# 否则每打开一本书就永久新增一个服务线程，长时间运行后越来越卡。
-_EDITOR_SERVERS_MAX = 8
+# 编辑器实例由 browser_editor.get_editor_registry() 的进程级 LRU 池统一管理
+# （默认最多 8 个实例，桌面 file:// 阅读页与 HTTP /reader 页面共用上限）。
 _READER_PAGE_CACHE_MAX = 6
+# P6.15：大书分片缓存，key 为书籍公开标识，值为 (文件 mtime, ReaderContentChunks)。
+# 按 mtime 失效，避免书籍改动后仍下发旧片段；最多 4 本大书常驻。
+_reader_chunk_cache: Dict[str, Tuple[int, Any]] = {}
+_reader_chunk_cache_lock = threading.Lock()
+_READER_CHUNK_CACHE_MAX = 4
+_READER_CHUNK_PATH = "/reader_chunk"
 # 阅读页内嵌了整本书正文，体积通常远大于普通网页；大于 1KB 才 gzip，
 # 避免把短错误页也压缩得得不偿失。
 _GZIP_MIN_BYTES = 1024
@@ -193,12 +197,12 @@ def _accepts_gzip(headers: Any) -> bool:
     return gzip_allowed if saw_gzip else wildcard_allowed
 
 
-def _send_web_response(handler: Any, body: str, content_type: str = "text/html; charset=utf-8",
+def _send_web_response(handler: Any, body: Any, content_type: str = "text/html; charset=utf-8",
                        status: int = 200, extra_headers: Optional[Dict[str, str]] = None,
                        precompressed_gzip: Optional[bytes] = None,
                        compress: bool = True) -> None:
-    """向浏览器写出 Web 页面资源；支持的客户端自动收到 gzip 压缩正文。"""
-    data = body.encode("utf-8")
+    """向浏览器写出 Web 页面资源；文本自动 gzip，二进制（PWA 图标）原样返回。"""
+    data = body.encode("utf-8") if isinstance(body, str) else bytes(body)
     response_data = data
     response_headers: Dict[str, str] = {"Vary": "Accept-Encoding"}
     if compress and _accepts_gzip(handler.headers):
@@ -212,7 +216,7 @@ def _send_web_response(handler: Any, body: str, content_type: str = "text/html; 
     handler.send_header("Content-type", content_type)
     handler.send_header("Content-Length", str(len(response_data)))
     handler.send_header("Cache-Control", "no-cache")
-    handler.send_header("Access-Control-Allow-Origin", "*")
+    apply_cors_headers(handler)
     for name, value in response_headers.items():
         handler.send_header(name, value)
     for name, value in (extra_headers or {}).items():
@@ -327,33 +331,49 @@ def _txt_content_disposition(filename: str) -> str:
     return f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{quote(filename)}'
 
 
-def _ensure_http_editor(file_path: str) -> str:
-    """为 HTTP /reader 页面启动并缓存浏览器编辑器服务，返回编辑器 URL。"""
+def _ensure_http_editor(file_path: str, req_host: str = "") -> str:
+    """为 HTTP /reader 页面取得（必要时启动）编辑器服务，返回当前访问 host 可达的 URL。
+
+    LRU 淘汰、失效实例清理与 host 重基统一由 `EditorServerRegistry` 单一真源负责。
+    """
+    try:
+        from src.utils.browser_editor import get_editor_registry
+        # 局域网阅读页的编辑器需监听所有网卡；桌面 file:// 路径仍只监听回环
+        return get_editor_registry().get_or_start(
+            file_path, host="0.0.0.0",
+            advertise_host=req_host or "127.0.0.1", idle_timeout=0)
+    except Exception as e:
+        logger.warning(f"为局域网阅读页启动编辑器失败: {e}")
+        return ""
+
+
+def _reader_chunks_for(book_key: str, file_path: str):
+    """取得（必要时重建）该书的分片对象；按 mtime 失效，是全链路唯一入口。"""
     import os
-    key = os.path.realpath(file_path)
-    with _editor_servers_lock:
-        cached = _editor_servers.get(key)
-        if cached and cached[0]:
-            # LRU：命中的条目移到末尾，超限时淘汰最久未使用的服务
-            _editor_servers.pop(key, None)
-            _editor_servers[key] = cached
-            return cached[0]
-        try:
-            from src.utils.browser_editor import BrowserEditorServer
-            server = BrowserEditorServer(key, idle_timeout=0)
-            url = server.start()
-            _editor_servers[key] = (url, server)
-            while len(_editor_servers) > _EDITOR_SERVERS_MAX:
-                old_key, (_, old_server) = next(iter(_editor_servers.items()))
-                del _editor_servers[old_key]
-                try:
-                    old_server.stop()
-                except Exception as e:
-                    logger.debug(f"关闭淘汰的编辑器服务失败: {e}")
-            return url
-        except Exception as e:
-            logger.warning(f"为局域网阅读页启动编辑器失败: {e}")
-            return ""
+    from src.utils.browser_reader import ReaderContentChunks
+
+    try:
+        mtime = int(os.path.getmtime(file_path))
+    except OSError:
+        mtime = 0
+    with _reader_chunk_cache_lock:
+        hit = _reader_chunk_cache.get(book_key)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    chunks = ReaderContentChunks(BrowserReader.read_file_content(file_path))
+    with _reader_chunk_cache_lock:
+        if len(_reader_chunk_cache) >= _READER_CHUNK_CACHE_MAX:
+            _reader_chunk_cache.pop(next(iter(_reader_chunk_cache)), None)
+        _reader_chunk_cache[book_key] = (mtime, chunks)
+    return chunks
+
+
+def _reader_chunk_endpoint(book_key: str, secret: str) -> str:
+    """懒加载片段地址：沿用公开书籍标识与 ?key= 密钥语义，不新增鉴权机制。"""
+    endpoint = f"{_READER_CHUNK_PATH}?book={quote(book_key, safe='')}&index="
+    if secret:
+        endpoint += "&key=" + quote(secret, safe="")
+    return endpoint
 
 
 def _build_reader_page(file_path: str, req_host: str, req_port: int, secret: str,
@@ -383,7 +403,7 @@ def _build_reader_page(file_path: str, req_host: str, req_port: int, secret: str
     # 末尾为前端资源版本号：响应式 CSS / Web JS / Service Worker 有变更时递增，
     # 让进程内缓存的旧 /reader 页面失效，否则局域网版会一直返回修复前的 HTML。
     cache_key = (f"{os.path.realpath(file_path)}|{mtime}|{req_host}|{req_port}|{secret}|"
-                 f"{_sg_enabled}|{_sg_pwd}|59")
+                 f"{_sg_enabled}|{_sg_pwd}|60")
     with _reader_page_cache_lock:
         cached = _reader_page_cache.get(cache_key)
         cached_gzip = _reader_page_gzip_cache.get(cache_key, b"")
@@ -393,7 +413,11 @@ def _build_reader_page(file_path: str, req_host: str, req_port: int, secret: str
     try:
         cfg = ConfigManager.get_instance().get_config()
         bs = cfg.get("browser_server", {}) or {}
-        content = BrowserReader.read_file_content(file_path)
+        public_key = book_key or book_key_for_path(file_path)
+        # P6.15：超过阈值且可安全切分时只把首片嵌进页面，余下正文按需加载；
+        # 其余情况 content_html() 返回整本内容作为 fallback，桌面 file:// 不受影响。
+        chunks = _reader_chunks_for(public_key, file_path)
+        content = chunks.content_html(_reader_chunk_endpoint(public_key, secret))
         base = f"http://{req_host}:{req_port}"
         html = BrowserReader.create_reader_html(
             content,
@@ -421,7 +445,7 @@ def _build_reader_page(file_path: str, req_host: str, req_port: int, secret: str
 
     # 与桌面端 file:// 阅读页保持一致：为 HTTP /reader 注入浏览器编辑器入口。
     try:
-        editor_url = _ensure_http_editor(file_path)
+        editor_url = _ensure_http_editor(file_path, req_host)
         if editor_url:
             public_key = book_key or book_key_for_path(file_path)
             return_url = f"{base}/reader?book={quote(public_key, safe='')}"
@@ -448,9 +472,158 @@ def _build_reader_page(file_path: str, req_host: str, req_port: int, secret: str
     return html, compressed
 
 
+# P6.17：书库页笔记/标注导出导入的单一真源（三类记录 + 去重键 + 快照/合并）。
+ANNOTATION_KINDS = ("highlights", "notes", "bookmarks")
+ANNOTATION_EXPORT_FORMAT = "newreader-annotations-v1"
+
+
+def annotation_item_key(item: Any) -> str:
+    """标注去重键：优先 id，缺失时用内容 / 位置字段兜底。"""
+    if not isinstance(item, dict):
+        return ""
+    if item.get("id") is not None:
+        return "id:" + str(item["id"])
+    return "text:" + "|".join(str(item.get(k) or "")
+                              for k in ("text", "quote", "name", "position", "start", "end"))
+
+
+def merge_annotation_items(existing: Any, incoming: Any) -> list:
+    """按去重键合并标注，已有记录优先；重复导入不会新增条目（纯函数）。"""
+    out, seen = [], set()
+    for item in list(existing or []) + list(incoming or []):
+        if not isinstance(item, dict):
+            continue
+        key = annotation_item_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
+
+
+def _annotation_book_entries(manager: Any) -> list:
+    """把进程内按 stem 存的标注转成按公开 book_key 组织的书目条目。"""
+    from pathlib import Path
+    from src.utils.book_identity import known_book_paths
+
+    stem_to_key, stem_to_title = {}, {}
+    for path in known_book_paths():
+        stem = Path(str(path)).stem
+        stem_to_key.setdefault(stem, book_key_for_path(str(path)))
+        try:
+            from src.api import db
+            row = db.get_one("books", str(path))
+            if row and row.get("title"):
+                stem_to_title.setdefault(stem, str(row["title"]))
+        except Exception:
+            pass
+    entries = []
+    for stem, data in (manager._book_annotations or {}).items():
+        key = stem_to_key.get(stem)
+        if not key:
+            continue
+        entry = {"book_key": key, "title": stem_to_title.get(stem, stem)}
+        for kind in ANNOTATION_KINDS:
+            entry[kind] = list(data.get(kind, []) if isinstance(data, dict) else [])
+        if any(entry[kind] for kind in ANNOTATION_KINDS):
+            entries.append(entry)
+    entries.sort(key=lambda e: e["title"])
+    return entries
+
+
+def portal_annotations_snapshot() -> Dict[str, Any]:
+    """导出快照：只含公开书籍标识与三类标注，不含物理路径。"""
+    from datetime import datetime
+    manager = BrowserReaderServerManager.get_instance()
+    return {"success": True, "format": ANNOTATION_EXPORT_FORMAT,
+            "exported_at": datetime.now().isoformat(timespec="seconds"),
+            "books": _annotation_book_entries(manager)}
+
+
+def render_portal_annotations_markdown(snapshot: Dict[str, Any]) -> str:
+    """把导出快照渲染成 Markdown（纯函数，与 JSON 共用同一份数据）。"""
+    lines = ["# NewReader 阅读标注", ""]
+    exported = (snapshot or {}).get("exported_at")
+    if exported:
+        lines += ["> 导出时间：%s" % exported, ""]
+    books = (snapshot or {}).get("books") or []
+    if not books:
+        return "\n".join(lines + ["暂无标注。", ""])
+    for book in books:
+        if not isinstance(book, dict):
+            continue
+        lines += ["## 《%s》" % (book.get("title") or "未命名"), ""]
+        for kind, heading in (("highlights", "高亮"), ("notes", "笔记"), ("bookmarks", "书签")):
+            lines += ["### %s" % heading, ""]
+            items = book.get(kind) or []
+            if not items:
+                lines += ["- 无", ""]
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if kind == "bookmarks":
+                    lines.append("- %s  (位置%s)" % (item.get("name") or "书签", item.get("position") or 0))
+                elif kind == "notes":
+                    quote = item.get("quote")
+                    suffix = '  （批注于：“%s”）' % quote if quote else ''
+                    lines.append("- %s%s" % (item.get("text") or "", suffix))
+                else:
+                    lines.append("- %s  (位置%s)" % (item.get("text") or "", item.get("position") or 0))
+            lines.append("")
+    return "\n".join(lines)
+
+
+def import_portal_annotations(payload: Any) -> Dict[str, Any]:
+    """导入快照并逐书按去重键合并；返回新增 / 重复 / 跳过计数。"""
+    from pathlib import Path
+    manager = BrowserReaderServerManager.get_instance()
+    books = payload.get("books") if isinstance(payload, dict) else None
+    if not isinstance(books, list):
+        return {"success": False, "error": "格式不正确：缺少 books 列表",
+                "books": 0, "added": 0, "duplicates": 0, "skipped": 0}
+    handled = added = duplicates = skipped = 0
+    for entry in books:
+        if not isinstance(entry, dict):
+            skipped += 1
+            continue
+        key = str(entry.get("book_key") or "")
+        path = resolve_path_by_book_key(key) if key else ""
+        if not path or not _is_known_book_path(path):
+            skipped += 1
+            continue
+        stem = Path(path).stem
+        current = manager._book_annotations.get(stem) or {}
+        merged = {}
+        for kind in ANNOTATION_KINDS:
+            before = list(current.get(kind, []) if isinstance(current, dict) else [])
+            incoming = entry.get(kind) or []
+            after = merge_annotation_items(before, incoming)
+            added += len(after) - len(before)
+            duplicates += len(incoming) - (len(after) - len(before))
+            merged[kind] = after
+        manager.save_annotations(stem, merged)
+        handled += 1
+    return {"success": True, "books": handled, "added": added,
+            "duplicates": duplicates, "skipped": skipped}
+
+
 def _handle_web_get(handler: Any, path: str, query: Dict[str, Any], secret: str) -> bool:
     """处理局域网 Web 页面 GET 请求；返回 False 表示交由原有接口逻辑处理。"""
     import json
+    from src.utils.reader_web import (PWA_ICON_PATH_PREFIX, PWA_ICON_SIZES,
+                                      pwa_icon_png)
+
+    # P6.12 PWA 图标：与 manifest 同源生成，免鉴权（浏览器安装时不会带密钥）
+    if path.startswith(PWA_ICON_PATH_PREFIX) and path.endswith(".png"):
+        try:
+            size = int(path[len(PWA_ICON_PATH_PREFIX):-len(".png")])
+        except ValueError:
+            size = 0
+        if size not in PWA_ICON_SIZES:
+            return False
+        _send_web_response(handler, pwa_icon_png(size), "image/png", compress=False)
+        return True
 
     # 局域网离线阅读：把书库中的书籍导出为 TXT 下载到本机/手机。
     # 必须在通用路径判断之前处理（它不属于 _WEB_PAGE_PATHS）。
@@ -482,14 +655,47 @@ def _handle_web_get(handler: Any, path: str, query: Dict[str, Any], secret: str)
             _send_web_response(handler, f"导出失败: {e}", "text/plain; charset=utf-8", status=500)
         return True
 
+    # P6.15：大书正文按需片段。走 /reader_chunk 而非 /api/*，SW 对动态接口
+    # 的「不缓存」语义保持不变；片段仍走既有来源防护与密钥校验。
+    if path == _READER_CHUNK_PATH:
+        def _chunk_error(message: str, status: int) -> bool:
+            _send_web_response(handler, json.dumps({"success": False, "error": message},
+                                                   ensure_ascii=False),
+                               "application/json; charset=utf-8", status=status)
+            return True
+
+        if not _verify_request(handler.headers, query, secret):
+            return _chunk_error("接口密钥无效", 401)
+        book = (query.get("book") or [""])[0]
+        index = (query.get("index") or [""])[0]
+        file_path = _find_book_path_by_key(book) if book else ""
+        import os
+        if (not file_path or not os.path.isfile(file_path)
+                or not _is_known_book_path(file_path)):
+            return _chunk_error("书籍不在书库中", 404)
+        try:
+            chunks = _reader_chunks_for(book, file_path)
+            body = chunks.chunk(index)
+        except Exception as e:
+            logger.error(f"读取大书正文片段失败: {e}", exc_info=True)
+            return _chunk_error("正文片段读取失败", 500)
+        if not body:
+            return _chunk_error("正文片段不存在或未启用分片", 404)
+        payload = {"success": True, "book": book, "index": int(index),
+                   "total": chunks.count, "html": body}
+        _send_web_response(handler, json.dumps(payload, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+        return True
+
     if path not in _WEB_PAGE_PATHS:
         return False
-    from src.utils.reader_web import SERVICE_WORKER_JS, build_portal_html
+    from src.utils.reader_web import (build_portal_html, pwa_manifest_icons,
+                                      render_service_worker_js)
 
     # Service Worker 与 manifest 必须免鉴权：浏览器注册 SW 时无法携带自定义头或密钥
     if path == "/sw.js":
         _send_web_response(
-            handler, SERVICE_WORKER_JS, "application/javascript; charset=utf-8",
+            handler, render_service_worker_js(), "application/javascript; charset=utf-8",
             extra_headers={"Service-Worker-Allowed": "/"},
         )
         return True
@@ -498,7 +704,7 @@ def _handle_web_get(handler: Any, path: str, query: Dict[str, Any], secret: str)
             "name": "NewReader 浏览器阅读器", "short_name": "NewReader",
             "start_url": "/", "display": "standalone", "background_color": "#f5f6f8",
             "theme_color": "#2f7cf6",
-            "icons": [],
+            "icons": pwa_manifest_icons(),
         }, ensure_ascii=False)
         _send_web_response(handler, manifest, "application/manifest+json; charset=utf-8")
         return True
@@ -543,11 +749,11 @@ def _handle_web_get(handler: Any, path: str, query: Dict[str, Any], secret: str)
     # 进度无法同步到服务器。这里用 BookmarkManager 按 book_path 直接落库，与桌面端一致。
     if file_path:
         try:
-            from pathlib import Path as _P
             from src.core.bookmark import BookmarkManager
             from src.utils.multi_user_manager import MultiUserManager
             _bm = BookmarkManager()
-            _bid = _P(file_path).stem
+            # P6.11：回调键用书籍公开标识，避免不同目录同名书共用 stem 导致进度串写
+            _bid = book_key_for_path(file_path)
 
             # 与桌面书架保持一致：以当前登录用户的 id 作为落库 user_id，
             # 这样局域网版保存的进度在桌面书架也能正确读取（避免“同步成功但书架进度不变”）。
@@ -912,6 +1118,8 @@ class BrowserReaderServerManager:
                 pass  # 禁用日志输出
             
             def do_GET(self):
+                if not guard_request_source(self):
+                    return
                 parsed = urlparse(self.path)
                 path = parsed.path
                 query = parse_qs(parsed.query)
@@ -922,7 +1130,7 @@ class BrowserReaderServerManager:
                 if path == '/health_check':
                     self.send_response(200)
                     self.send_header('Content-type', 'application/json')
-                    self.send_header('Access-Control-Allow-Origin', '*')
+                    apply_cors_headers(self)
                     self.end_headers()
                     self.wfile.write(json.dumps({"status": "ok", "instance": PROCESS_INSTANCE_ID}).encode())
                     return
@@ -936,7 +1144,7 @@ class BrowserReaderServerManager:
                 if not _verify_request(self.headers, query, secret):
                     self.send_response(401)
                     self.send_header('Content-type', 'application/json')
-                    self.send_header('Access-Control-Allow-Origin', '*')
+                    apply_cors_headers(self)
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "密钥无效或未提供"}).encode())
                     return
@@ -952,7 +1160,7 @@ class BrowserReaderServerManager:
                     if data:
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps(data).encode())
                     else:
@@ -965,7 +1173,7 @@ class BrowserReaderServerManager:
                     data = manager.load_annotations(book_id)
                     self.send_response(200)
                     self.send_header('Content-type', 'application/json')
-                    self.send_header('Access-Control-Allow-Origin', '*')
+                    apply_cors_headers(self)
                     self.end_headers()
                     self.wfile.write(json.dumps({
                         "success": True,
@@ -983,7 +1191,7 @@ class BrowserReaderServerManager:
                         data = [w.to_dict() for w in words]
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": True, "words": data}, ensure_ascii=False).encode('utf-8'))
                     except Exception as e:
@@ -991,7 +1199,7 @@ class BrowserReaderServerManager:
                         logger.error(f"加载单词本出错: {e}", exc_info=True)
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": False, "error": str(e)}, ensure_ascii=False).encode('utf-8'))
                 else:
@@ -1004,6 +1212,8 @@ class BrowserReaderServerManager:
                     self.end_headers()
             
             def do_POST(self):
+                if not guard_request_source(self):
+                    return
                 # 所有写/读接口均需密钥匹配（开放模式下 secret 为空则放行）
                 _parsed = urlparse(self.path)
                 _req_path = _parsed.path
@@ -1012,7 +1222,7 @@ class BrowserReaderServerManager:
                 if not _verify_request(self.headers, _query, _secret):
                     self.send_response(401)
                     self.send_header('Content-type', 'application/json')
-                    self.send_header('Access-Control-Allow-Origin', '*')
+                    apply_cors_headers(self)
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "密钥无效或未提供"}).encode())
                     return
@@ -1040,27 +1250,30 @@ class BrowserReaderServerManager:
                         if isinstance(progress_value, str):
                             progress_value = float(progress_value)
                         
-                        success = manager.save_progress(
-                            book_id, 
-                            progress_value,
-                            int(data.get('scrollTop', 0)),
-                            int(data.get('scrollHeight', 0)),
-                            int(data.get('current_page', 0)),
-                            int(data.get('total_pages', 0)),
-                            int(data.get('word_count', 0))
-                        )
+                        # P6.16：按本次请求的 User-Agent 绑定设备名，落库回调同步读取
+                        from src.core.reading_progress_service import progress_device_scope
+                        with progress_device_scope(self.headers.get('User-Agent', '')):
+                            success = manager.save_progress(
+                                book_id,
+                                progress_value,
+                                int(data.get('scrollTop', 0)),
+                                int(data.get('scrollHeight', 0)),
+                                int(data.get('current_page', 0)),
+                                int(data.get('total_pages', 0)),
+                                int(data.get('word_count', 0))
+                            )
                         
                         if success:
                             self.send_response(200)
                             self.send_header('Content-type', 'application/json')
-                            self.send_header('Access-Control-Allow-Origin', '*')
+                            apply_cors_headers(self)
                             self.end_headers()
                             self.wfile.write(json.dumps({"status": "success"}).encode())
                         else:
                             # 未找到对应书籍的回调（book_id 不匹配），进度实际未落库
                             self.send_response(404)
                             self.send_header('Content-type', 'application/json')
-                            self.send_header('Access-Control-Allow-Origin', '*')
+                            apply_cors_headers(self)
                             self.end_headers()
                             self.wfile.write(json.dumps({
                                 "status": "error",
@@ -1074,26 +1287,36 @@ class BrowserReaderServerManager:
                         logger.error(f"错误堆栈:\n{traceback.format_exc()}")
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"error": str(e), "traceback": traceback.format_exc()}).encode())
                 elif _req_path == '/scan_directory':
-                    # 扫描目录并导入书籍
+                    # 扫描目录并导入书籍（P6.2：目录白名单 + api_enabled 开关，统一走 guard_scan_request）
                     import os
                     from src.config.default_config import SUPPORTED_FORMATS
+                    from src.utils.scan_directory_guard import get_scan_config, guard_scan_request
                     
                     content_length = int(self.headers['Content-Length'])
                     post_data = self.rfile.read(content_length)
                     
                     try:
                         data = json.loads(post_data.decode('utf-8'))
-                        directory = data.get('directory', '')
+                        _scan_status, _scan_error, _scan_verdict = guard_scan_request(
+                            data.get('directory', ''), get_scan_config())
+                        if _scan_status:
+                            self.send_response(_scan_status)
+                            self.send_header('Content-type', 'application/json')
+                            apply_cors_headers(self)
+                            self.end_headers()
+                            self.wfile.write(json.dumps({"success": False, "error": _scan_error}).encode())
+                            return
+                        directory = _scan_verdict.directory
                         recursive = data.get('recursive', True)
                         
-                        if not directory or not os.path.isdir(directory):
+                        if not os.path.isdir(directory):
                             self.send_response(400)
                             self.send_header('Content-type', 'application/json')
-                            self.send_header('Access-Control-Allow-Origin', '*')
+                            apply_cors_headers(self)
                             self.end_headers()
                             self.wfile.write(json.dumps({"success": False, "error": "无效的目录路径"}).encode())
                             return
@@ -1134,7 +1357,7 @@ class BrowserReaderServerManager:
                         
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({
                             "success": True,
@@ -1147,7 +1370,7 @@ class BrowserReaderServerManager:
                         logger.error(f"扫描目录出错: {e}", exc_info=True)
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({
                             "success": False,
@@ -1168,7 +1391,7 @@ class BrowserReaderServerManager:
                         result = translate_text_via_manager(text, target_lang, source_lang)
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps(result, ensure_ascii=False).encode('utf-8'))
                     except Exception as e:
@@ -1176,7 +1399,7 @@ class BrowserReaderServerManager:
                         logger.error(f"翻译出错: {e}", exc_info=True)
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({
                             "success": False,
@@ -1193,7 +1416,7 @@ class BrowserReaderServerManager:
                         ok = manager.save_annotations(book_id, data)
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": ok}, ensure_ascii=False).encode('utf-8'))
                     except Exception as e:
@@ -1201,7 +1424,7 @@ class BrowserReaderServerManager:
                         logger.error(f"保存标注出错: {e}", exc_info=True)
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({
                             "success": False,
@@ -1221,7 +1444,7 @@ class BrowserReaderServerManager:
                         if not word:
                             self.send_response(400)
                             self.send_header('Content-type', 'application/json')
-                            self.send_header('Access-Control-Allow-Origin', '*')
+                            apply_cors_headers(self)
                             self.end_headers()
                             self.wfile.write(json.dumps({"success": False, "error": "word 不能为空"}, ensure_ascii=False).encode('utf-8'))
                         else:
@@ -1233,7 +1456,7 @@ class BrowserReaderServerManager:
                             )
                             self.send_response(200)
                             self.send_header('Content-type', 'application/json')
-                            self.send_header('Access-Control-Allow-Origin', '*')
+                            apply_cors_headers(self)
                             self.end_headers()
                             self.wfile.write(json.dumps(
                                 {"success": item is not None, "word": item.to_dict() if item else None},
@@ -1243,7 +1466,7 @@ class BrowserReaderServerManager:
                         logger.error(f"保存单词出错: {e}", exc_info=True)
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": False, "error": str(e)}, ensure_ascii=False).encode('utf-8'))
                 elif _req_path == '/open_book_content':
@@ -1268,7 +1491,7 @@ class BrowserReaderServerManager:
                             result = BrowserReader.open_book_content_json(path, password)
                             self.send_response(200)
                             self.send_header('Content-type', 'application/json')
-                            self.send_header('Access-Control-Allow-Origin', '*')
+                            apply_cors_headers(self)
                             self.end_headers()
                             self.wfile.write(json.dumps(result, ensure_ascii=False).encode('utf-8'))
                         finally:
@@ -1283,7 +1506,7 @@ class BrowserReaderServerManager:
                         logger.error(f"打开书籍内容失败: {e}", exc_info=True)
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": False, "error": str(e)}, ensure_ascii=False).encode('utf-8'))
                 else:
@@ -1296,9 +1519,11 @@ class BrowserReaderServerManager:
                     self.end_headers()
             
             def do_OPTIONS(self):
+                if not guard_request_source(self):
+                    return
                 # CORS预检请求：允许携带 X-Book-ID / X-API-Key 自定义头（否则浏览器会拦截实际请求）
                 self.send_response(200)
-                self.send_header('Access-Control-Allow-Origin', '*')
+                apply_cors_headers(self)
                 self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
                 self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Book-ID, X-API-Key')
                 self.end_headers()

@@ -100,38 +100,57 @@ class PagingDataTable(DataTable):
         except Exception:
             _attempt(20)
 
+    def _host(self) -> object:
+        """定位翻页宿主：优先宿主屏幕，其次最近的容器祖先。
+
+        本组件既被屏幕直接使用（书架、批量操作、爬取管理），也被
+        ``AsyncPagedTable`` 这类可复用容器嵌套使用；后者不是 Screen，
+        因此需要从祖先链上找到提供 ``_go_to_next_page`` 的宿主。
+        屏幕优先保证现有三处调用行为不变。
+        """
+        try:
+            screen = self.screen
+        except Exception:
+            return self
+        if hasattr(screen, "_go_to_next_page"):
+            return screen
+        for ancestor in self.ancestors:
+            if hasattr(ancestor, "_go_to_next_page"):
+                return ancestor
+        return screen
+
     def action_cursor_down(self) -> None:
         """下键：在末行边界自动翻到下一页，否则按原生方式下移。
 
-        边界判定使用宿主屏幕的“每页行数”，而非 ``len(self.rows)`` ——因为
+        边界判定使用宿主的“每页行数”，而非 ``len(self.rows)`` ——因为
         真实环境里表格可能加载了超过一页的行（虚拟滚动/累加），此时
         ``cursor_row == len(self.rows) - 1`` 在页内末行永远不成立，导致
         无法翻页（卡在第一页末行）。用页大小取模判定可稳定命中页边界。
         """
-        screen = self.screen
+        host = self._host()
         cr = self.cursor_row
-        if cr is not None and hasattr(screen, "_go_to_next_page"):
-            ps = self._page_size(screen)
+        if cr is not None and hasattr(host, "_go_to_next_page"):
+            ps = self._page_size(host)
             if ps is not None:
                 if (cr + 1) % ps == 0:
-                    screen._go_to_next_page()
+                    host._go_to_next_page()
                     return
             elif cr == len(self.rows) - 1:
-                screen._go_to_next_page()
+                host._go_to_next_page()
                 return
         super().action_cursor_down()
 
     def action_cursor_up(self) -> None:
         """上键：在首行边界自动翻到上一页，否则按原生方式上移。"""
-        screen = self.screen
+        host = self._host()
         cr = self.cursor_row
-        if cr is not None and hasattr(screen, "_go_to_prev_page"):
-            ps = self._page_size(screen)
+        if cr is not None and hasattr(host, "_go_to_prev_page"):
+            ps = self._page_size(host)
             if ps is not None:
                 if cr % ps == 0:
-                    screen._go_to_prev_page()
+                    host._go_to_prev_page()
                     return
             elif cr == 0:
-                screen._go_to_prev_page()
+                host._go_to_prev_page()
                 return
         super().action_cursor_up()

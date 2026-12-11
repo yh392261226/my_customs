@@ -170,6 +170,31 @@ ProgressBar {
     margin: 1;
 }
 
+/* HOTFIX-UI03：P2.20 公共任务进度面板自包含。裸 ProgressBar 的 margin:1
+   会在面板里多占 2 行，使 6 行内容超过 max-height:7 并裁掉动作按钮；
+   Bar 固定宽 32 也会让 0% 悬在长条中间。此处统一归零并让进度条铺满。 */
+TaskProgressPanel ProgressBar {
+    width: 1fr;
+    height: 1;
+    margin: 0;
+}
+
+TaskProgressPanel Bar {
+    width: 1fr;
+}
+
+/* 抵消上面裸 Button { margin: 1 }：动作按钮的上下 margin 会把 3 行按钮
+   撑成 5 行并超出 #task-actions / 面板高度，导致 取消/暂停/恢复/重试 全被裁掉。 */
+TaskProgressPanel #task-actions {
+    height: 3;
+    width: 1fr;
+}
+TaskProgressPanel #task-actions Button {
+    height: 3;
+    min-width: 8;
+    margin: 0 1;
+}
+
 Dialog {
     width: auto;
     height: auto;

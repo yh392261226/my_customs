@@ -322,7 +322,7 @@ class RenqixiaoshuoParser(BaseParser):
         
         # 抓取每个章节的内容
         for i, chapter_url in enumerate(chapter_links, 1):
-        logger.info(f"正在爬取第 {i}/{len(chapter_links)} 章: {chapter_url}")
+            logger.info(f"正在爬取第 {i}/{len(chapter_links)} 章: {chapter_url}")
             
             # 获取章节内容
             chapter_content = self._get_url_content(chapter_url)
@@ -521,8 +521,8 @@ class RenqixiaoshuoParser(BaseParser):
         # 尝试使用正则表达式提取章节
         import re
         chapter_patterns = [
-            r'<a[^>]*href=["']([^"']*)["'][^>]*>([^<]+)</a>',
-            r'<li[^>]*><a[^>]*href=["']([^"']*)["'][^>]*>([^<]+)</a></li>',
+            r'''<a[^>]*href=["']([^"']*)["'][^>]*>([^<]+)</a>''',
+            r'''<li[^>]*><a[^>]*href=["']([^"']*)["'][^>]*>([^<]+)</a></li>''',
         ]
         
         for pattern in chapter_patterns:

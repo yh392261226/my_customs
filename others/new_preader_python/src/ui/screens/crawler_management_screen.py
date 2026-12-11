@@ -19,6 +19,15 @@ from textual.containers import Container, Vertical, Horizontal, VerticalScroll
 from textual.widgets import Static, Button, Label, Input, Link, Header, Footer, LoadingIndicator, Select, Switch
 from textual.widgets import DataTable, Log, RichLog
 from src.ui.components.paging_data_table import PagingDataTable
+from src.ui.widgets.async_paged_table import AsyncPagedTableController
+from src.utils.network_checker import build_proxy_url
+from src.ui.widgets.filter_bar import (
+    FilterBar, FilterField, FiltersChanged, normalize_field_data,
+)
+from src.ui.widgets.crawl_history_source import (
+    CrawlHistoryDataSource, build_history_filters, collect_retry_targets,
+    history_row_to_view,
+)
 from textual.app import ComposeResult
 from textual import events, on
 from textual.screen import ModalScreen
@@ -26,13 +35,15 @@ from textual.containers import Center, Middle, Horizontal, Vertical
 
 from src.locales.i18n_manager import get_global_i18n
 from src.themes.theme_manager import ThemeManager
-from src.core.database_manager import DatabaseManager
+from src.core.database_manager import DatabaseManager, serial_mode_update_fields
 from src.core.bookshelf import Bookshelf
 from src.spiders import get_parser_options
 from src.utils.logger import get_logger, is_file_logging_enabled
 from src.utils.string_utils import normalize_match_text
 from src.ui.utils.cell_text_utils import category_text, format_categories_for_cell, normalize_category_values
 from src.ui.dialogs.log_viewer_popup import LogViewerPopup
+from src.ui.dialogs.operation_preview_dialog import OperationPreviewDialog, PreviewItem
+from src.core.operation_log import OperationLog
 # 兼容旧的导入路径：实现已统一到 widgets/book_view_dialog.py
 from src.ui.widgets.book_view_dialog import BookPreviewDialog
 from src.ui.dialogs.note_dialog import NoteDialog
@@ -40,7 +51,7 @@ from src.ui.dialogs.category_picker_dialog import CategoryPickerDialog
 from src.ui.dialogs.crawler_filter_dialog import CrawlerFilter, CrawlerFilterDialog
 from src.ui.dialogs.select_books_dialog import SelectBooksDialog
 from src.utils.browser_tab_monitor import BrowserTabMonitor, BrowserType
-from src.utils.auto_crawl import collect_book_urls, AutoCrawlError
+from src.utils.auto_crawl import collect_book_urls, preview_auto_crawl_rules, AutoCrawlError
 from src.utils.novel_id_extractor import extract_novel_ids
 from src.utils.book_typeset import typeset_body, strip_leading_title, split_chapters
 from src.config.config_manager import ConfigManager
@@ -49,6 +60,28 @@ import time
 from datetime import datetime
 
 logger = get_logger(__name__)
+
+# 爬取历史筛选的候选值必须与 crawl_history 表的 DB 原值一致：
+# CrawlHistoryQuery._conditions() 用 `status = ?` / `book_type = ?` 精确匹配，
+# 显示文案则可以本地化。「不限」由 Select 自带的空白项（allow_blank）与
+# FilterBar 的「清除」按钮提供，无需额外选项把 "all" 塞进缓存 key。
+HISTORY_STATUS_OPTIONS = {
+    "success": "成功",
+    "failed": "失败",
+}
+HISTORY_BOOK_TYPE_OPTIONS = {
+    "短篇": "短篇",
+    "多章节": "多章节",
+    "连载": "连载",
+}
+
+HISTORY_FILTER_FIELDS = (
+    FilterField("keyword", "关键词", "标题/ID/拼音", type="input"),
+    FilterField("status", "状态", "全部状态", type="select",
+                data=normalize_field_data(HISTORY_STATUS_OPTIONS)),
+    FilterField("book_type", "书类型", "全部类型", type="select",
+                data=normalize_field_data(HISTORY_BOOK_TYPE_OPTIONS)),
+)
 
 
 # 书籍预览弹窗已迁移到 src/ui/widgets/book_view_dialog.py，与「查看详情 / 查看文件」
@@ -164,13 +197,13 @@ class CrawlerManagementScreen(Screen[None]):
             return
         
         # 检查行索引是否在有效范围内
-        current_page_row_count = min(self.items_per_page, len(self.crawler_history) - (self.current_page - 1) * self.items_per_page)
+        current_page_row_count = min(self.items_per_page, len(self.crawler_history) - self._page_start_index)
         if current_row_index < 0 or current_row_index >= current_page_row_count:
             self._update_status(get_global_i18n().t('novel_sites.select_site_first'))
             return
         
         # 计算当前页的起始索引
-        start_index = (self.current_page - 1) * self.items_per_page
+        start_index = self._page_start_index
         
         # 检查当前行是否有数据
         if start_index + current_row_index >= len(self.crawler_history):
@@ -214,7 +247,7 @@ class CrawlerManagementScreen(Screen[None]):
     def action_select_all_rows(self) -> None:
         """a键 - 切换全选/取消全选（仅判断当前页的选中状态）"""
         # 计算当前页的起始索引和结束索引
-        start_index = (self.current_page - 1) * self.items_per_page
+        start_index = self._page_start_index
         end_index = min(start_index + self.items_per_page, len(self.crawler_history))
         
         # 只检查当前页是否有选中项
@@ -267,7 +300,7 @@ class CrawlerManagementScreen(Screen[None]):
         
         if current_row_index is not None and 0 <= current_row_index < len(table.rows):
             # 获取当前行对应的history_item
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             item_index = start_index + current_row_index
             if 0 <= item_index < len(self.crawler_history):
                 history_item = self.crawler_history[item_index]
@@ -280,7 +313,7 @@ class CrawlerManagementScreen(Screen[None]):
 
         if current_row_index is not None and 0 <= current_row_index < len(table.rows):
             # 获取当前行对应的history_item
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             item_index = start_index + current_row_index
             if 0 <= item_index < len(self.crawler_history):
                 history_item = self.crawler_history[item_index]
@@ -297,21 +330,7 @@ class CrawlerManagementScreen(Screen[None]):
         在后台线程抓取「自动爬取页面」并按规则过滤出真正的书籍链接，
         回到主线程后把书籍ID回填到输入框，再走原有的爬取流程。
         """
-        # 权限校验：执行爬取任务需 crawler.run
-        if not getattr(self.app, "has_permission", lambda k: True)("crawler.run"):
-            self._update_status(get_global_i18n().t('crawler.np_crawler'), "error")
-            return
-
-        if self._auto_crawl_running:
-            self._update_status(get_global_i18n().t('crawler.auto_crawl_running'), "warning")
-            return
-
-        if self.is_crawling:
-            self._update_status(get_global_i18n().t('crawler.crawling_in_progress'), "warning")
-            return
-
-        if not (self.novel_site.get('auto_crawl_url') or '').strip():
-            self._update_status(get_global_i18n().t('crawler.auto_crawl_no_url'), "error")
+        if not self._auto_crawl_precheck(require_not_crawling=True):
             return
 
         self._auto_crawl_running = True
@@ -327,6 +346,84 @@ class CrawlerManagementScreen(Screen[None]):
             daemon=True,
             name="auto-crawl-books",
         ).start()
+
+    def _auto_crawl_precheck(self, *, require_not_crawling: bool) -> bool:
+        """P3.18：正式自动爬取与规则试运行共用的前置校验（单一决策出口）。
+
+        ``require_not_crawling`` 仅正式爬取需要：试运行不发起爬取任务，
+        因此不应因正在爬取而被拦住。
+        """
+        if not getattr(self.app, "has_permission", lambda k: True)("crawler.run"):
+            self._update_status(get_global_i18n().t('crawler.np_crawler'), "error")
+            return False
+        if self._auto_crawl_running:
+            self._update_status(get_global_i18n().t('crawler.auto_crawl_running'), "warning")
+            return False
+        if require_not_crawling and self.is_crawling:
+            self._update_status(get_global_i18n().t('crawler.crawling_in_progress'), "warning")
+            return False
+        if not (self.novel_site.get('auto_crawl_url') or '').strip():
+            self._update_status(get_global_i18n().t('crawler.auto_crawl_no_url'), "error")
+            return False
+        return True
+
+    def _start_rule_preview(self) -> None:
+        """P3.18：规则试运行入口——只抓列表页并按规则过滤，结果只读展示。"""
+        if not self._auto_crawl_precheck(require_not_crawling=False):
+            return
+        self._auto_crawl_running = True
+        self._update_status(get_global_i18n().t('crawler.preview_rules_fetching'), "information")
+        site_snapshot = dict(self.novel_site)
+        proxy_config = self._build_auto_crawl_proxy_config()
+        threading.Thread(
+            target=self._rule_preview_worker,
+            args=(site_snapshot, proxy_config),
+            daemon=True,
+            name="auto-crawl-rule-preview",
+        ).start()
+
+    def _rule_preview_worker(self, site: Dict[str, Any], proxy_config: Dict[str, Any]) -> None:
+        """后台线程：执行 dry-run，不写库、不下载正文、不回填输入框。"""
+        try:
+            previews = preview_auto_crawl_rules(site, proxy_config)
+            self.app.call_later(self._on_rule_preview_done, previews, None)
+        except AutoCrawlError as e:
+            logger.warning(f"规则试运行失败: {e}")
+            self.app.call_later(self._on_rule_preview_done, [], str(e))
+        except Exception as e:
+            logger.error(f"规则试运行异常: {e}")
+            self.app.call_later(self._on_rule_preview_done, [], str(e))
+
+    def _on_rule_preview_done(self, previews: List[Dict[str, Any]],
+                              error: Optional[str]) -> None:
+        """主线程：把 dry-run 结果交给只读预览弹窗，绝不发起爬取任务。"""
+        self._auto_crawl_running = False
+        if error:
+            self._update_status(get_global_i18n().t('crawler.auto_crawl_error', error=error), "error")
+            return
+        if not previews:
+            self._update_status(get_global_i18n().t('crawler.auto_crawl_no_match'), "warning")
+            return
+        items = [
+            PreviewItem(
+                action=str(row.get('title') or '-'),
+                target=str(row.get('novel_id') or '-'),
+                before=str(row.get('url') or ''),
+                risk='low',
+            )
+            for row in previews
+        ]
+        self._update_status(
+            get_global_i18n().t('crawler.preview_rules_done', count=len(items)),
+            "information",
+        )
+        self.app.push_screen(OperationPreviewDialog(
+            get_global_i18n().t('crawler.preview_rules_title'),
+            items,
+            confirm_text=get_global_i18n().t('common.close'),
+            columns=tuple(get_global_i18n().t('crawler.preview_rules_columns').split('|')),
+            read_only=True,
+        ))
 
     def _build_auto_crawl_proxy_config(self) -> Dict[str, Any]:
         """构造抓取自动爬取页面时使用的代理配置"""
@@ -489,11 +586,74 @@ class CrawlerManagementScreen(Screen[None]):
         )
 
     def _collect_selected_history_items(self) -> List[Dict[str, Any]]:
-        """把选中的历史记录ID集合转换为完整的历史记录对象列表"""
-        if not self.selected_history:
-            return []
+        """跨页选中：优先取记录快照，缺失的按 ID 从 DB 回查，不依赖当前页数据。"""
         selected = {str(rid) for rid in self.selected_history}
-        return [item for item in self.crawler_history if str(item.get('id')) in selected]
+        if not selected:
+            return []
+        cached = dict(self._selected_history_items)
+        missing = [rid for rid in selected if rid not in cached]
+        if missing:
+            success = get_global_i18n().t('common.success')
+            failed = get_global_i18n().t('common.failed')
+            for row in self.db_manager.get_crawl_history_by_ids(missing):
+                view = history_row_to_view(row, self._book_categories_map, success, failed)
+                cached[str(view.get("id"))] = view
+            self._selected_history_items.update(cached)
+        return [cached[rid] for rid in sorted(selected) if rid in cached]
+
+    def _retry_selected_failed(self) -> None:
+        """P3.15：把跨页选中的失败记录合并为 1 个批量重试任务。
+
+        UI 只做收集与派发；目标去重由公共纯函数负责，退避绕过、任务登记
+        与状态上报复用 CrawlerManager / TaskService 的既有单一真源。
+        """
+        site_id = self.novel_site.get('id')
+        if site_id is None:
+            self._update_status(get_global_i18n().t('common.cannot_get_site_id'), "error")
+            return
+
+        items = self._collect_selected_history_items()
+        novel_ids = collect_retry_targets(
+            items, failed_text=get_global_i18n().t('common.failed')
+        )
+        if not novel_ids:
+            self._update_status(
+                get_global_i18n().t('crawler.retry_selected_empty'), "warning"
+            )
+            return
+
+        proxy_check_result = self._check_proxy_requirements_sync()
+        if not proxy_check_result['can_proceed']:
+            self._update_status(proxy_check_result['message'], "error")
+            return
+
+        try:
+            from src.core.crawler_manager import (
+                CRAWL_SOURCE_BATCH_RETRY, CrawlerManager,
+            )
+            task_id = CrawlerManager().start_crawl_task(
+                site_id=site_id,
+                novel_ids=novel_ids,
+                proxy_config=proxy_check_result['proxy_config'],
+                parser_override=self._resolve_parser_name(),
+                force=True,
+                source=CRAWL_SOURCE_BATCH_RETRY,
+            )
+        except Exception as exc:
+            logger.error(f"提交批量重试任务失败: {exc}")
+            self._update_status(
+                get_global_i18n().t('crawler.retry_selected_failed', error=str(exc)),
+                "error",
+            )
+            return
+
+        self.current_task_id = task_id
+        self._update_status(
+            get_global_i18n().t(
+                'crawler.retry_selected_done', count=len(novel_ids), task_id=task_id
+            ),
+            "information",
+        )
 
     def _mark_selected_as_crawled(self) -> None:
         """把选中记录对应的书籍ID补录进「已爬取」账本
@@ -572,7 +732,7 @@ class CrawlerManagementScreen(Screen[None]):
 
         if current_row_index is not None and 0 <= current_row_index < len(table.rows):
             # 获取当前行对应的history_item
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             item_index = start_index + current_row_index
             if 0 <= item_index < len(self.crawler_history):
                 history_item = self.crawler_history[item_index]
@@ -603,7 +763,7 @@ class CrawlerManagementScreen(Screen[None]):
             
             if current_row_index is not None and 0 <= current_row_index < len(table.rows):
                 # 获取当前行对应的history_item
-                start_index = (self.current_page - 1) * self.items_per_page
+                start_index = self._page_start_index
                 item_index = start_index + current_row_index
                 if 0 <= item_index < len(self.crawler_history):
                     history_item = self.crawler_history[item_index]
@@ -618,7 +778,7 @@ class CrawlerManagementScreen(Screen[None]):
         
         if current_row_index is not None and 0 <= current_row_index < len(table.rows):
             # 获取当前行对应的history_item
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             item_index = start_index + current_row_index
             if 0 <= item_index < len(self.crawler_history):
                 history_item = self.crawler_history[item_index]
@@ -631,7 +791,7 @@ class CrawlerManagementScreen(Screen[None]):
 
         if current_row_index is not None and 0 <= current_row_index < len(table.rows):
             # 获取当前行对应的 history_item
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             item_index = start_index + current_row_index
             if 0 <= item_index < len(self.crawler_history):
                 history_item = self.crawler_history[item_index]
@@ -644,46 +804,12 @@ class CrawlerManagementScreen(Screen[None]):
 
         if current_row_index is not None and 0 <= current_row_index < len(table.rows):
             # 获取当前行对应的history_item
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             item_index = start_index + current_row_index
             if 0 <= item_index < len(self.crawler_history):
                 history_item = self.crawler_history[item_index]
                 self._view_file(history_item)
 
-    def _toggle_site_selection(self, table: DataTable, current_row_index: int) -> None:
-        """切换网站选中状态（参考批量操作页面的实现）"""
-        try:
-            # 计算当前页面的起始索引和全局索引
-            start_index = (self.current_page - 1) * self.items_per_page
-            
-            # 检查当前行是否有数据
-            if start_index + current_row_index >= len(self.crawler_history):
-                return
-            
-            # 获取当前行的历史记录项
-            history_item = self.crawler_history[start_index + current_row_index]
-            if not history_item:
-                return
-            
-            # 获取记录ID
-            record_id = str(history_item["id"])
-            
-            # 切换选中状态
-            if record_id in self.selected_history:
-                self.selected_history.remove(record_id)
-            else:
-                self.selected_history.add(record_id)
-            
-            # 重新渲染表格以更新选中状态显示
-            self._update_history_table()
-            
-            # 更新状态显示
-            selected_count = len(self.selected_history)
-            self._update_status(get_global_i18n().t('crawler.already_selected', count=selected_count), "information")
-                
-        except Exception:
-            # 如果出错，重新渲染整个表格
-            self._update_history_table()
 
     def action_toggle_monitor(self) -> None:
         """e键 - 切换开始监听/停止监听"""
@@ -738,6 +864,17 @@ class CrawlerManagementScreen(Screen[None]):
         
         # 多选相关属性
         self.selected_history: Set[str] = set()  # 选中的历史记录ID
+        # N3 / P3.4：服务端分页数据源、控制器与跨页选中记录快照
+        self._filter_bar_filters: Dict[str, str] = {}
+        self._selected_history_items: Dict[str, Dict[str, Any]] = {}
+        self._server_paged = True
+        self._history_source = CrawlHistoryDataSource(
+            self.db_manager, int(self.novel_site.get('id') or 0)
+        )
+        self._history_controller = AsyncPagedTableController(
+            self._history_source, page_size=self.items_per_page,
+            cache=self._history_source.cache,
+        )
         
         # 搜索相关属性
         self._search_keyword = ""  # 搜索关键词
@@ -908,10 +1045,13 @@ class CrawlerManagementScreen(Screen[None]):
                     Button(get_global_i18n().t('common.full_merge_mode'), id="merge-mode-all-btn", variant="primary"),
                     Button(get_global_i18n().t('common.compare_read'), id="compare-read-btn", variant="success"),
                     Button(get_global_i18n().t('crawler.set_serial_mode'), id="set-serial-btn", variant="success"),
+                    Button(get_global_i18n().t('crawler.unset_serial_mode'), id="unset-serial-btn"),
                     Button(get_global_i18n().t('crawler.batch_crawl_latest'), id="batch-crawl-latest-btn", variant="primary"),
                     Button(get_global_i18n().t('crawler.auto_crawl_books'), id="auto-crawl-books-btn", variant="success"),
+                    Button(get_global_i18n().t('crawler.preview_rules'), id="preview-rules-btn"),
                     Button(get_global_i18n().t('crawler.clear_crawled_ids'), id="clear-crawled-ids-btn"),
                     Button(get_global_i18n().t('crawler.mark_crawled'), id="mark-crawled-btn", variant="primary"),
+                    Button(get_global_i18n().t('crawler.retry_selected'), id="retry-selected-btn", variant="primary"),
                     Button(get_global_i18n().t('crawler.unmark_crawled'), id="unmark-crawled-btn"),
                     Button(get_global_i18n().t('common.delete_file'), id="delete-file-btn", variant="warning"),
                     Button(get_global_i18n().t('crawler.delete_record'), id="delete-record-btn", variant="warning"),
@@ -950,6 +1090,8 @@ class CrawlerManagementScreen(Screen[None]):
                             *([Button(get_global_i18n().t('common.select_book'), id="choose-books-btn")] if self.novel_site.get("selectable_enabled", True) else []),
                             Input(placeholder=get_global_i18n().t('crawler.novel_id_placeholder_multi'), id="novel-id-input"),
                             Button(get_global_i18n().t('crawler.start_crawl'), id="toggle-crawl-btn", variant="primary"),
+                            Button(get_global_i18n().t('common.pause'), id="pause-crawl-btn", variant="warning"),
+                            Button(get_global_i18n().t('common.resume'), id="resume-crawl-btn", variant="success"),
                             Button(get_global_i18n().t('common.copy_id'), id="copy-ids-btn"),
                             Button(get_global_i18n().t('crawler.clear_ids'), id="clear-ids-btn"),
                             Button(get_global_i18n().t('common.start_listen'), id="toggle-monitor-btn", variant="success"),
@@ -982,7 +1124,7 @@ class CrawlerManagementScreen(Screen[None]):
 
                     # 爬取历史区域
                     Vertical(
-                        # Label(get_global_i18n().t('crawler.crawl_history'), id="crawl-history-title"),
+                        FilterBar(HISTORY_FILTER_FIELDS, id="history-filter"),
                         PagingDataTable(id="crawl-history-table"),
                         id="crawl-history-section"
                     ),
@@ -1112,7 +1254,7 @@ class CrawlerManagementScreen(Screen[None]):
     def _on_crawl_status_change(self, task_id: str, task: Any) -> None:
         """爬取状态变化回调"""
         try:
-            from src.core.crawler_manager import CrawlStatus
+            from src.core.crawler_manager import CrawlStatus, format_crawl_status
             
             # 更新UI状态
             if task.status == CrawlStatus.RUNNING:
@@ -1121,7 +1263,7 @@ class CrawlerManagementScreen(Screen[None]):
                 
                 # 更新状态显示
                 if task.current_novel_id:
-                    status_text = f"{get_global_i18n().t('crawler.crawling')} ({task.progress}/{task.total}): {task.current_novel_id}"
+                    status_text = format_crawl_status(task, get_global_i18n().t)
                     self.app.call_later(self._update_status, status_text)
                 
             elif task.status in [CrawlStatus.COMPLETED, CrawlStatus.FAILED, CrawlStatus.STOPPED]:
@@ -1147,11 +1289,7 @@ class CrawlerManagementScreen(Screen[None]):
                 # 刷新历史记录
                 self.app.call_later(self._load_crawl_history)
                 
-                # 自动验证：如果输入框中还有ID，继续爬取下一个
-                if task.status == CrawlStatus.COMPLETED:
-                    self.app.call_later(self._check_and_continue_crawl)
-                
-                # 自动验证：如果输入框中还有ID，继续爬取下一个
+                # 自动验证：如果输入框中还有ID，继续爬取下一个（只调度一次，避免并发续爬）
                 if task.status == CrawlStatus.COMPLETED:
                     self.app.call_later(self._check_and_continue_crawl)
             
@@ -1211,20 +1349,59 @@ class CrawlerManagementScreen(Screen[None]):
         except Exception as e:
             logger.error(f"爬取成功通知回调处理失败: {e}")
     
-    def _load_crawl_history(self, from_search: bool = False) -> None:
-        """加载爬取历史记录
-        
-        Args:
-            from_search: 是否来自搜索操作（搜索时不设置表格焦点）
-        """
-        try:
-            # 从数据库加载爬取历史
-            site_id = self.novel_site.get('id')
-            if site_id:
-                # 为了支持分页，不限制查询数量，由UI分页控制显示
-                db_history = self.db_manager.get_crawl_history_by_site(site_id, limit=None)
+    @property
+    def _page_start_index(self) -> int:
+        """服务端分页时 crawler_history 只含当前页，页内起始索引恒为 0。"""
+        return 0 if self._server_paged else (self.current_page - 1) * self.items_per_page
 
-                # 批量读取书库分类，按文件路径关联到爬取记录
+    @property
+    def _history_total_pages(self) -> int:
+        if self._server_paged:
+            return max(1, self._history_controller.total_pages)
+        return max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+
+    @property
+    def _history_total_count(self) -> int:
+        return self._history_controller.total if self._server_paged else len(self.crawler_history)
+
+    def invalidate_history_cache(self) -> None:
+        """爬取完成/重试/删除历史后清空分页缓存（P3.5）。"""
+        self._history_source.invalidate()
+
+    def on_filters_changed(self, message: FiltersChanged) -> None:
+        """FilterBar 条件下推到服务端查询，条件实际变化时才回到第一页重载。
+
+        HOTFIX-UI07：``_clear_search()`` 会先同步 ``_filter_bar_filters`` 并
+        自行重载一次，随后 ``FilterBar.clear()`` 的 ``FiltersChanged`` 消息
+        才到达；这里按归一化条件去重，避免一次清除触发两次数据库查询。
+        """
+        conditions = build_history_filters(dict(message.filters))
+        if conditions == build_history_filters(self._filter_bar_filters):
+            return
+        self._filter_bar_filters = dict(message.filters)
+        self.current_page = 1
+        self._load_crawl_history(from_search=True)
+
+    def _load_crawl_history(self, from_search: bool = False,
+                            from_paging: bool = False) -> None:
+        """加载爬取历史：无筛选走服务端分页，旧搜索/高级筛选/客户端排序回退全量。"""
+        try:
+            # 非翻页加载一律失效缓存，覆盖爬取完成、重试、删除历史等写操作（P3.5）
+            if not from_paging:
+                self.invalidate_history_cache()
+            site_id = self.novel_site.get('id')
+            if not site_id:
+                self.crawler_history = []
+                self._server_paged = True
+            else:
+                self._history_source.site_id = int(site_id)
+                legacy_scan = (
+                    bool(self._search_keyword)
+                    or bool(self._similar_search_core)
+                    or bool(self._sort_column)
+                    or not self._crawler_filter.is_empty()
+                )
+                self._server_paged = not legacy_scan
                 self._book_categories_map = {}
                 try:
                     with sqlite3.connect(self.db_manager.get_db_path()) as conn:
@@ -1237,67 +1414,44 @@ class CrawlerManagementScreen(Screen[None]):
                 except Exception as exc:
                     logger.debug(f"读取书籍分类索引失败: {exc}")
 
-                # 转换数据库格式为显示格式
-                self.crawler_history = []
-                for item in db_history:
-                    # 转换状态显示文本
-                    status_text = get_global_i18n().t('common.success') if item['status'] == 'success' else get_global_i18n().t('common.failed')
-                    
-                    # 转换时间格式
-                    try:
-                        from datetime import datetime
-                        crawl_time = datetime.fromisoformat(item['crawl_time']).strftime("%Y-%m-%d %H:%M:%S")
-                    except:
-                        crawl_time = item['crawl_time']
-                    
-                    # 获取文件大小
-                    file_size = 0
-                    if item['file_path']:
-                        try:
-                            from src.utils.file_utils import FileUtils
-                            file_size = FileUtils.get_file_size(item['file_path'])
-                        except Exception as e:
-                            # logger.debug(f"获取文件大小失败: {e}")
-                            file_size = 0
-                    
-                    self.crawler_history.append({
-                                        "id": item['id'],
-                                        "novel_id": item['novel_id'],
-                                        "novel_title": item['novel_title'],
-                                        "categories": self._book_categories_map.get(item['file_path'] or "", ""),
-                                        "crawl_time": crawl_time,
-                                        "status": status_text,
-                                        "status_raw": item['status'],
-                                        "file_path": item['file_path'] or "",
-                                        "file_size": file_size,
-                                        "error_message": item.get('error_message', ''),
-                                        # 新增字段
-                                        "book_type": item.get('book_type', '短篇'),
-                                        "chapter_count": item.get('chapter_count', 0),
-                                        "last_chapter_index": item.get('last_chapter_index', -1),
-                                        "last_chapter_title": item.get('last_chapter_title', ''),
-                                        "serial_mode": item.get('serial_mode', 0),
-                                        "content_hash": item.get('content_hash', ''),
-                                        "first_crawl_time": item.get('first_crawl_time', crawl_time),
-                                        "last_update_time": item.get('last_update_time', ''),
-                                        "pinyin": item.get('pinyin', '')
-                                    })
-            else:
-                self.crawler_history = []
+                if self._server_paged:
+                    filters = build_history_filters(self._filter_bar_filters)
+                    if filters != self._history_controller.filters:
+                        self._history_controller.set_filters(filters)
+                    result = self._history_controller.load(self.current_page)
+                    db_history = list(result.items)
+                else:
+                    db_history = self.db_manager.get_crawl_history_by_site(site_id, limit=None)
+
+                success = get_global_i18n().t('common.success')
+                failed = get_global_i18n().t('common.failed')
+                self.crawler_history = [
+                    history_row_to_view(row, self._book_categories_map, success, failed)
+                    for row in db_history
+                ]
+                if not self._server_paged:
+                    self.crawler_history = self._filter_history(self.crawler_history)
+
+                # 只保留仍被选中的记录快照，避免跨页选中缓存无限增长
+                self._selected_history_items = {
+                    rid: item for rid, item in self._selected_history_items.items()
+                    if rid in self.selected_history
+                }
+                for item in self.crawler_history:
+                    rid = str(item.get("id"))
+                    if rid in self.selected_history:
+                        self._selected_history_items[rid] = item
         except Exception as e:
             logger.error(f"加载爬取历史记录失败: {e}")
             self.crawler_history = []
-        
-        # 应用搜索过滤
-        self.crawler_history = self._filter_history(self.crawler_history)
 
-        # 数据变化或筛选后若当前页已越界，回退到最后一页，避免显示空表。
-        total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+        total_pages = self._history_total_pages
         if self.current_page > total_pages:
             self.current_page = total_pages
-
+            if self._server_paged:
+                return self._load_crawl_history(from_search=from_search, from_paging=from_paging)
         self._update_history_table(from_search=from_search)
-    
+
     def _filter_history(self, history: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """先应用高级筛选，再按关键词过滤历史记录。"""
         filtered = history
@@ -1356,7 +1510,7 @@ class CrawlerManagementScreen(Screen[None]):
             table._cell_tooltips = {}
             
             # 计算当前页的起始索引
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             end_index = min(start_index + self.items_per_page, len(self.crawler_history))
             
             # 添加当前页的数据行
@@ -1478,8 +1632,8 @@ class CrawlerManagementScreen(Screen[None]):
                 self.set_timer(0.1, self._update_pagination_info)
                 return
 
-            total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
-            page_info = get_global_i18n().t('page_info', total=len(self.crawler_history), current=self.current_page, pages=total_pages)
+            total_pages = self._history_total_pages
+            page_info = get_global_i18n().t('page_info', total=self._history_total_count, current=self.current_page, pages=total_pages)
             
             page_label = self.query_one("#page-info", Label)
             page_label.update(page_info)
@@ -1606,7 +1760,7 @@ class CrawlerManagementScreen(Screen[None]):
         )
 
     def _clear_search(self) -> None:
-        """清除搜索"""
+        """清除搜索（含 FilterBar 筛选条件）"""
         try:
             search_input = self.query_one("#search-input-field", Input)
             search_input.value = ""
@@ -1614,6 +1768,16 @@ class CrawlerManagementScreen(Screen[None]):
             self._similar_search_core = ""
             self._crawler_filter = CrawlerFilter()
             search_input.focus()
+
+            # HOTFIX-UI07：筛选栏同样属于搜索参数，重置为字段声明的默认值
+            # （输入框清空、下拉回到空白项、摘要回到「无条件」）。先同步
+            # 下推状态再清控件，随后由本方法统一重载；on_filters_changed
+            # 对相同条件去重，不会因 FiltersChanged 消息再查一次库。
+            self._filter_bar_filters = {}
+            try:
+                self.query_one("#history-filter", FilterBar).clear()
+            except Exception as exc:
+                logger.debug(f"重置筛选栏失败: {exc}")
 
             # 清除搜索后同样回到第一页
             self.current_page = 1
@@ -1637,33 +1801,6 @@ class CrawlerManagementScreen(Screen[None]):
 
     # ==================== 多选操作方法 ====================
     
-    def _handle_selection_click(self, row_index: int) -> None:
-        """处理选择列的点击"""
-        try:
-            # 获取当前页的数据
-            start_index = (self.current_page - 1) * self.items_per_page
-            if row_index is not None and row_index < len(self.crawler_history) - start_index:
-                history_item = self.crawler_history[start_index + row_index]
-                
-                if not history_item:
-                    return
-                
-                record_id = history_item["id"]
-                
-                # 切换选择状态
-                if record_id in self.selected_history:
-                    self.selected_history.remove(record_id)
-                else:
-                    self.selected_history.add(record_id)
-                
-                # 更新表格显示
-                self._update_history_table()
-                
-                # 更新状态显示
-                self._update_selection_status()
-                
-        except Exception as e:
-            logger.error(f"处理选择点击失败: {e}")
     
     def _handle_cell_selection(self, row_key: str) -> None:
         """处理单元格选择（空格键或鼠标点击）"""
@@ -1702,7 +1839,7 @@ class CrawlerManagementScreen(Screen[None]):
     def _update_select_all_button_label(self) -> None:
         """根据当前页是否有选中项，更新全选/取消全选按钮的文案"""
         try:
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             end_index = min(start_index + self.items_per_page, len(self.crawler_history))
             has_selection = any(
                 str(self.crawler_history[i]["id"]) in self.selected_history
@@ -1718,7 +1855,7 @@ class CrawlerManagementScreen(Screen[None]):
         """超全选：弹出对话框让用户选择要全选的页数"""
         try:
             # 计算总页数
-            total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+            total_pages = self._history_total_pages
             
             if total_pages <= 1:
                 # 只有1页时直接全选当前页
@@ -1830,7 +1967,7 @@ class CrawlerManagementScreen(Screen[None]):
         """复制书籍ID（可选择多页）"""
         try:
             # 计算总页数
-            total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+            total_pages = self._history_total_pages
             
             if total_pages <= 1 and len(self.crawler_history) > 0:
                 # 只有1页时直接复制当前页的书籍ID
@@ -1981,7 +2118,7 @@ class CrawlerManagementScreen(Screen[None]):
         """全选当前页"""
         try:
             # 计算当前页的起始索引和结束索引
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             end_index = min(start_index + self.items_per_page, len(self.crawler_history))
             
             # 只选择当前页的记录
@@ -2002,7 +2139,7 @@ class CrawlerManagementScreen(Screen[None]):
         """反选当前页"""
         try:
             # 计算当前页的起始索引和结束索引
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             end_index = min(start_index + self.items_per_page, len(self.crawler_history))
             
             # 只反选当前页的记录
@@ -2022,17 +2159,6 @@ class CrawlerManagementScreen(Screen[None]):
         except Exception as e:
             logger.error(f"反选失败: {e}")
     
-    def _deselect_all_rows(self) -> None:
-        """取消全选"""
-        try:
-            self.selected_history.clear()
-            
-            # 更新表格显示
-            self._update_history_table()
-            self._update_selection_status()
-            
-        except Exception as e:
-            logger.error(f"取消全选失败: {e}")
     
     def _move_selected_up(self) -> None:
         """上移光标所在行"""
@@ -2045,7 +2171,7 @@ class CrawlerManagementScreen(Screen[None]):
                 return
             
             # 计算当前页的起始索引
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             
             # 计算实际索引
             actual_index = start_index + cursor_row
@@ -2098,7 +2224,7 @@ class CrawlerManagementScreen(Screen[None]):
                 return
             
             # 计算当前页的起始索引
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             
             # 计算实际索引
             actual_index = start_index + cursor_row
@@ -2159,7 +2285,7 @@ class CrawlerManagementScreen(Screen[None]):
                 return
             
             # 计算当前页的起始索引
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             
             # 计算当前项的实际索引
             current_index = start_index + cursor_row
@@ -2297,7 +2423,7 @@ class CrawlerManagementScreen(Screen[None]):
             table = self.query_one("#crawl-history-table", DataTable)
             
             # 计算当前页的实际行数
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             current_page_rows = min(self.items_per_page, len(self.crawler_history) - start_index)
             
             # 检查目标位置是否超出当前页的行数
@@ -2521,6 +2647,22 @@ class CrawlerManagementScreen(Screen[None]):
                                     timeout=3,
                                 )
 
+                        # P4.11：延迟删除同样纳入统一批次，记账可随撤销一起恢复
+                        cleanup_op_id: Optional[str] = None
+                        cleanup_log = self._get_operation_log()
+                        if pending_deletes:
+                            cleanup_op_id = cleanup_log.begin(
+                                "crawler_merge_cleanup", target_count=len(pending_deletes),
+                                note="合并模式清理待删除书籍",
+                            )
+                            try:
+                                cleanup_log.snapshot_rows(
+                                    cleanup_op_id, "crawled_novel_ids", "site_id",
+                                    [int(self.novel_site.get('id') or 0)],
+                                )
+                            except Exception as snap_err:
+                                logger.warning(f"合并模式记账快照失败: {snap_err}")
+
                         # 执行延迟删除（合并详情弹窗中标记为待删除的书籍，此处统一执行）
                         for book in pending_deletes:
                             try:
@@ -2539,6 +2681,7 @@ class CrawlerManagementScreen(Screen[None]):
                                             self.db_manager, file_path,
                                             delete_file=True, operation=OP_BATCH_MERGE,
                                             reason="合并模式清理源文件",
+                                            batch_id=cleanup_op_id,
                                         )
                                         logger.info(f"合并模式：文件已移至回收站 {file_path}")
                                     except Exception as e:
@@ -2553,6 +2696,9 @@ class CrawlerManagementScreen(Screen[None]):
                                 total_deleted += 1
                             except Exception as e:
                                 logger.error(f"合并模式：删除书籍失败 {book.get('novel_title', '')} - {e}")
+
+                        if cleanup_op_id:
+                            cleanup_log.success(cleanup_op_id, success_count=total_deleted)
 
                         # 计算结果消息
                         skip_info = ""
@@ -2642,6 +2788,11 @@ class CrawlerManagementScreen(Screen[None]):
                 "error"
             )
 
+    def _get_operation_log(self) -> OperationLog:
+        """P4.11：合并批次日志的统一入口；验证可注入 ``_operation_log``。"""
+        injected = getattr(self, "_operation_log", None)
+        return injected or OperationLog.get_instance()
+
     def _perform_actual_merge(self, selected_items: List[Dict[str, Any]], new_title: str) -> bool:
         """
         执行实际的合并操作
@@ -2653,6 +2804,8 @@ class CrawlerManagementScreen(Screen[None]):
         Returns:
             bool: 合并是否成功
         """
+        op_id: Optional[str] = None
+        log: Optional[OperationLog] = None
         try:
             if not selected_items or len(selected_items) < 2:
                 logger.error("合并失败：至少需要选择2条记录")
@@ -2682,6 +2835,10 @@ class CrawlerManagementScreen(Screen[None]):
             if not file_paths:
                 logger.error("合并失败：没有找到可合并的文件")
                 return False
+
+            site_id = self.novel_site.get('id')
+            if not isinstance(site_id, int):
+                site_id = 0  # 默认值
             
             if skipped > 0:
                 logger.warning(f"合并时已跳过 {skipped} 个无效/缺失的文件记录")
@@ -2694,6 +2851,24 @@ class CrawlerManagementScreen(Screen[None]):
             first_file_dir = os.path.dirname(file_paths[0])
             merged_filename = f"{new_title}_{timestamp}.txt"
             merged_file_path = os.path.join(first_file_dir, merged_filename)
+
+            # P4.11：合并是整批操作，先建统一批次，并在任何写入前快照两张溯源表。
+            # crawled_novel_ids 用 site_id 作用域，覆盖 add_crawl_history 的 merged_ 记账
+            # 与 register_merged_sources 的 UPSERT；merged_book_sources 用产物路径作用域。
+            log = self._get_operation_log()
+            op_id = log.begin(
+                "crawler_merge", target_count=len(file_paths),
+                note=f"爬取合并为 {new_title}",
+            )
+            self._last_merge_operation_id = op_id
+            try:
+                log.snapshot_rows(op_id, "crawled_novel_ids", "site_id", [site_id])
+                log.snapshot_rows(op_id, "merged_book_sources", "merged_file_path",
+                                  [merged_file_path])
+            except Exception as snap_err:
+                logger.error(f"合并溯源快照失败: {snap_err}")
+                log.fail(op_id, fail_count=1, error=f"溯源快照失败: {snap_err}")
+                return False
             
             # 合并文件内容：先累积有效内容（空源文件跳过正文，但仍会生成新合并文件）
             merged_parts: List[str] = []
@@ -2726,9 +2901,6 @@ class CrawlerManagementScreen(Screen[None]):
                 merged_file.write(merged_text)
             
             # 保存合并记录到数据库
-            site_id = self.novel_site.get('id')
-            if not isinstance(site_id, int):
-                site_id = 0  # 默认值
             
             self.db_manager.add_crawl_history(
                 site_id=site_id,
@@ -2786,18 +2958,25 @@ class CrawlerManagementScreen(Screen[None]):
                 logger.error(f"登记合并溯源失败 [{new_title}]: {e}")
 
             # 清理所有源文件（含空文件）及其数据库记录
-            self._delete_merge_sources(file_paths, record_ids)
+            self._delete_merge_sources(file_paths, record_ids, batch_id=op_id)
 
             # 记录合并操作日志
             logger.info(f"合并成功：{len(selected_items)}个文件合并为 {new_title}")
+            log.success(op_id, success_count=len(file_paths))
             self._update_status(f"{get_global_i18n().t('crawler.merge_success')}：{get_global_i18n().t('crawler.merge_counts_to_name', counts=len(selected_items), name=new_title)}", "information")
             return True
             
         except Exception as e:
             logger.error(f"合并操作异常: {e}")
+            if op_id and log is not None:
+                try:
+                    log.fail(op_id, fail_count=1, error=str(e))
+                except Exception as log_err:
+                    logger.warning(f"记录合并失败状态失败: {log_err}")
             return False
     
-    def _delete_merge_sources(self, file_paths: List[str], record_ids: List[Any]) -> None:
+    def _delete_merge_sources(self, file_paths: List[str], record_ids: List[Any],
+                              batch_id: Optional[str] = None) -> None:
         """合并完成后清理源文件与对应数据库记录
 
         将源文件移到系统回收站，并删除书架书籍记录与爬取历史记录（多策略路径匹配
@@ -2833,7 +3012,7 @@ class CrawlerManagementScreen(Screen[None]):
                 # 不再break，删除所有匹配记录
                 if matched_books:
                     for matched_path in matched_books:
-                        if self.db_manager.delete_book(matched_path, cleanup_associated=True):
+                        if self.db_manager.delete_book(matched_path, cleanup_associated=True, batch_id=batch_id):
                             book_deleted_count += 1
                         else:
                             deletion_failures.append({"type": "book", "path": matched_path, "title": file_path})
@@ -2841,7 +3020,7 @@ class CrawlerManagementScreen(Screen[None]):
                     logger.info(f"✓ 删除书架书籍及关联数据: {book_deleted_count}条记录 (源文件: {os.path.basename(file_path)})")
                 else:
                     # 精确匹配未命中，尝试直接按原始路径删除
-                    if self.db_manager.delete_book(file_path, cleanup_associated=True):
+                    if self.db_manager.delete_book(file_path, cleanup_associated=True, batch_id=batch_id):
                         book_deleted_count = 1
                         logger.info(f"✓ 直接按路径删除书籍数据: {os.path.basename(file_path)}")
                     else:
@@ -2856,6 +3035,7 @@ class CrawlerManagementScreen(Screen[None]):
                     recycle_book(
                         self.db_manager, file_path, delete_file=True,
                         operation="delete", reason="爬取记录删除（无书库记录）",
+                        batch_id=batch_id,
                     )
                     logger.info(f"✓ 源文件已移至回收站: {file_path}")
 
@@ -2884,7 +3064,7 @@ class CrawlerManagementScreen(Screen[None]):
                 for book in all_books_after:
                     if hasattr(book, 'path') and _paths_match(book.path, source_path):
                         logger.warning(f"⚠ 发现合并后残留书籍记录，执行补救删除: {book.title} ({book.path})")
-                        self.db_manager.delete_book(book.path, cleanup_associated=True)
+                        self.db_manager.delete_book(book.path, cleanup_associated=True, batch_id=batch_id)
                         orphaned_found = True
             if orphaned_found:
                 logger.info("✓ 合并残留记录清理完成")
@@ -3095,7 +3275,7 @@ class CrawlerManagementScreen(Screen[None]):
                 return
             
             # 计算当前页的起始索引
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             row_index = table.cursor_row
             
             # 检查是否超出范围
@@ -3132,7 +3312,7 @@ class CrawlerManagementScreen(Screen[None]):
                 self._update_status(get_global_i18n().t('common.no_row_selected'), "warning")
                 return
 
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             row_index = table.cursor_row
             if start_index + row_index >= len(self.crawler_history):
                 return
@@ -3152,7 +3332,7 @@ class CrawlerManagementScreen(Screen[None]):
                 self._update_status(get_global_i18n().t('common.no_row_selected'), "warning")
                 return
 
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             row_index = table.cursor_row
             if start_index + row_index >= len(self.crawler_history):
                 return
@@ -3269,99 +3449,97 @@ class CrawlerManagementScreen(Screen[None]):
         )
 
     def _toggle_serial_mode(self, row_key: str) -> None:
-        """切换连载模式"""
+        """P3.17：单行切换连载状态，DB 写入与缓存失效走公共出口。"""
         try:
-            # 查找对应的历史记录
-            history_item = None
-            for item in self.crawler_history:
-                if str(item.get("id")) == row_key:
-                    history_item = item
-                    break
-            
-            if not history_item:
+            history_item = next(
+                (item for item in self.crawler_history
+                 if str(item.get("id")) == str(row_key)),
+                None,
+            )
+            if history_item is None:
                 logger.debug(f"无法找到对应的历史记录: {row_key}")
                 return
-            
-            # 切换连载模式
-            new_serial_mode = not history_item.get("serial_mode", 0)
-            new_book_type = "连载" if new_serial_mode else "短篇"
-            
-            # 更新数据库
-            success = self.db_manager.update_crawl_history_full(
-                history_id=int(row_key),
-                book_type=new_book_type,
-                serial_mode=1 if new_serial_mode else 0,
-                last_update_time=datetime.now().isoformat()
+
+            enabled = not bool(history_item.get("serial_mode", 0))
+            now = datetime.now().isoformat()
+            if not self.db_manager.set_crawl_serial_mode(int(row_key), enabled, now=now):
+                self._update_status(
+                    get_global_i18n().t('crawler.toggle_serial_failed'), "error"
+                )
+                return
+
+            history_item.update(serial_mode_update_fields(enabled, now=now))
+            self.invalidate_history_cache()
+            self._update_history_table()
+            key = (
+                'crawler.toggle_serial_to_serial' if enabled
+                else 'crawler.toggle_serial_to_short'
             )
-            
-            if success:
-                # 更新内存中的数据
-                history_item["serial_mode"] = new_serial_mode
-                history_item["book_type"] = new_book_type
-                history_item["last_update_time"] = datetime.now().isoformat()
-                
-                # 刷新表格显示
-                self._update_history_table()
-                
-                # 显示提示
-                if new_serial_mode:
-                    self._update_status(get_global_i18n().t('crawler.toggle_serial_to_serial'), "success")
-                else:
-                    self._update_status(get_global_i18n().t('crawler.toggle_serial_to_short'), "success")
-            else:
-                self._update_status(get_global_i18n().t('crawler.toggle_serial_failed'), "error")
-                
+            self._update_status(get_global_i18n().t(key), "success")
         except Exception as e:
             logger.error(f"切换连载模式失败: {e}")
             self._update_status(f"切换失败: {e}", "error")
-    
-    def _set_selected_as_serial(self) -> None:
-        """批量将选中的记录设为连载模式"""
+
+    def _set_selected_serial_mode(self, enabled: bool) -> None:
+        """P3.17：批量覆盖选中记录的连载状态，两个按钮共用同一入口。"""
         try:
-            if not self.selected_history:
-                self._update_status("请先选择要修改的记录", "warning")
+            selected = {str(rid) for rid in self.selected_history}
+            if not selected:
+                self._update_status(
+                    get_global_i18n().t('crawler.mark_crawled_no_selection'), "warning"
+                )
                 return
-            
+
+            now = datetime.now().isoformat()
             success_count = 0
             fail_count = 0
-            
-            for record_id in self.selected_history:
-                # 更新数据库
-                success = self.db_manager.update_crawl_history_full(
-                    history_id=int(record_id),
-                    book_type="连载",
-                    serial_mode=1,
-                    last_update_time=datetime.now().isoformat()
-                )
-                
-                if success:
-                    # 更新内存中的数据
-                    for item in self.crawler_history:
-                        if str(item.get("id")) == record_id:
-                            item["serial_mode"] = 1
-                            item["book_type"] = "连载"
-                            item["last_update_time"] = datetime.now().isoformat()
-                            break
+            for record_id in sorted(selected):
+                try:
+                    ok = self.db_manager.set_crawl_serial_mode(
+                        int(record_id), enabled, now=now
+                    )
+                except Exception as exc:
+                    logger.error(f"批量覆盖连载状态失败 [{record_id}]: {exc}")
+                    ok = False
+                if ok:
                     success_count += 1
                 else:
                     fail_count += 1
-            
-            # 刷新表格显示
-            self._update_history_table()
-            
-            # 清空选择
+
+            fields = serial_mode_update_fields(enabled, now=now)
+            for item in self.crawler_history:
+                if str(item.get("id")) in selected:
+                    item.update(fields)
+
             self.selected_history.clear()
-            
-            # 显示结果
+            self.invalidate_history_cache()
+            self._update_history_table()
+
             if fail_count == 0:
-                self._update_status(get_global_i18n().t('crawler.set_serial_batch_success', count=success_count), "success")
+                self._update_status(
+                    get_global_i18n().t('crawler.serial_batch_done', count=success_count),
+                    "success",
+                )
             else:
-                self._update_status(get_global_i18n().t('crawler.set_serial_batch_partial', success=success_count, fail=fail_count), "warning")
-                
+                self._update_status(
+                    get_global_i18n().t(
+                        'crawler.set_serial_batch_partial',
+                        success=success_count, fail=fail_count,
+                    ),
+                    "warning",
+                )
         except Exception as e:
             logger.error(f"批量设置连载模式失败: {e}")
             self._update_status(f"操作失败: {e}", "error")
-    
+
+    def _set_selected_as_serial(self) -> None:
+        """兼容旧入口：批量设为连载。"""
+        self._set_selected_serial_mode(True)
+
+    def _unset_selected_as_serial(self) -> None:
+        """P3.17：批量切回短篇。"""
+        self._set_selected_serial_mode(False)
+
     def _batch_crawl_latest(self) -> None:
         """批量爬取选中书籍的最新章节"""
         try:
@@ -3630,7 +3808,7 @@ class CrawlerManagementScreen(Screen[None]):
         table = self.query_one("#crawl-history-table", DataTable)
         current_row_index = getattr(table, 'cursor_row', None)
         if current_row_index is not None and 0 <= current_row_index < len(table.rows):
-            start_index = (self.current_page - 1) * self.items_per_page
+            start_index = self._page_start_index
             item_index = start_index + current_row_index
             if 0 <= item_index < len(self.crawler_history):
                 history_item = self.crawler_history[item_index]
@@ -3649,7 +3827,7 @@ class CrawlerManagementScreen(Screen[None]):
         if row is None or not (0 <= row < len(table.rows)):
             self._update_status(get_global_i18n().t('common.find_similar_no_row'), "warning")
             return
-        start_index = (self.current_page - 1) * self.items_per_page
+        start_index = self._page_start_index
         idx = start_index + row
         if not (0 <= idx < len(self.crawler_history)):
             return
@@ -3695,7 +3873,7 @@ class CrawlerManagementScreen(Screen[None]):
         """跳转到第一页"""
         if self.current_page != 1:
             self.current_page = 1
-            self._update_history_table()
+            self._load_crawl_history(from_paging=True)
     
     def _go_to_prev_page(self) -> bool:
         """跳转到上一页；返回是否成功翻页（已是第一页则False）。"""
@@ -3703,39 +3881,39 @@ class CrawlerManagementScreen(Screen[None]):
         if self.current_page > 1:
             self.current_page -= 1
             self._pending_page_cursor = "last"
-            self._update_history_table()
+            self._load_crawl_history(from_paging=True)
             return True
         return False
 
     def _go_to_next_page(self) -> bool:
         """跳转到下一页；返回是否成功翻页（已是最后一页则False）。"""
         self._pending_page_cursor = None
-        total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+        total_pages = self._history_total_pages
         if self.current_page < total_pages:
             self.current_page += 1
             self._pending_page_cursor = "first"
-            self._update_history_table()
+            self._load_crawl_history(from_paging=True)
             return True
         return False
     
     def _go_to_last_page(self) -> None:
         """跳转到最后一页"""
-        total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+        total_pages = self._history_total_pages
         if self.current_page != total_pages:
             self.current_page = total_pages
-            self._update_history_table()
+            self._load_crawl_history(from_paging=True)
     
     def _show_jump_dialog(self) -> None:
         """显示跳转页码对话框"""
         def handle_jump_result(result: Optional[str]) -> None:
             if result and result.strip():
                 try:
-                    total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+                    total_pages = self._history_total_pages
                     page_num = int(result.strip())
                     if 1 <= page_num <= total_pages:
                         if page_num != self.current_page:
                             self.current_page = page_num
-                            self._update_history_table()
+                            self._load_crawl_history(from_paging=True)
                     else:
                         self._update_status(get_global_i18n().t('crawler.page_out_of_range', total_pages=total_pages), "error")
                 except ValueError:
@@ -4206,35 +4384,25 @@ class CrawlerManagementScreen(Screen[None]):
                     'message': get_global_i18n().t('crawler.need_proxy')
                 }
             
-            # 构建代理URL
-            proxy_type = enabled_proxy.get('type', 'HTTP').lower()
+            # P3.11：代理 URL 统一由公共纯函数构造；网络探测不再在 UI 线程执行，
+            # 改由 CrawlerManager 的后台 worker 在开爬前调用公共 check_proxy。
             host = enabled_proxy.get('host', '')
             port = enabled_proxy.get('port', '')
-            username = enabled_proxy.get('username', '')
-            password = enabled_proxy.get('password', '')
-            
-            if not host or not port:
+            if not enabled_proxy.get('proxy_url') and (not host or not port):
                 return {
                     'can_proceed': False,
                     'proxy_config': None,
                     'message': get_global_i18n().t('crawler.proxy_error')
                 }
-            
-            # 构建代理URL
-            if username and password:
-                proxy_url = f"{proxy_type}://{username}:{password}@{host}:{port}"
-            else:
-                proxy_url = f"{proxy_type}://{host}:{port}"
-            
-            # 测试代理连接
-            proxy_test_result = self._test_proxy_connection(proxy_url)
-            if not proxy_test_result:
+
+            proxy_url = build_proxy_url(enabled_proxy)
+            if not proxy_url:
                 return {
                     'can_proceed': False,
                     'proxy_config': None,
-                    'message': get_global_i18n().t("crawler.proxy_error_url", proxy_url=proxy_url)
+                    'message': get_global_i18n().t('crawler.proxy_error')
                 }
-            
+
             return {
                 'can_proceed': True,
                 'proxy_config': {
@@ -4253,201 +4421,6 @@ class CrawlerManagementScreen(Screen[None]):
                 'message': f'{get_global_i18n().t("crawler.check_proxy_failed")}: {str(e)}'
             }
 
-    def _test_proxy_connection(self, proxy_url: str) -> bool:
-        """
-        测试代理连接是否可用
-        
-        Args:
-            proxy_url: 代理URL
-            
-        Returns:
-            bool: 代理是否可用
-        """
-        import requests
-        import time
-        
-        try:
-            # 设置代理
-            proxies = {
-                'http': proxy_url,
-                'https': proxy_url
-            }
-            
-            # 测试连接 - 先使用简单的网站测试代理连通性
-            test_urls = [
-                "http://httpbin.org/ip",  # 测试代理IP
-                "https://www.baidu.com",  # 备用测试站点
-                "https://www.renqixiaoshuo.net"  # 目标网站
-            ]
-            
-            # 设置超时时间 - 增加到30秒
-            timeout = 30
-            connect_timeout = 15  # 连接超时
-            read_timeout = 15     # 读取超时
-            
-            for test_url in test_urls:
-                try:
-                    start_time = time.time()
-                    response = requests.get(
-                        test_url, 
-                        proxies=proxies, 
-                        timeout=(connect_timeout, read_timeout),
-                        stream=True,  # 使用流式下载，避免大文件下载卡住
-                        headers={
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                            'Connection': 'keep-alive'
-                        }
-                    )
-                    
-                    # 只读取前1KB内容来验证连接
-                    content = response.raw.read(1024)
-                    end_time = time.time()
-                    
-                    if response.status_code == 200:
-                        logger.info(f"{get_global_i18n().t('crawler.test_success')}: {proxy_url} ({get_global_i18n().t('crawler.response_time')}: {end_time - start_time:.2f}s)")
-                        return True
-                    else:
-                        logger.warning(f"测试站点 {test_url} 返回状态码: {response.status_code}")
-                        # 继续尝试下一个URL
-                        
-                except requests.exceptions.ConnectTimeout:
-                    logger.warning(f"代理连接超时 (连接超时 {connect_timeout}s): {proxy_url}")
-                    continue  # 尝试下一个URL
-                except requests.exceptions.ReadTimeout:
-                    logger.warning(f"代理读取超时 (读取超时 {read_timeout}s): {proxy_url}")
-                    continue  # 尝试下一个URL
-                except requests.exceptions.ConnectionError as e:
-                    logger.warning(f"代理连接错误: {proxy_url}, 错误: {e}")
-                    continue  # 尝试下一个URL
-                except Exception as e:
-                    logger.warning(f"代理测试异常 (URL: {test_url}): {e}")
-                    continue  # 尝试下一个URL
-            
-            # 所有URL都失败
-            logger.error(f"代理测试失败: 所有测试URL都无法连接")
-            return False
-                
-        except Exception as e:
-            logger.error(f"代理测试异常: {e}")
-            return False
-
-    async def _actual_crawl_multiple(self, novel_ids: List[str], proxy_config: Dict[str, Any]) -> None:
-        """实际爬取多个小说（异步执行）"""
-        import asyncio
-        import time
-        
-        # 开始爬取 - 使用app.call_later来安全地更新UI
-        self.app.call_later(self._update_status, get_global_i18n().t("crawler.start_to_crawler_books", counts=len(novel_ids)))
-        
-        try:
-            # 获取解析器名称（统一取下拉框当前选择，与首次爬取保持一致）
-            parser_name = self._resolve_parser_name()
-            if not parser_name:
-                self.app.call_later(self._update_status, get_global_i18n().t("crawler.no_parser"), "error")
-                return
-            
-            # 导入解析器
-            from src.spiders import create_parser
-            
-            # 创建解析器实例，传递数据库中的网站名称作为作者信息和网站URL
-            parser = create_parser(parser_name, proxy_config, self.novel_site.get('name'), self.novel_site.get('url'), site=self.novel_site)
-            
-            if not parser:
-                self.app.call_later(self._update_status, f"{get_global_i18n().t('crawler.parser_not_found')}: {parser_name}", "error")
-                return
-            
-            # 爬取每个小说
-            success_count = 0
-            failed_count = 0
-            
-            for i, novel_id in enumerate(novel_ids):
-                if not self.is_crawling:
-                    self.app.call_later(self._update_status, get_global_i18n().t('common.crawl_stopped'))
-                    break
-                
-                # 更新当前爬取状态
-                self.current_crawling_id = novel_id
-                self.app.call_later(self._update_status, f"{get_global_i18n().t('crawler.crawling')} ({i+1}/{len(novel_ids)}): {novel_id}")
-                
-                try:
-                    # 执行爬取
-                    result = await self._async_parse_novel_detail(parser, novel_id)
-                    
-                    if result['success']:
-                        success_count += 1
-                        
-                        # 保存到数据库
-                        site_id = self.novel_site.get('id')
-                        if site_id:
-                            self.db_manager.add_crawl_history(
-                                site_id=site_id,
-                                novel_id=novel_id,
-                                novel_title=result['title'],
-                                status="success",
-                                file_path=result['file_path'],
-                                error_message=""
-                            )
-                        
-                        self.app.call_later(self._update_status, f"{get_global_i18n().t('crawler.crawl_success')}: {novel_id}")
-                        # 爬取成功后清理输入框中的ID
-                        self.app.call_later(self._remove_id_from_input, novel_id)
-                    else:
-                        failed_count += 1
-                        
-                        # 保存失败记录到数据库
-                        site_id = self.novel_site.get('id')
-                        if site_id:
-                            self.db_manager.add_crawl_history(
-                                site_id=site_id,
-                                novel_id=novel_id,
-                                novel_title=novel_id,
-                                status="failed",
-                                file_path="",
-                                error_message=result.get('error_message', get_global_i18n().t('crawler.unknown_error'))
-                            )
-                        
-                        self.app.call_later(self._update_status, f"{get_global_i18n().t('crawler.crawl_failed')}: {novel_id} - {result.get('error_message', get_global_i18n().t('crawler.unknown_error'))}", "error")
-                
-                except Exception as e:
-                    failed_count += 1
-                    logger.error(f"爬取小说 {novel_id} 时发生异常: {e}")
-                    
-                    # 保存异常记录到数据库
-                    site_id = self.novel_site.get('id')
-                    if site_id:
-                        self.db_manager.add_crawl_history(
-                            site_id=site_id,
-                            novel_id=novel_id,
-                            novel_title=novel_id,
-                            status="failed",
-                            file_path="",
-                            error_message=str(e)
-                        )
-                    
-                    self.app.call_later(self._update_status, f"{get_global_i18n().t('crawler.crawl_exception')}: {novel_id} - {str(e)}", "error")
-                
-                # 短暂延迟，避免过于频繁的请求
-                await asyncio.sleep(1)
-            
-            # 更新最终状态
-            if self.is_crawling:
-                self.app.call_later(self._update_status, f"{get_global_i18n().t('crawler.crawl_completed')}: {success_count} {get_global_i18n().t('common.success')}, {failed_count} {get_global_i18n().t('common.failed')}")
-                
-                # 刷新历史记录
-                self.app.call_later(self._load_crawl_history)
-            
-        except Exception as e:
-            logger.error(f"批量爬取过程中发生异常: {e}")
-            self.app.call_later(self._update_status, f"{get_global_i18n().t('crawler.batch_crawl_exception')}: {str(e)}", "error")
-        
-        finally:
-            # 重置爬取状态
-            self.is_crawling = False
-            self.current_crawling_id = None
-            self.app.call_later(self._update_crawl_button_state)
-            self.app.call_later(self._hide_loading_animation)
     
     def _remove_id_from_input(self, novel_id: str) -> None:
         """从输入框中移除指定的ID"""
@@ -4474,6 +4447,45 @@ class CrawlerManagementScreen(Screen[None]):
         except Exception as e:
             logger.debug(f"从输入框中移除ID失败: {e}")
     
+    def _current_crawl_job_id(self) -> Optional[str]:
+        """当前爬取任务对应的 TaskService job id（P3.9 暂停/恢复共用）。"""
+        task_id = getattr(self, "current_task_id", None)
+        if not task_id:
+            return None
+        try:
+            return self.crawler_manager.crawl_bridge.job_id(task_id)
+        except Exception as e:
+            logger.debug(f"获取爬取任务 job id 失败: {e}")
+            return None
+
+    def _change_crawl_pause_state(self, paused: bool) -> None:
+        """暂停/恢复当前爬取任务的公共入口；两个按钮只传目标状态。"""
+        from src.core.task_service import TaskStatus
+
+        job_id = self._current_crawl_job_id()
+        if not job_id:
+            self.notify("当前没有可暂停/恢复的爬取任务", severity="warning")
+            return
+        service = self.crawler_manager.task_service
+        job = service.pause(job_id) if paused else service.resume(job_id)
+        if job is None:
+            self.notify("爬取任务已不存在", severity="warning")
+            return
+        expected = TaskStatus.PAUSED if paused else TaskStatus.RUNNING
+        label = get_global_i18n().t('common.pause' if paused else 'common.resume')
+        if job.status == expected:
+            self.notify(f"{label}：{job.status.value}", severity="information")
+        else:
+            self.notify(f"{label}未生效，当前状态 {job.status.value}", severity="warning")
+
+    def _pause_current_crawl(self) -> None:
+        """工具栏「暂停」按钮入口。"""
+        self._change_crawl_pause_state(True)
+
+    def _resume_current_crawl(self) -> None:
+        """工具栏「恢复」按钮入口。"""
+        self._change_crawl_pause_state(False)
+
     def _update_crawl_button_state(self) -> None:
         """更新爬取按钮状态（合并为可切换按钮）"""
         try:
@@ -4599,210 +4611,8 @@ class CrawlerManagementScreen(Screen[None]):
         except Exception as e:
             logger.error(f"重置爬取状态失败: {e}")
     
-    def _sync_ui_state_with_crawler(self) -> None:
-        """同步UI状态与爬取器状态"""
-        try:
-            from src.core.crawler_manager import CrawlStatus
-            
-            # 检查当前是否有正在运行的任务
-            if self.current_task_id:
-                task = self.crawler_manager.get_task_by_id(self.current_task_id)
-                if task and task.status != CrawlStatus.COMPLETED and task.status != CrawlStatus.FAILED:
-                    # 任务仍在运行，同步状态
-                    self.is_crawling = True
-                    self.current_crawling_id = task.current_novel_id
-                else:
-                    # 任务已完成或失败，重置状态
-                    self._reset_crawl_state()
-            else:
-                # 没有任务，确保状态正确
-                self._reset_crawl_state()
-            
-            # 更新UI
-            self._update_crawl_button_state()
-            
-        except Exception as e:
-            logger.error(f"同步UI状态失败: {e}")
-            # 如果同步失败，保守地重置状态
-            self._reset_crawl_state()
-            self.set_timer(0.1, self._reset_crawl_state)
-            return
-
-            self.is_crawling = False
-            self._update_crawl_button_state()
-            self._hide_loading_animation()
-            
-            # 自动继续爬取剩余ID（如果输入框中还有）
-            try:
-                novel_id_input = self.query_one("#novel-id-input", Input)
-                raw = (novel_id_input.value or "").strip()
-                remaining_ids = [i.strip() for i in raw.split(",") if i.strip()]
-                if remaining_ids and not self.is_crawling:
-                    # 在UI刷新后触发下一轮爬取
-                    self.call_after_refresh(self._start_crawl)
-            except Exception as e:
-                logger.debug(f"重置爬取状态失败: {e}")
-                # 延迟重试
-                self.set_timer(0.1, self._reset_crawl_state)
     
-    async def _async_parse_novel_detail(self, parser, novel_id: str) -> Dict[str, Any]:
-        """异步解析小说详情
-        
-        Args:
-            parser: 解析器实例
-            novel_id: 小说ID
-            
-        Returns:
-            Dict[str, Any]: 解析结果
-        """
-        import asyncio
-        import aiohttp
-        
-        try:
-            # 使用异步方式执行网络请求
-            await asyncio.sleep(0.5)  # 添加小延迟避免同时请求过多
-            
-            # 异步获取小说内容
-            novel_url = parser.get_novel_url(novel_id)
-            
-            # 准备代理配置
-            proxies = None
-            if parser.proxy_config.get('enabled', False):
-                proxy_url = parser.proxy_config.get('proxy_url', '')
-                if proxy_url:
-                    proxies = proxy_url
-            
-            # 使用aiohttp进行异步请求
-            async with aiohttp.ClientSession(headers=parser.session.headers) as session:
-                try:
-                    # 设置超时时间
-                    timeout = aiohttp.ClientTimeout(total=60, connect=15)
-                    
-                    # 发送异步请求
-                    async with session.get(novel_url, proxy=proxies, timeout=timeout) as response:
-                        if response.status == 200:
-                            # 读取内容，处理编码问题
-                            try:
-                                # 先尝试使用UTF-8解码
-                                content = await response.text()
-                            except UnicodeDecodeError:
-                                # 如果UTF-8失败，尝试使用其他编码
-                                raw_content = await response.read()
-                                # 尝试多种编码
-                                encodings = ['utf-8', 'gbk', 'gb2312', 'big5', 'latin1']
-                                content = None
-                                for encoding in encodings:
-                                    try:
-                                        content = raw_content.decode(encoding)
-                                        logger.debug(f"使用 {encoding} 编码成功解码内容")
-                                        break
-                                    except UnicodeDecodeError:
-                                        continue
-                                if content is None:
-                                    logger.warning("无法解码内容，使用latin1作为最后手段")
-                                    content = raw_content.decode('latin1', errors='ignore')
-                            
-                            # 检测并处理高级反爬虫机制
-                            if parser._detect_advanced_anti_bot(content):
-                                logger.warning(f"检测到高级反爬虫机制，回退到同步方法: {novel_url}")
-                                # 如果检测到高级反爬虫，回退到同步方法
-                                content = parser._get_url_content(novel_url)
-                                if not content:
-                                    return {
-                                        'success': False,
-                                        'error_message': f"无法获取小说页面: {novel_url}"
-                                    }
-                        else:
-                            logger.warning(f"HTTP {response.status} 获取失败，回退到同步方法: {novel_url}")
-                            # 如果异步请求失败，回退到同步方法
-                            content = parser._get_url_content(novel_url)
-                            if not content:
-                                return {
-                                    'success': False,
-                                    'error_message': f"无法获取小说页面: {novel_url}"
-                                }
-                except Exception as async_error:
-                    logger.warning(f"异步请求失败，回退到同步方法: {async_error}")
-                    # 如果异步请求失败，回退到同步方法
-                    content = parser._get_url_content(novel_url)
-                    if not content:
-                        return {
-                            'success': False,
-                            'error_message': f"无法获取小说页面: {novel_url}"
-                        }
-            
-            # 自动检测书籍类型
-            book_type = parser._detect_book_type(content)
-            
-            # 提取标题
-            title = parser._extract_with_regex(content, parser.title_reg)
-            if not title:
-                return {
-                    'success': False,
-                    'error_message': "无法提取小说标题"
-                }
-            
-            # 根据书籍类型选择处理方式
-            if book_type == "多章节":
-                novel_content = parser._parse_multichapter_novel(content, novel_url, title)
-            elif book_type == "内容页内分页":
-                novel_content = parser._parse_content_pagination_novel(content, novel_url, title)
-            else:
-                novel_content = parser._parse_single_chapter_novel(content, novel_url, title)
-            
-            # 获取存储文件夹
-            storage_folder = self.novel_site.get('storage_folder', 'novels')
-            # 展开路径中的 ~ 符号
-            storage_folder = os.path.expanduser(storage_folder)
-            
-            # 保存小说到文件
-            file_path = parser.save_to_file(novel_content, storage_folder)
-
-            if file_path == 'already_exists':
-                return {
-                    'success': False,
-                    'error_message': 'File exists'
-                }
-            
-            return {
-                'success': True,
-                'title': novel_content.get('title', novel_id),
-                'file_path': file_path
-            }
-            
-        except Exception as e:
-            logger.error(f"异步解析小说详情失败: {e}")
-            return {
-                'success': False,
-                'error_message': str(e)
-            }
     
-    def _detect_advanced_anti_bot(self, content: str) -> bool:
-        """
-        检测是否存在高级反爬虫机制（如 Cloudflare Turnstile）
-        
-        Args:
-            content: 页面内容
-            
-        Returns:
-            是否存在高级反爬虫机制
-        """
-        try:
-            import re
-            turnstile_patterns = [
-                r'challenges\.cloudflare\.com',
-                r'cf-turnstile',
-                r'data-sitekey',
-                r'turnstile\.cloudflare\.com'
-            ]
-            
-            for pattern in turnstile_patterns:
-                if re.search(pattern, content, re.IGNORECASE):
-                    return True
-            
-            return False
-        except Exception:
-            return False
     
     
     
@@ -4879,70 +4689,6 @@ class CrawlerManagementScreen(Screen[None]):
         except Exception as e:
             self._update_status(f"{get_global_i18n().t('common.open_file_failed')}: {str(e)}", "error")
 
-    def _delete_file_only(self, history_item: Dict[str, Any]) -> None:
-        """只删除文件，不删除数据库记录（同时删除书架中的对应书籍）"""
-        try:
-            file_path = history_item.get('file_path')
-            if not file_path:
-                self._update_status(get_global_i18n().t('crawler.no_file_path'))
-                return
-                
-            import os
-            if not os.path.exists(file_path):
-                self._update_status(get_global_i18n().t('common.file_not_exist'))
-                return
-                
-            # 确认删除
-            from src.ui.dialogs.confirm_dialog import ConfirmDialog
-            def handle_delete_confirmation(confirmed: bool | None) -> None:
-                if confirmed:
-                    try:
-                        # 文件与书籍记录统一由 DatabaseManager.delete_book 的回收站
-                        # 钩子一并移入应用回收站，避免文件落到系统回收站后无法恢复
-                        # 同时删除书架中的对应书籍（含文件与全部关联数据）
-                        try:
-                            # 直接使用文件路径删除书架中的书籍
-                            if self.db_manager.delete_book(file_path):
-                                # 发送全局刷新书架消息，确保书架屏幕能够接收
-                                try:
-                                    from src.ui.messages import RefreshBookshelfMessage
-                                    self.app.post_message(RefreshBookshelfMessage())
-                                    logger.info("已发送书架刷新消息，书籍已从书架删除")
-                                    self._update_status(f"{get_global_i18n().t('crawler.file_deleted')}，{get_global_i18n().t('crawler.book_deleted')}")
-                                except Exception as msg_error:
-                                    logger.debug(f"发送刷新书架消息失败: {msg_error}")
-                                    self._update_status(f"{get_global_i18n().t('crawler.file_deleted')}，{get_global_i18n().t('crawler.refresh_failed')}")
-                            else:
-                                # 如果删除失败，检查书籍是否存在于书架中
-                                books = self.db_manager.get_all_books()
-                                book_exists = any(book.path == file_path for book in books)
-                                if book_exists:
-                                    self._update_status(f"{get_global_i18n().t('crawler.file_deleted')}，{get_global_i18n().t('crawler.delete_failed')}")
-                                else:
-                                    self._update_status(get_global_i18n().t('crawler.file_deleted'))
-                        except Exception as shelf_error:
-                            logger.error(f"删除书架书籍失败: {shelf_error}")
-                            self._update_status(f"{get_global_i18n().t('crawler.file_deleted')}，{get_global_i18n().t('crawler.delete_error')}")
-                        
-                        # 刷新历史记录
-                        self._load_crawl_history()
-                    except Exception as e:
-                        self._update_status(f"{get_global_i18n().t('common.delete_file_failed')}: {str(e)}", "error")
-                elif confirmed is False:
-                    self._update_status(get_global_i18n().t('crawler.delete_cancelled'))
-            
-            # 显示确认对话框
-            self.app.push_screen(
-                ConfirmDialog(
-                    self.theme_manager,
-                    f"{get_global_i18n().t('common.confirm_delete')}（{get_global_i18n().t('crawler.delete_file_and_book')}）",
-                    f"{get_global_i18n().t('crawler.confirm_delete_message')} {get_global_i18n().t('crawler.delete_book_tip')}"
-                ),
-                handle_delete_confirmation
-            )
-            
-        except Exception as e:
-            self._update_status(f"{get_global_i18n().t('common.delete_file_failed')}: {str(e)}", "error")
 
     def _delete_record_only(self, history_item: Dict[str, Any]) -> None:
         """只删除数据库记录，不删除文件"""
@@ -5037,7 +4783,7 @@ class CrawlerManagementScreen(Screen[None]):
         table = self.query_one("#crawl-history-table", DataTable)
         
         # 动态计算总页数
-        total_pages = max(1, (len(self.crawler_history) + self.items_per_page - 1) // self.items_per_page)
+        total_pages = self._history_total_pages
         
         # 上下方向键的边界自动翻页已由 PagingDataTable 统一处理
 
@@ -5218,20 +4964,6 @@ class CrawlerManagementScreen(Screen[None]):
             logger.error(f"解析书籍文件路径失败: {e}")
             return None
 
-    def _get_focused_history_item(self) -> Optional[Dict[str, Any]]:
-        """获取当前光标所在行的历史记录项"""
-        try:
-            table = self.query_one("#crawl-history-table", DataTable)
-            current_row_index = getattr(table, 'cursor_row', None)
-            if current_row_index is None or current_row_index < 0:
-                return None
-            start_index = (self.current_page - 1) * self.items_per_page
-            item_index = start_index + current_row_index
-            if 0 <= item_index < len(self.crawler_history):
-                return self.crawler_history[item_index]
-        except Exception:
-            pass
-        return None
 
     def _edit_book(self, history_item: Dict[str, Any]) -> None:
         """编辑书籍的文本内容
@@ -6131,12 +5863,16 @@ class CrawlerManagementScreen(Screen[None]):
             self._clear_invalid_records()
         elif button_id == "auto-crawl-books-btn":
             self._start_auto_crawl()
+        elif button_id == "preview-rules-btn":
+            self._start_rule_preview()
         elif button_id == "clear-crawled-ids-btn":
             self._clear_crawled_ids()
         elif button_id == "mark-crawled-btn":
             self._mark_selected_as_crawled()
         elif button_id == "unmark-crawled-btn":
             self._unmark_selected_as_crawled()
+        elif button_id == "retry-selected-btn":
+            self._retry_selected_failed()
         elif button_id == "delete-file-btn":
             self._batch_delete_files()
         elif button_id == "delete-record-btn":
@@ -6157,6 +5893,10 @@ class CrawlerManagementScreen(Screen[None]):
             self._clear_ids()
         elif button_id == "toggle-crawl-btn":
             self._toggle_crawl()
+        elif button_id == "pause-crawl-btn":
+            self._pause_current_crawl()
+        elif button_id == "resume-crawl-btn":
+            self._resume_current_crawl()
         elif button_id == "copy-ids-btn":
             self._copy_novel_ids()
         elif button_id == "choose-books-btn":
@@ -6193,6 +5933,8 @@ class CrawlerManagementScreen(Screen[None]):
             self._compare_read_selected()
         elif button_id == "set-serial-btn":
             self._set_selected_as_serial()
+        elif button_id == "unset-serial-btn":
+            self._unset_selected_as_serial()
         elif button_id == "batch-crawl-latest-btn":
             self._batch_crawl_latest()
         elif button_id == "toggle-monitor-btn":

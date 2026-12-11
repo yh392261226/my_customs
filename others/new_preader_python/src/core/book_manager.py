@@ -4,6 +4,8 @@
 """
 
 import os
+import hashlib
+from dataclasses import dataclass, field
 import shutil
 
 import threading
@@ -22,6 +24,106 @@ from src.utils.logger import LoggerSetup
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+# P5.7：导入结果明细（每本书一条状态与原因，UI 不再只显示总数）
+@dataclass
+class ImportOutcome:
+    """一次/一批导入的明细结果。
+
+    ``reason`` 以文件路径为键，值为该书的中文状态与原因；``details_text()``
+    按导入顺序输出逐本结果，供通知与日志复用。
+    """
+
+    imported: List[str] = field(default_factory=list)
+    skipped: List[str] = field(default_factory=list)
+    replaced: List[str] = field(default_factory=list)
+    reason: Dict[str, str] = field(default_factory=dict)
+
+    def record(self, path: str, status: str, reason: str = "") -> None:
+        target = {
+            "imported": self.imported,
+            "skipped": self.skipped,
+            "replaced": self.replaced,
+        }.get(status)
+        if target is None:
+            status, target = "skipped", self.skipped
+            reason = f"未知状态 {status}；{reason}"
+        if path not in target:
+            target.append(path)
+        label = {"imported": "已导入", "skipped": "已跳过", "replaced": "已替换"}[status]
+        self.reason[path] = f"{label}：{reason}" if reason else label
+
+    @property
+    def total(self) -> int:
+        return len(self.reason)
+
+    @property
+    def succeeded(self) -> int:
+        return len(self.imported) + len(self.replaced)
+
+    def summary(self) -> str:
+        return (f"导入 {self.succeeded} 本（新增 {len(self.imported)}、"
+                f"替换 {len(self.replaced)}），跳过 {len(self.skipped)} 本")
+
+    def details_text(self, limit: Optional[int] = None) -> str:
+        lines = [f"{os.path.basename(path)} — {reason}"
+                 for path, reason in self.reason.items()]
+        if limit is not None and len(lines) > limit:
+            lines = lines[:limit] + [f"…其余 {len(lines) - limit} 本详见操作日志"]
+        return "\n".join(lines)
+
+
+# P5.6：导入去重的公共内容指纹（先大小、再前 64KB、最后全文件哈希）
+IMPORT_FINGERPRINT_BYTES = 64 * 1024
+
+
+def file_content_digest(path: str, *, prefix_bytes: Optional[int] = None) -> str:
+    """计算文件 SHA256；``prefix_bytes`` 非空时只读取前 N 字节（纯函数）。"""
+    digest = hashlib.sha256()
+    remaining = prefix_bytes
+    with open(path, "rb") as handle:
+        while True:
+            size = 8192 if remaining is None else min(8192, remaining)
+            if size <= 0:
+                break
+            chunk = handle.read(size)
+            if not chunk:
+                break
+            digest.update(chunk)
+            if remaining is not None:
+                remaining -= len(chunk)
+                if remaining <= 0:
+                    break
+    return digest.hexdigest()
+
+
+def same_file_content(src: str, target: str,
+                      *, prefix_bytes: int = IMPORT_FINGERPRINT_BYTES) -> bool:
+    """按「大小 → 前 64KB SHA256 → 全文件 SHA256」逐级判定两文件是否相同。
+
+    任一步不一致即可判定内容不同；读取异常按「不同」处理，避免误删新文件。
+    """
+    try:
+        if os.path.getsize(src) != os.path.getsize(target):
+            return False
+        if file_content_digest(src, prefix_bytes=prefix_bytes) != file_content_digest(
+            target, prefix_bytes=prefix_bytes
+        ):
+            return False
+        return file_content_digest(src) == file_content_digest(target)
+    except OSError:
+        return False
+
+
+def unique_import_path(target: str) -> str:
+    """为同名但内容不同的新文件生成不冲突的目标路径（纯函数）。"""
+    base, ext = os.path.splitext(target)
+    for index in range(1, 10000):
+        candidate = f"{base}__{index}{ext}"
+        if not os.path.exists(candidate):
+            return candidate
+    raise RuntimeError(f"无法为导入文件生成唯一路径: {target}")
+
 
 class BookManager:
     """书籍管理器类"""
@@ -51,7 +153,8 @@ class BookManager:
         
     @LoggerSetup.debug_log
     def add_book(self, file_path: str, title: Optional[str] = None, 
-                author: Optional[str] = None, index_content: bool = True) -> Optional[Book]:
+                author: Optional[str] = None, index_content: bool = True,
+                outcome: Optional[ImportOutcome] = None) -> Optional[Book]:
         """
         添加单本书籍
         
@@ -68,15 +171,19 @@ class BookManager:
         """
         try:
             # 验证文件路径
+            self._last_import_replaced = False
             if not self._validate_file_path(file_path):
                 logger.warning(f"无效的文件路径或格式: {file_path}")
+                if outcome is not None:
+                    outcome.record(file_path, "skipped", "无效路径或不支持的格式")
                 return None
 
             # 将导入的书籍整理进分层目录（书籍库/来源网站/首字母 或 书籍库/_imported/首字母）
             organized = self._organize_imported_file(file_path)
             if organized is self._SKIP_IMPORT:
-                # 同名去重：目标位置已有同名且更大（或等大）的文件，放弃导入
                 logger.info(f"跳过重复导入（_imported 已存在同名且不小于该文件的书籍）: {file_path}")
+                if outcome is not None:
+                    outcome.record(file_path, "skipped", "同名去重：目标已有相同或更大的内容")
                 return None
             if organized:
                 file_path = organized
@@ -85,18 +192,22 @@ class BookManager:
             book = self.bookshelf.add_book(file_path, title, author)
             if book:
                 logger.info(f"成功添加书籍: {book.title}")
-                
-                # 索引书籍内容到搜索数据库（批量导入阶段可跳过，由后台补建）
                 if index_content:
                     self._index_book_content(book)
-                
+                if outcome is not None:
+                    if getattr(self, "_last_import_replaced", False):
+                        outcome.record(file_path, "replaced", "同名旧文件已入回收站，由新版本覆盖")
+                    else:
+                        outcome.record(file_path, "imported", book.title)
                 return book
-            else:
-                logger.warning(f"添加书籍失败: {file_path}")
-                return None
-                
+            logger.warning(f"添加书籍失败: {file_path}")
+            if outcome is not None:
+                outcome.record(file_path, "skipped", "书架登记失败")
+            return None
         except Exception as e:
             logger.error(f"添加书籍时发生错误: {e}")
+            if outcome is not None:
+                outcome.record(file_path, "skipped", f"异常：{e}")
             return None
             
     def _organize_imported_file(self, src_path: str) -> Optional[str]:
@@ -228,11 +339,12 @@ class BookManager:
     def _resolve_import_name_conflict(self, abs_src: str, target: str) -> Tuple[bool, Optional[str]]:
         """处理导入目标位置已存在完全同名文件的冲突（主要针对 _imported 目录）。
 
-        文件名完全相同时比较文件大小，保留较大者：
+        文件名完全相同时按「大小 → 前 64KB SHA256 → 全文件 SHA256」判定：
         - 目标不存在同名文件：直接导入，返回 (True, target)。
-        - 新文件更大：删除目标位置的旧文件后仍用原路径导入，返回 (True, target)，
-          已登记书籍的路径无需变更，下次打开即为新内容。
-        - 新文件不大于旧文件（更小或等大，视为重复）：放弃导入，返回 (False, None)。
+        - 新文件更大：把旧文件移入回收站（失败回退真删）后仍用原路径导入，
+          返回 (True, target)，已登记书籍的路径无需变更。
+        - 新文件更小，或与旧文件大小/内容完全一致：视为重复，返回 (False, None)。
+        - 等大但内容不同：不丢弃任何一份，改用唯一文件名返回 (True, new_target)。
         - 大小比较或删除旧文件失败：保守起见放弃导入，返回 (False, None)。
         """
         if abs_src == os.path.abspath(target) or not os.path.exists(target):
@@ -243,12 +355,28 @@ class BookManager:
         except OSError as e:
             logger.error(f"比较同名文件大小失败，放弃导入: {abs_src} vs {target}: {e}")
             return False, None
-        if new_size <= old_size:
+        if new_size < old_size:
             logger.info(
-                f"目标位置已存在同名文件且不小于新文件，跳过导入: "
-                f"{abs_src} ({new_size}B) <= {target} ({old_size}B)"
+                f"目标位置已存在同名文件且比新文件大，跳过导入: "
+                f"{abs_src} ({new_size}B) < {target} ({old_size}B)"
             )
             return False, None
+        if new_size == old_size:
+            # 等大不能只看大小：先比前 64KB，一致再比全文件；内容相同才是重复，
+            # 内容不同必须两个都保留（改用唯一文件名导入），避免误丢书。
+            if same_file_content(abs_src, target):
+                logger.info(
+                    f"目标位置已存在同名文件且大小/内容完全一致，跳过导入: "
+                    f"{abs_src} == {target} ({new_size}B)"
+                )
+                return False, None
+            alternative = unique_import_path(target)
+            logger.info(
+                f"同名同大小但内容不同，改用唯一路径保留两份: "
+                f"{abs_src} -> {alternative} (原文件 {target} 保持不变)"
+            )
+            return True, alternative
+        # 走到这里必然 new_size > old_size，沿用原有「大文件替换小文件」流程
         try:
             from src.core.recycle_bin import get_recycle_bin
             rb = get_recycle_bin(self.bookshelf.db_manager)
@@ -280,6 +408,7 @@ class BookManager:
             f"目标位置已存在同名文件但新文件更大，覆盖旧文件: "
             f"{abs_src} ({new_size}B) -> {target} ({old_size}B)"
         )
+        self._last_import_replaced = True
         return True, target
 
     def _get_known_site_dirnames(self) -> Optional[set]:
@@ -320,6 +449,13 @@ class BookManager:
         except Exception as e:
             logger.error(f"更新关联表路径失败: {e}")
 
+    def add_books_with_outcome(self, file_paths: List[str]) -> ImportOutcome:
+        """批量导入并返回逐本明细；旧 `add_books` 复用本入口。"""
+        outcome = ImportOutcome()
+        for file_path in file_paths:
+            self.add_book(file_path, index_content=False, outcome=outcome)
+        return outcome
+
     @LoggerSetup.debug_log
     def add_books(self, file_paths: List[str]) -> Tuple[int, List[str]]:
         """
@@ -331,16 +467,8 @@ class BookManager:
         Returns:
             Tuple[int, List[str]]: (成功添加的数量, 失败的文件列表)
         """
-        success_count = 0
-        failed_files = []
-        
-        for file_path in file_paths:
-            if self.add_book(file_path):
-                success_count += 1
-            else:
-                failed_files.append(file_path)
-                
-        return success_count, failed_files
+        outcome = self.add_books_with_outcome(file_paths)
+        return outcome.succeeded, list(outcome.skipped)
         
     def index_unindexed_books(self,
                               start_callback: Optional[Callable[[], None]] = None,

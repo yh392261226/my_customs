@@ -3,20 +3,31 @@
 """
 
 import os
+import csv
+import io
+import re
 
 import json
-from typing import Dict, List, Any, Optional, Set, Tuple
+from typing import Dict, List, Any, Optional, Mapping, Sequence, Set, Tuple
 from datetime import datetime
 from pathlib import Path
 
-from src.core.book import Book
+from src.core.book import Book, normalize_reading_status
 from src.core.database_manager import DatabaseManager
+from src.core.reading_progress_service import ReadingProgressService
+from src.core.book_query import (
+    BookSearchSpec,
+    book_matches_tag_exact,
+    filter_books as filter_books_by_spec,
+    parse_search_query,
+)
 from src.core.recycle_bin import (
     OP_DELETE,
     OP_MERGE,
     OP_MISSING,
     get_recycle_bin,
 )
+from src.config.config_manager import ConfigManager
 from src.config.default_config import SUPPORTED_FORMATS
 from src.utils.logger import LoggerSetup
 
@@ -26,6 +37,146 @@ from src.utils.string_utils import normalize_match_text
 
 logger = get_logger(__name__)
 
+# P4.20：标签编辑的单一真源（纯函数，core / UI / 验证脚本共用）
+TAG_EDIT_OVERWRITE = "overwrite"
+TAG_EDIT_APPEND = "append"
+TAG_EDIT_REMOVE = "remove"
+TAG_EDIT_MODES = (TAG_EDIT_OVERWRITE, TAG_EDIT_APPEND, TAG_EDIT_REMOVE)
+
+
+def normalize_tag_list(tags: Optional[Sequence[str]]) -> List[str]:
+    """规整标签列表：兼容中英文逗号、去空白丢弃空项、归一去重，保留首次写法。
+
+    与 ``parse_tag_input`` 共用同一拆分口径，避免「列表里带逗号」被当成有效标签。
+    """
+    result: List[str] = []
+    seen: Set[str] = set()
+    for raw in tags or []:
+        for piece in str(raw).replace("，", ",").split(","):
+            tag = piece.strip()
+            if not tag:
+                continue
+            key = normalize_match_text(tag)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(tag)
+    return result
+
+
+def parse_tag_input(value: Optional[str]) -> List[str]:
+    """把逗号分隔输入解析为标签列表；支持中英文逗号，空输入返回空列表。"""
+    if not value:
+        return []
+    return normalize_tag_list([str(value)])
+
+
+def apply_tag_edit(current: str, incoming: Sequence[str], mode: str) -> str:
+    """按模式计算新标签串（纯函数）：覆盖 / 追加 / 移除共用同一判定口径。"""
+    if mode not in TAG_EDIT_MODES:
+        raise ValueError(f"unknown tag edit mode: {mode}")
+    tags = normalize_tag_list(incoming)
+    if mode == TAG_EDIT_OVERWRITE:
+        return ",".join(tags)
+    existing = [t.strip() for t in (current or "").split(",") if t.strip()]
+    if mode == TAG_EDIT_APPEND:
+        keys = {normalize_match_text(t) for t in existing}
+        merged = list(existing)
+        for tag in tags:
+            key = normalize_match_text(tag)
+            if key not in keys:
+                keys.add(key)
+                merged.append(tag)
+        return ",".join(merged)
+    removed = {normalize_match_text(t) for t in tags}
+    return ",".join(t for t in existing if normalize_match_text(t) not in removed)
+
+
+# P4.21：元数据 CSV 导入/导出与正则改名的单一真源（纯函数，core / UI / 验证脚本共用）
+METADATA_MATCH_FIELD = "path"
+METADATA_EDITABLE_FIELDS = ("title", "author", "tags", "categories")
+METADATA_EXPORT_FIELDS = (METADATA_MATCH_FIELD,) + METADATA_EDITABLE_FIELDS
+
+
+def metadata_field_text(field: str, value: Any) -> str:
+    """把 Book 字段值序列化成 CSV 单元格文本；列表/集合走逗号拼接。"""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        return ",".join(str(item).strip() for item in value if str(item).strip())
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    return str(value)
+
+
+def book_metadata_row(book: Any,
+                      fields: Sequence[str] = METADATA_EXPORT_FIELDS) -> Dict[str, str]:
+    """从 Book 导出白名单字段；``path`` 始终保留，便于按路径回导。"""
+    data = book.to_dict() if hasattr(book, "to_dict") else dict(book)
+    columns = [f for f in fields if f in METADATA_EXPORT_FIELDS]
+    if METADATA_MATCH_FIELD not in columns:
+        columns.insert(0, METADATA_MATCH_FIELD)
+    return {f: metadata_field_text(f, data.get(f, "")) for f in columns}
+
+
+def metadata_rows_to_csv(rows: Sequence[Mapping[str, Any]],
+                         fields: Sequence[str] = METADATA_EXPORT_FIELDS) -> str:
+    """把元数据行序列化为 CSV 文本（导出与验证共用）。"""
+    columns = [f for f in fields if f in METADATA_EXPORT_FIELDS]
+    if METADATA_MATCH_FIELD not in columns:
+        columns.insert(0, METADATA_MATCH_FIELD)
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=columns, extrasaction="ignore",
+                            lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({f: metadata_field_text(f, row.get(f, "")) for f in columns})
+    return buffer.getvalue()
+
+
+def parse_metadata_csv(text: str,
+                       fields: Sequence[str] = METADATA_EDITABLE_FIELDS) -> List[Dict[str, str]]:
+    """解析 CSV：``path`` 列必填，只保留白名单字段，空 path 行丢弃。"""
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff"), newline=""))
+    header = reader.fieldnames or []
+    if METADATA_MATCH_FIELD not in header:
+        raise ValueError(f"missing '{METADATA_MATCH_FIELD}' column")
+    allowed = (set(fields) & set(METADATA_EDITABLE_FIELDS)) | {METADATA_MATCH_FIELD}
+    result: List[Dict[str, str]] = []
+    for raw in reader:
+        path = (raw.get(METADATA_MATCH_FIELD) or "").strip()
+        if not path:
+            continue
+        row = {METADATA_MATCH_FIELD: path}
+        for field in METADATA_EDITABLE_FIELDS:
+            if field in allowed and field in raw:
+                row[field] = (raw.get(field) or "").strip()
+        result.append(row)
+    return result
+
+
+def compile_rename_regex(pattern: str) -> "re.Pattern[str]":
+    """编译改名正则；非法表达式抛 ``re.error``，由调用方在预览阶段捕获。"""
+    return re.compile(pattern)
+
+
+def regex_rename_rows(rows: Sequence[Mapping[str, Any]], pattern: str,
+                      replacement: str,
+                      field: str = "title") -> List[Dict[str, str]]:
+    """生成按 ``path`` 匹配的改名行；非法正则/替换模板在此抛出，不产生任何写入。"""
+    if field not in METADATA_EDITABLE_FIELDS:
+        raise ValueError(f"unsupported rename field: {field}")
+    compiled = compile_rename_regex(pattern)
+    result: List[Dict[str, str]] = []
+    for row in rows:
+        path = str(row.get(METADATA_MATCH_FIELD, "")).strip()
+        if not path:
+            continue
+        before = metadata_field_text(field, row.get(field, ""))
+        result.append({METADATA_MATCH_FIELD: path, field: compiled.sub(replacement, before)})
+    return result
+
+
 @LoggerSetup.debug_log
 def debug_logged(func):
     """调试日志装饰器"""
@@ -34,13 +185,15 @@ def debug_logged(func):
 class Bookshelf:
     """书架类，管理书籍集合"""
     
-    def __init__(self, data_dir: Optional[str] = None, app=None):
+    def __init__(self, data_dir: Optional[str] = None, app=None,
+                 operation_log: Optional[Any] = None):
         """
         初始化书架
 
         Args:
             data_dir: 数据目录，如果为None则使用默认目录
             app: 应用实例，用于获取配置
+            operation_log: P4.12 注入的统一批次日志（留空时用应用单例）
         """
         if data_dir is None:
             # 默认数据目录为用户主目录下的.config/new_preader/books文件夹
@@ -52,8 +205,9 @@ class Bookshelf:
         # 确保数据目录存在
         os.makedirs(self.data_dir, exist_ok=True)
 
-        # 初始化数据库管理器
+        # 初始化数据库管理器与阅读进度维护服务（依赖注入，便于复用与测试）
         self.db_manager = DatabaseManager()
+        self.reading_progress_service = ReadingProgressService(self.db_manager)
         # 当前登录用户ID（伪用户系统）
         self.current_user_id: Optional[int] = None
         # 站点名缓存（用于导入时剔除「网站名_书名」文件名前缀）
@@ -61,6 +215,11 @@ class Bookshelf:
         self.current_user_role: str = "user"
         # 应用实例，用于获取配置
         self.app = app
+        # P4.12：批次日志 DI 入口与最近一次清理缺失的 operation_id
+        self.operation_log = operation_log
+        self._last_operation_id: Optional[str] = None
+        # P5.16：目录监听句柄（未启用时保持 None）
+        self._library_watcher = None
 
         self.books: Dict[str, Book] = {}  # 书籍字典，键为书籍路径
         self.reading_history: List[Dict[str, Any]] = []  # 阅读历史记录
@@ -394,27 +553,55 @@ class Bookshelf:
         """
         return list(self.books.values())
     
-    def search_books(self, keyword: str, format: Optional[str] = None) -> List[Book]:
+    def search_books(
+        self,
+        keyword: Optional[str] = None,
+        format: Optional[str] = None,
+        *,
+        query: Optional[str] = None,
+        sort: Optional[str] = None,
+        filters: Optional[Mapping[str, str]] = None,
+        user_id: Optional[int] = None,
+    ) -> List[Book]:
+        """统一书库检索入口（N5 / P5.1）。
+
+        旧调用 ``search_books(keyword, format)`` 保持兼容；新调用可用
+        ``search_books(query=..., sort=..., filters=..., user_id=...)``，
+        其中 ``filters`` 直接接 P2.23 ``FilterBar.get_filters()`` 的字典。
+
+        数据库侧负责按用户权限粗筛（单关键词时同时下推 ``search_text LIKE``）；
+        词元 AND/OR、简繁/大小写归一化、格式/作者筛选与排序统一交给
+        ``src.core.book_query`` 的纯函数精筛，保证与旧书架页内存筛选语义一致。
         """
-        搜索书籍（按当前用户权限过滤）
-        
-        Args:
-            keyword: 搜索关键词
-            format: 可选，文件格式筛选
-            
-        Returns:
-            List[Book]: 匹配的书籍列表
-        """
-        # 关键词匹配、权限过滤、格式过滤全部下推到数据库执行，
-        # 只取回命中的记录。原先是全量取出所有书籍后在 Python 中逐本
-        # 字符串比对，书籍上万时开销集中在内存遍历上，这里改为 SQL 检索。
-        is_admin = self.current_user_role in ("superadmin", "super_admin")
-        return self.db_manager.search_books_by_keyword(
-            keyword=keyword,
-            user_id=self.current_user_id,
-            is_admin=is_admin,
-            file_format=format,
+        effective_filters: Dict[str, str] = {
+            str(key): "" if value is None else str(value)
+            for key, value in dict(filters or {}).items()
+        }
+        if format and "format" not in effective_filters:
+            effective_filters["format"] = str(format)
+        spec = BookSearchSpec.from_filters(
+            effective_filters,
+            query=query if query is not None else keyword,
+            sort=sort,
+            user_id=user_id,
         )
+
+        is_admin = self.current_user_role in ("superadmin", "super_admin")
+        effective_user_id = (
+            spec.user_id if spec.user_id is not None else self.current_user_id
+        )
+        tokens, _ = parse_search_query(spec.effective_query)
+        # 多词元 OR/AND 不能只拿第一个词元下推，否则只命中后续词元的书会被
+        # 提前过滤掉；格式统一在精筛侧按去点号比较，规避 DB 里 ".txt" 与
+        # 下拉值 "txt" 两种写法造成的结果差异。
+        db_keyword = tokens[0] if len(tokens) == 1 else ""
+        candidates = self.db_manager.search_books_by_keyword(
+            keyword=db_keyword,
+            user_id=effective_user_id,
+            is_admin=is_admin,
+            file_format=None,
+        )
+        return filter_books_by_spec(candidates, spec)
     
     def filter_books_by_format(self, format_: str) -> List[Book]:
         """
@@ -441,7 +628,10 @@ class Bookshelf:
         Returns:
             List[Book]: 匹配的书籍列表
         """
-        return [book for book in self.books.values() if tag in book.tags]
+        return [
+            book for book in self.books.values()
+            if book_matches_tag_exact(book, tag)
+        ]
     
     def filter_books_by_author(self, author: str) -> List[Book]:
         """
@@ -726,23 +916,93 @@ class Bookshelf:
             logger.error(f"获取阅读历史记录失败: {e}")
             return []
     
-    def clear_reading_history(self, book_path: Optional[str] = None) -> None:
-        """
-        清除阅读历史记录
-        
+    def clear_reading_history(self, book_path: Optional[str] = None) -> int:
+        """清除阅读历史记录，并同步清理数据库中的进度元数据。
+
         Args:
-            book_path: 书籍路径，如果为None则清除所有记录
+            book_path: 书籍路径，如果为 None 则清除所有记录。
+
+        Returns:
+            实际删除的 ``reading_history`` 行数。
         """
-        if book_path is None:
+        abs_path = os.path.abspath(book_path) if book_path else None
+        # 与 get_reading_history() 保持兼容：user_id=0 视为不过滤用户。
+        user_id = (
+            self.current_user_id
+            if self.current_user_id is not None and self.current_user_id > 0
+            else None
+        )
+
+        deleted = self.reading_progress_service.clear_history(abs_path, user_id)
+
+        if abs_path is None:
             self.reading_history = []
+            self._reading_info_cache.clear()
         else:
-            abs_path = os.path.abspath(book_path)
-            self.reading_history = [record for record in self.reading_history if record["path"] != abs_path]
-        
-        # 保存书架数据
+            # 兼容 DB 返回的 book_path 与早期内存结构的 path 两种键名。
+            self.reading_history = [
+                record
+                for record in self.reading_history
+                if (record.get("path") or record.get("book_path")) != abs_path
+            ]
+            self._reading_info_cache.pop(abs_path, None)
+
         self.save()
+        return deleted
     
     @debug_logged
+    def import_watched_files(self, file_paths: Sequence[str]) -> int:
+        """P5.16：目录监听的增量导入入口。
+
+        复用 ``Bookshelf.add_book`` 的「按路径查库」去重语义，单本失败不阻断整批；
+        返回成功登记的数量，供监听回调记录。
+        """
+        imported = 0
+        for path in file_paths:
+            try:
+                if self.add_book(path) is not None:
+                    imported += 1
+            except Exception as exc:
+                logger.warning(f"监听目录导入失败 {path}: {exc}")
+        return imported
+
+    def start_library_watcher(self, *, config: Optional[Dict[str, Any]] = None,
+                              importer: Optional[Any] = None,
+                              use_watchdog: bool = True):
+        """P5.16：按 ``library.watch_folders`` 启动目录监听，返回 watcher 或 None。
+
+        ``config`` / ``importer`` 均可注入以便复用与测试；默认从全局配置读取，
+        导入走 ``import_watched_files``，不另写一套扫描逻辑。
+        """
+        from src.core.library_watcher import LibraryFolderWatcher
+
+        if config is None:
+            config = ConfigManager.get_instance().get_config()
+        settings = dict(config.get("library", {}) or {})
+        folders = [str(f) for f in (settings.get("watch_folders") or []) if str(f).strip()]
+        if not settings.get("watch_enabled", False) or not folders:
+            return None
+        try:
+            interval = max(0.1, float(settings.get("watch_poll_interval", 5.0)))
+        except (TypeError, ValueError):
+            interval = 5.0
+        watcher = LibraryFolderWatcher(
+            folders,
+            importer or self.import_watched_files,
+            poll_interval=interval,
+            use_watchdog=use_watchdog,
+        )
+        watcher.start()
+        self._library_watcher = watcher
+        return watcher
+
+    def stop_library_watcher(self) -> None:
+        """P5.16：停止监听，可供关闭钩子重复调用。"""
+        watcher = getattr(self, "_library_watcher", None)
+        if watcher is not None:
+            watcher.stop()
+            self._library_watcher = None
+
     def scan_directory(self, directory: str) -> Tuple[int, List[str]]:
         """
         扫描目录并添加书籍（并发 + 限速）
@@ -757,14 +1017,25 @@ class Bookshelf:
             logger.error(f"目录不存在: {directory}")
             return 0, []
         
+        # 扫描前读取一次回收站路径索引，避免把已移入回收站、但文件仍在原位的书重新入库。
+        try:
+            recycle_index = get_recycle_bin(self.db_manager).get_path_index()
+        except Exception as exc:  # 回收站表尚未初始化时不应阻断正常扫描
+            logger.warning(f"读取回收站路径索引失败，跳过回收站过滤: {exc}")
+            recycle_index = None
+
         # 收集待处理文件（仅支持的格式）
         to_process: List[str] = []
         for root, _, files in os.walk(directory):
             for file in files:
                 file_path = os.path.join(root, file)
                 file_ext = os.path.splitext(file)[1].lower()
-                if file_ext in SUPPORTED_FORMATS:
-                    to_process.append(file_path)
+                if file_ext not in SUPPORTED_FORMATS:
+                    continue
+                if recycle_index and recycle_index.should_skip_scan(file_path):
+                    logger.debug(f"扫描跳过回收站文件: {file_path}")
+                    continue
+                to_process.append(file_path)
         if not to_process:
             logger.info(f"目录 {directory} 无可导入文件")
             return 0, []
@@ -1002,50 +1273,115 @@ class Bookshelf:
         except Exception:
             return None
     
-    def batch_set_tags(self, book_paths: List[str], tags: List[str]) -> int:
-        """
-        批量设置标签
-        
+    def _resolve_book_path(self, path: str) -> Optional[str]:
+        """P4.20：按多种路径格式解析 self.books 的键，标签类批量操作共用。"""
+        abs_path = os.path.abspath(path)
+        normalized_path = os.path.normpath(abs_path)
+        for book_path in self.books.keys():
+            if book_path == abs_path or book_path == normalized_path:
+                return book_path
+            if os.path.exists(abs_path) and os.path.exists(book_path):
+                try:
+                    if os.path.samefile(book_path, abs_path):
+                        return book_path
+                except OSError:
+                    pass
+        return None
+
+    def _tag_store(self):
+        """P5.8 懒加载 TagManager，避免 Bookshelf 与 TagManager 模块级循环依赖。"""
+        store = getattr(self, "_tag_manager", None)
+        if store is None:
+            from src.core.tag_manager import TagManager
+            store = TagManager(self.db_manager)
+            self._tag_manager = store
+        return store
+
+    def batch_edit_tags(self, book_paths: List[str], tags: List[str], mode: str) -> int:
+        """P4.20：覆盖/追加/移除共用的批量标签写入入口；空标签不写入。
+
         Args:
             book_paths: 书籍路径列表
             tags: 标签列表
-            
+            mode: ``TAG_EDIT_OVERWRITE`` / ``TAG_EDIT_APPEND`` / ``TAG_EDIT_REMOVE``
+
         Returns:
-            int: 成功设置的书籍数量
+            int: 成功写入的书籍数量
         """
+        if mode not in TAG_EDIT_MODES:
+            raise ValueError(f"unknown tag edit mode: {mode}")
+        names = normalize_tag_list(tags)
+        if not names:
+            return 0
         success_count = 0
-        
         for path in book_paths:
-            # 尝试多种路径格式进行匹配
-            abs_path = os.path.abspath(path)
-            normalized_path = os.path.normpath(abs_path)
-            
-            # 尝试不同的路径格式进行匹配
-            matched_path = None
-            for book_path in self.books.keys():
-                # 直接路径比较
-                if book_path == abs_path or book_path == normalized_path:
-                    matched_path = book_path
-                    break
-                # 如果文件存在，使用 samefile 进行更精确的比较
-                if os.path.exists(abs_path) and os.path.exists(book_path):
-                    try:
-                        if os.path.samefile(book_path, abs_path):
-                            matched_path = book_path
-                            break
-                    except OSError:
-                        # 如果 samefile 失败，继续尝试其他路径
-                        pass
-            
-            if matched_path and matched_path in self.books:
-                book = self.books[matched_path]
-                # 将标签列表转换为逗号分隔的字符串
-                book.tags = ",".join(tags) if tags else ""
-                # 直接更新数据库
-                if self.db_manager.update_book(book):
-                    success_count += 1
-        
+            matched_path = self._resolve_book_path(path)
+            if not matched_path or matched_path not in self.books:
+                continue
+            book = self.books[matched_path]
+            book.tags = apply_tag_edit(book.tags or "", names, mode)
+            if self.db_manager.update_book(book):
+                try:
+                    self._tag_store().sync_book_tags(matched_path, book.tags or "")
+                except Exception as exc:
+                    logger.warning(f"同步 book_tags 失败（books.tags 展示缓存已写入）: {exc}")
+                success_count += 1
         return success_count
+
+    def apply_metadata_rows(self, rows: Sequence[Mapping[str, Any]],
+                            fields: Optional[Sequence[str]] = None) -> int:
+        """P4.21：CSV 导入与正则改名共用的按 ``path`` 匹配写入入口。
+
+        只写白名单字段，``path`` 仅作匹配键不写回；空值跳过（沿用 P4.20
+        「空标签不写入」口径），标签/分类复用 ``normalize_tag_list`` 的拆分规则。
+
+        Returns:
+            int: 实际发生变更并成功落库的书籍数量
+        """
+        allowed = set(fields if fields is not None else METADATA_EDITABLE_FIELDS)
+        allowed &= set(METADATA_EDITABLE_FIELDS)
+        if not allowed:
+            return 0
+        updated = 0
+        for row in rows:
+            raw_path = str(row.get(METADATA_MATCH_FIELD, "")).strip()
+            if not raw_path:
+                continue
+            matched_path = self._resolve_book_path(raw_path)
+            if not matched_path or matched_path not in self.books:
+                continue
+            book = self.books[matched_path]
+            changed = False
+            for field in METADATA_EDITABLE_FIELDS:
+                if field not in allowed or field not in row:
+                    continue
+                value = metadata_field_text(field, row.get(field, "")).strip()
+                if not value:
+                    continue
+                if field in ("tags", "categories"):
+                    new_value: Any = normalize_tag_list([value])
+                    if field == "tags":
+                        new_value = ",".join(new_value)
+                else:
+                    new_value = value
+                if getattr(book, field, None) != new_value:
+                    setattr(book, field, new_value)
+                    changed = True
+            if changed and self.db_manager.update_book(book):
+                updated += 1
+        return updated
+
+    def batch_set_tags(self, book_paths: List[str], tags: List[str]) -> int:
+        """批量覆盖标签（委托 batch_edit_tags；P4.20 起空列表不再清空）。"""
+        return self.batch_edit_tags(book_paths, tags, TAG_EDIT_OVERWRITE)
+
+    def batch_add_tags(self, book_paths: List[str], tags: List[str]) -> int:
+        """P4.20：批量追加标签，已存在（繁简/大小写归一后）的标签不重复写入。"""
+        return self.batch_edit_tags(book_paths, tags, TAG_EDIT_APPEND)
+
+    def batch_remove_tags(self, book_paths: List[str], tags: List[str]) -> int:
+        """P4.20：批量移除指定标签，未命中的标签保持原样。"""
+        return self.batch_edit_tags(book_paths, tags, TAG_EDIT_REMOVE)
 
     def batch_set_categories(self, book_paths: List[str], categories: List[str]) -> int:
         """批量设置书籍分类，返回成功数量。"""
@@ -1063,6 +1399,26 @@ class Bookshelf:
                 if book.path in self.books:
                     self.books[book.path].categories = list(names)
                 success_count += 1
+        return success_count
+
+    def batch_set_reading_status(self, book_paths: List[str], status: str) -> int:
+        """P5.13/P5.14：批量设置阅读状态，返回成功数量。
+
+        与 ``batch_set_categories`` 同构：DB 写入统一走 ``update_book_series_status``
+        局部更新入口，成功后同步内存对象，避免只有库里变了、表格仍显示旧状态。
+        """
+        normalized = normalize_reading_status(status)
+        success_count = 0
+        for path in book_paths:
+            abs_path = os.path.abspath(path)
+            if not self.db_manager.update_book_series_status(
+                abs_path, reading_status=normalized
+            ):
+                continue
+            book = self.books.get(abs_path) or self.books.get(os.path.normpath(abs_path))
+            if book is not None:
+                book.reading_status = normalized
+            success_count += 1
         return success_count
 
     
@@ -1103,14 +1459,12 @@ class Bookshelf:
             int: 成功清除历史记录的书籍数量
         """
         success_count = 0
-        
+
         for path in book_paths:
             abs_path = os.path.abspath(path)
-            initial_count = len(self.reading_history)
-            self.clear_reading_history(abs_path)
-            if len(self.reading_history) < initial_count:
+            if self.clear_reading_history(abs_path) > 0:
                 success_count += 1
-        
+
         return success_count
     
     @debug_logged
@@ -1198,48 +1552,17 @@ class Bookshelf:
             return 0, 0
 
     def batch_clear_tags(self, book_paths: List[str]) -> int:
-        """批量清空标签
-        
-        Args:
-            book_paths: 书籍路径列表
-            
-        Returns:
-            int: 成功清空标签的书籍数量
-        """
+        """批量清空标签（P4.20：复用 _resolve_book_path 消除重复路径匹配）。"""
         if not book_paths:
             return 0
-            
         success_count = 0
-        # 更新数据库，清空标签
         for book_path in book_paths:
-            # 尝试多种路径格式进行匹配
-            abs_path = os.path.abspath(book_path)
-            normalized_path = os.path.normpath(abs_path)
-            
-            # 尝试不同的路径格式进行匹配
-            matched_path = None
-            for path_in_books in self.books.keys():
-                # 直接路径比较
-                if path_in_books == abs_path or path_in_books == normalized_path:
-                    matched_path = path_in_books
-                    break
-                # 如果文件存在，使用 samefile 进行更精确的比较
-                if os.path.exists(abs_path) and os.path.exists(path_in_books):
-                    try:
-                        if os.path.samefile(path_in_books, abs_path):
-                            matched_path = path_in_books
-                            break
-                    except OSError:
-                        # 如果 samefile 失败，继续尝试其他路径
-                        pass
-            
+            matched_path = self._resolve_book_path(book_path)
             if matched_path and matched_path in self.books:
                 book = self.books[matched_path]
-                book.tags = ""  # 清空标签，设置为空字符串
-                # 直接更新数据库
+                book.tags = ""
                 if self.db_manager.update_book(book):
                     success_count += 1
-        
         return success_count
 
     def batch_convert_traditional_to_simplified(self, book_paths: List[str]) -> int:
@@ -1383,6 +1706,27 @@ class Bookshelf:
         return success_count
 
     def verify_and_remove_missing_books(self) -> Tuple[int, List[str]]:
+        """P4.12：清理缺失整批纳入 OperationLog，operation_id 与回收站批次同源。"""
+        log = self._get_operation_log()
+        op_id = log.begin(OP_MISSING, note="清理文件已缺失的书籍")
+        self._last_operation_id = op_id
+        try:
+            count, paths = self._remove_missing_with_batch(op_id)
+        except Exception as exc:
+            log.fail(op_id, fail_count=1, error=str(exc))
+            raise
+        log.success(op_id, success_count=count)
+        return count, paths
+
+    def _get_operation_log(self):
+        """P4.12：批次日志 DI 入口；未注入时回退应用单例。"""
+        injected = getattr(self, "operation_log", None)
+        if injected is not None:
+            return injected
+        from src.core.operation_log import OperationLog
+        return OperationLog.get_instance()
+
+    def _remove_missing_with_batch(self, op_id: str) -> Tuple[int, List[str]]:
         """
         验证并删除不存在的书籍
         
@@ -1391,9 +1735,7 @@ class Bookshelf:
         """
         removed_count = 0
         removed_books = []
-        batch_id = get_recycle_bin(self.db_manager).create_batch(
-            OP_MISSING, "清理文件已缺失的书籍"
-        )
+        # P4.12：批次由外层 log.begin 创建，op_id 即 recycle_batches.batch_id
 
         # 获取所有书籍
         all_books = self.get_all_books()
@@ -1402,7 +1744,7 @@ class Bookshelf:
             if not os.path.exists(book.path):
                 # 书籍文件不存在，删除该书籍（记录进回收站，可恢复元数据）
                 if self.remove_book(book.path, operation=OP_MISSING,
-                                    reason="文件已不存在", batch_id=batch_id):
+                                    reason="文件已不存在", batch_id=op_id):
                     removed_count += 1
                     removed_books.append(book.path)
                     logger.info(f"删除不存在书籍: {book.title} ({book.path})")
@@ -1928,7 +2270,7 @@ class Bookshelf:
             # 为每本书获取阅读信息
             books_with_info = []
             for book in all_books:
-                reading_info = self.get_reading_info(book.path)
+                reading_info = self.get_book_reading_info(book.path)
                 if reading_info and reading_info.get('last_read_date'):
                     book.last_read_date = reading_info['last_read_date']
                     book.reading_progress = reading_info.get('reading_progress', 0)

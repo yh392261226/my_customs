@@ -144,6 +144,52 @@ def save_category_rules(rules: Dict[str, List[str]]) -> Dict[str, List[str]]:
     return reload_category_rules()
 
 
+def preview_category_matches(title: str = "", tags: Any = None,
+                             rules: Optional[Dict[str, List[str]]] = None) -> List[str]:
+    """P5.10 按给定（可未保存）规则预览命中分类，纯函数、不读写配置。"""
+    active = rules if rules is not None else load_category_rules()
+    parts = [str(title or "")]
+    if isinstance(tags, str):
+        parts.append(tags.replace("，", ","))
+    else:
+        parts.extend(str(item) for item in (tags or []))
+    haystack = normalize_match_text(" ".join(parts))
+    hits: List[str] = []
+    for name, aliases in active.items():
+        for alias in aliases or []:
+            pattern = _alias_pattern(alias)
+            if pattern is not None and pattern.search(haystack):
+                hits.append(name)
+                break
+    return hits
+
+
+def apply_category_rules(rules: Dict[str, List[str]],
+                         bookshelf: Any = None) -> int:
+    """P5.10 保存规则并按新规则重算书库分类。
+
+    复用既有 `save_category_rules()` / `classify_book()` 与
+    `Bookshelf.batch_set_categories()`，按分类结果分组批量写入。
+    """
+    # 用保存后返回的规整规则直接计算，避免 classify_book() 内部缓存仍读到旧规则
+    active = save_category_rules(rules)
+    if bookshelf is None:
+        return 0
+    groups: Dict[tuple, List[str]] = {}
+    for path, book in (getattr(bookshelf, "books", None) or {}).items():
+        cats = tuple(preview_category_matches(
+            title=str(getattr(book, "title", "") or ""),
+            tags=getattr(book, "tags", ""),
+            rules=active,
+        ))
+        groups.setdefault(cats, []).append(str(path))
+    updated = 0
+    for cats, paths in groups.items():
+        if cats:
+            updated += int(bookshelf.batch_set_categories(paths, list(cats)) or 0)
+    return updated
+
+
 def add_category(name: str, aliases: Any) -> Dict[str, List[str]]:
     """新增或覆盖一个分类规则。"""
     rules = dict(load_category_rules())

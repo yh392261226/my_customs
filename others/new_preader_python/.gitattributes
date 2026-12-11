@@ -1,0 +1,2 @@
+# Markdown 使用行尾两个空格作为硬换行，不应被 git diff --check 判为空白错误
+*.md whitespace=-trailing-space

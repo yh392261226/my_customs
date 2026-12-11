@@ -52,6 +52,55 @@ class BaseParser:
     
     # 处理函数配置
     after_crawler_func: List[str] = []  # 爬取后处理函数名列表
+
+    # P3.10：章级进度上报（单点挂钩，所有子类无需改动）
+    # 回调协议：chapter_progress_callback(done, total, title)
+    chapter_progress_callback: Optional[Callable[[int, int, str], None]] = None
+
+    @property
+    def chapter_count(self) -> int:
+        """章节计数；子类原有的 ``+= 1`` 会自动触发一次章级进度上报。"""
+        return int(getattr(self, "_chapter_count", 0))
+
+    @chapter_count.setter
+    def chapter_count(self, value: Any) -> None:
+        try:
+            count = max(0, int(value))
+        except (TypeError, ValueError):
+            count = 0
+        self._chapter_count = count
+        self.report_chapter_progress(count)
+
+    def set_chapter_progress_callback(self,
+                                      callback: Optional[Callable[[int, int, str], None]]) -> None:
+        """注入章级进度回调；不注入或注入 None 时上报都是 no-op。"""
+        self.chapter_progress_callback = callback if callable(callback) else None
+
+    def set_chapter_progress_context(self, total: Optional[int] = None,
+                                     title: Optional[str] = None) -> None:
+        """设置本次解析的章数/章节名提示；只覆盖显式传入的字段。"""
+        if total is not None:
+            try:
+                self._chapter_total_hint = max(0, int(total))
+            except (TypeError, ValueError):
+                self._chapter_total_hint = 0
+        if title is not None:
+            self._chapter_title_hint = title or ""
+
+    def report_chapter_progress(self, done: Optional[int] = None,
+                                total: Optional[int] = None,
+                                title: Optional[str] = None) -> None:
+        """统一安全上报点：回调缺失、参数异常或回调抛错都不影响爬取。"""
+        callback = getattr(self, "chapter_progress_callback", None)
+        if not callable(callback):
+            return
+        try:
+            payload_done = self.chapter_count if done is None else done
+            payload_total = getattr(self, "_chapter_total_hint", 0) if total is None else total
+            payload_title = getattr(self, "_chapter_title_hint", "") if title is None else title
+            callback(max(0, int(payload_done)), max(0, int(payload_total)), payload_title or "")
+        except Exception as e:
+            logger.debug(f"章节进度回调上报失败: {e}")
     
     def __init__(self, proxy_config: Optional[Dict[str, Any]] = None, novel_site_name: Optional[str] = None):
         """
@@ -63,7 +112,10 @@ class BaseParser:
         """
         self.session = requests.Session()
         self.proxy_config = proxy_config or {'enabled': False, 'proxy_url': ''}
-        self.chapter_count = 0
+        # P3.10：章级进度的内部状态由基类统一维护
+        self._chapter_count = 0
+        self._chapter_total_hint = 0
+        self._chapter_title_hint = ""
         # 保存从数据库获取的网站名称，用于作者信息
         self.novel_site_name = novel_site_name or self.name
         
@@ -1472,6 +1524,9 @@ class BaseParser:
         Args:
             chapter_links: 章节链接列表，会被原地排序
         """
+        # P3.10：章节列表长度即总章数，作为所有子 parser 共用的单一上报点
+        self.set_chapter_progress_context(total=len(chapter_links))
+        self.report_chapter_progress(self.chapter_count)
         numbers = [self._extract_chapter_number_from_title(c.get('title', '')) for c in chapter_links]
         # 90000以下视为真实解析出的编号（90000以上为序章/番外等特殊标记）
         real_count = sum(1 for n in numbers if n < 90000)
@@ -1643,6 +1698,8 @@ class BaseParser:
                     # 执行爬取后处理函数
                     processed_content = self._execute_after_crawler_funcs(chapter_content)
                     
+                    # P3.10：先设置章节名提示，属性 setter 随后自动上报
+                    self.set_chapter_progress_context(title=f"第 {self.chapter_count + 1} 页")
                     self.chapter_count += 1  # 只在成功添加章节后才增加计数
                     novel_content['chapters'].append({
                         'chapter_number': self.chapter_count,

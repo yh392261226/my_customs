@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from collections import defaultdict
 
 from src.core.database_manager import DatabaseManager
+from src.core.reading_progress_service import ReadingProgressService
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -25,6 +26,7 @@ class StatisticsDirect:
         """
         self.db_manager = db_manager
         self.db_path = db_manager.db_path
+        self.reading_progress_service = ReadingProgressService(db_manager)
     
     def get_total_stats(self, user_id: Optional[int] = None) -> Dict[str, Any]:
         """
@@ -498,38 +500,15 @@ class StatisticsDirect:
             bool: 重置是否成功
         """
         try:
-            with sqlite3.connect(self.db_path) as conn:
-                cursor = conn.cursor()
-                
-                # 构建删除条件
-                where_clause = ""
-                params = []
-                
-                if user_id is not None:
-                    where_clause = "WHERE user_id = ?"
-                    params = [user_id]
-                
-                # 删除阅读历史记录
-                cursor.execute(f"DELETE FROM reading_history {where_clause}", params)
-                
-                # 删除书籍统计相关的元数据
-                if user_id is not None:
-                    # 对于特定用户，只删除该用户的元数据
-                    cursor.execute("""
-                        DELETE FROM book_metadata 
-                        WHERE book_path IN (
-                            SELECT DISTINCT book_path FROM reading_history WHERE user_id = ?
-                        )
-                    """, [user_id])
-                else:
-                    # 对于所有用户，清空整个表
-                    cursor.execute("DELETE FROM book_metadata")
-                
-                conn.commit()
-                
-                logger.info(f"统计数据重置成功 - 用户ID: {user_id}")
-                return True
-                
+            result = self.reading_progress_service.reset_statistics(user_id)
+            logger.info(
+                "统计数据重置成功 - 用户ID: %s, 删除历史: %s, 清理元数据: %s, 涉及书籍: %s",
+                user_id,
+                result.deleted_history,
+                result.updated_metadata,
+                len(result.affected_paths),
+            )
+            return True
         except sqlite3.Error as e:
             logger.error(f"重置统计数据失败: {e}")
             return False

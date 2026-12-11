@@ -5,7 +5,6 @@
 """
 
 import os
-import shutil
 from datetime import datetime
 from typing import Dict, Any, Optional, ClassVar, List, Set
 
@@ -24,6 +23,8 @@ from src.utils.logger import get_logger
 from src.utils.visual_merge_helper import VisualMergeHelper
 from src.ui.utils.smart_title_utils import SmartTitleUtils
 from src.utils.book_typeset import typeset_body, split_chapters
+from src.core.operation_log import OperationLog
+from src.ui.dialogs.operation_preview_dialog import OperationPreviewDialog, PreviewItem
 
 logger = get_logger(__name__)
 
@@ -68,6 +69,7 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
         target_book: Optional[Dict[str, Any]] = None,
         db_manager=None,
         parser_override: Optional[str] = None,
+        operation_log: Optional[OperationLog] = None,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -76,6 +78,9 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
         self.novel_site = novel_site or {}
         self.target_book = target_book or {}
         self.db_manager = db_manager
+        # P4.9：批次状态唯一入口，允许注入以便无界面验证（A3/A4）
+        self.operation_log = operation_log
+        self._last_operation_id: Optional[str] = None
         # 当前爬取使用的解析器（来自主界面用户选择，None 时由站点默认决定）
         self.parser_override = parser_override
 
@@ -1061,7 +1066,7 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
             )
             
             # 自动执行合并
-            self.app.call_later(self._execute_merge)
+            self.app.call_later(self._confirm_merge_with_preview)
 
         except Exception as e:
             logger.error(f"应用可视化补足缺失章节结果失败: {e}", exc_info=True)
@@ -1995,6 +2000,40 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
 
     # ─── 执行多组合并（核心逻辑）──────────────────────────
 
+    def get_operation_log(self) -> OperationLog:
+        """批次状态唯一入口；支持构造注入，缺省懒加载应用单例（A3/A4）。"""
+        if self.operation_log is None:
+            self.operation_log = OperationLog.get_instance()
+        return self.operation_log
+
+    def _confirm_merge_with_preview(self) -> None:
+        """所有补章写操作前统一 push 通用预览弹窗（兑现 P4.8 限制）。"""
+        t = self.i18n.t
+        target_file = self.target_book.get('file_path', '')
+        try:
+            new_name = (self.query_one("#fm-new-name-input", Input).value.strip()
+                       or self.target_book.get('novel_title', ''))
+        except Exception:
+            new_name = self.target_book.get('novel_title', '')
+        items = [PreviewItem(t('fill_missing.confirm_merge'), target_file,
+                             self.target_book.get('novel_title', ''), new_name, "high")]
+        for book in self._crawled_books:
+            path = book.get('file_path', '')
+            if path:
+                items.append(PreviewItem(t('fill_missing.confirm_merge'), path,
+                                         "源文件", "合并后清理", "medium"))
+
+        def on_confirm(confirmed: Optional[bool]) -> None:
+            if confirmed:
+                self._execute_merge()
+
+        self.app.push_screen(
+            OperationPreviewDialog(t('fill_missing.confirm_merge'), items,
+                                   confirm_text=t('common.confirm')),
+            callback=on_confirm,
+        )
+
+
     def _execute_merge(self) -> None:
         """执行多分组合并操作 - 前组/中间组/后组分别处理"""
         # 参数校验
@@ -2044,11 +2083,34 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
                 self._target_lines = f.readlines()
         target_lines_raw = self._target_lines[:]
 
-        # 备份
-        backup_path = target_file + '.fill_backup'
-        try: shutil.copy2(target_file, backup_path)
-        except Exception as e: logger.warning(f"备份失败: {e}")
+        # P4.9：统一批次日志；operation_id 与回收站 batch_id 对齐（A4）
+        log = self.get_operation_log()
+        op_id = log.begin(
+            "fill_missing", target_count=len(valid_files),
+            note=f"补章合并为 {new_name}",
+        )
+        self._last_operation_id = op_id
+        file_report = log.snapshot_files(op_id, [target_file])
+        if file_report.missing or file_report.errors:
+            reason = "; ".join(list(file_report.missing) + list(file_report.errors))
+            log.fail(op_id, fail_count=1, error=f"目标文件快照失败: {reason}")
+            self.notify(f"补章快照失败: {reason}", severity="error", timeout=3)
+            return
+        try:
+            history_paths = [target_file] + [bf.get('file_path', '') for bf in valid_files]
+            log.snapshot_rows(op_id, "crawl_history", "file_path",
+                              [path for path in history_paths if path])
+            # P4.11：补章清理会把源 novel_id 记入账本，按站点作用域快照，
+            # 撤销时连同新增记账行一起恢复（解除 P4.9 遗留限制）。
+            log.snapshot_rows(op_id, "crawled_novel_ids", "site_id",
+                              [self.novel_site.get('id', 0)])
+        except Exception as snap_err:
+            logger.warning(f"补章历史快照失败: {snap_err}")
+            log.fail(op_id, fail_count=1, error=str(snap_err))
+            return
 
+        # P4.10：覆盖前备份统一由 OperationLog.snapshot_files 负责，
+        # 不再创建旁路备份文件；撤销只走 OperationLog.undo。
         separator = "\n\n"
 
         try:
@@ -2148,12 +2210,13 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
                     merged_valid_files.append(bf)
 
             # 清理临时文件和记录
-            self._cleanup_crawled_records(merged_valid_files)
+            self._cleanup_crawled_records(merged_valid_files, batch_id=op_id)
 
             msg = self.i18n.t('fill_missing.merge_success_multi').format(total=total_merged, detail=direction_text, name=new_name)
             self._update_status_text(msg)
             self.notify(msg, severity="success", timeout=5)
             logger.info(f"补足缺失章节合并完成: 前{front_count}+中{mid_count}@L{middle_line}+后{back_count}, 新名={new_name}")
+            log.success(op_id, success_count=total_merged)
 
             self.dismiss({
                 "success": True, "action": "merged",
@@ -2164,17 +2227,25 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
                 },
                 "new_name": new_name,
                 "merged_files": [f.get('file_path', '') for f in merged_valid_files],
+                "operation_id": op_id,
             })
 
         except Exception as write_err:
-            if os.path.exists(backup_path): shutil.copy2(backup_path, target_file)
+            # P4.10：异常恢复同样只走统一快照，不再依赖旁路备份文件
+            try:
+                restored = log.restore_files(op_id)
+                if restored.get("failed"):
+                    logger.warning(f"补章失败后恢复原文件不完整: {restored}")
+            except Exception as restore_err:
+                logger.error(f"补章失败后恢复原文件失败: {restore_err}")
+            try:
+                log.fail(op_id, fail_count=1, error=str(write_err))
+            except Exception as log_err:
+                logger.warning(f"记录补章失败状态失败: {log_err}")
             raise write_err
-        finally:
-            if os.path.exists(backup_path):
-                try: os.remove(backup_path)
-                except Exception: pass
 
-    def _cleanup_crawled_records(self, valid_files: List[Dict[str, Any]]) -> None:
+    def _cleanup_crawled_records(self, valid_files: List[Dict[str, Any]],
+                               batch_id: Optional[str] = None) -> None:
         """清理新爬取的临时记录和文件"""
         if not self.db_manager:
             return
@@ -2193,18 +2264,25 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
                 except Exception:
                     pass
 
+                trashed = False
                 if file_path:
-                    try: self.db_manager.delete_book(file_path, cleanup_associated=True)
+                    try:
+                        trashed = bool(self.db_manager.delete_book(
+                            file_path, cleanup_associated=True,
+                            operation="delete", reason="补足缺失后清理源文件",
+                            batch_id=batch_id,
+                        ))
                     except Exception: pass
 
-                # delete_book 已把文件与记录移入应用回收站；这里兜底处理
-                # 没有书库记录的源文件，避免真删除后无法恢复
-                if file_path and os.path.exists(file_path):
+                # delete_book 已把文件与记录移入应用回收站；这里仅兜底处理
+                # 删除失败的源文件，避免同一批次重复登记回收站条目
+                if file_path and not trashed and os.path.exists(file_path):
                     try:
                         from src.core.recycle_bin import recycle_book
                         recycle_book(
                             self.db_manager, file_path, delete_file=True,
                             operation="delete", reason="补足缺失后清理源文件",
+                            batch_id=batch_id,
                         )
                     except Exception:
                         pass
@@ -2490,7 +2568,7 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
 
     @on(Button.Pressed, "#fm-confirm-btn")
     def on_confirm_merge(self):
-        self._execute_merge()
+        self._confirm_merge_with_preview()
 
     # ─── 快捷键 ─────────────────────────────────────────
 

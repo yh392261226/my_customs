@@ -29,6 +29,7 @@ from src.core.database_manager import DatabaseManager
 from src.locales.i18n_manager import get_global_i18n
 from src.utils.auto_crawl import AutoCrawlError, collect_book_urls
 from src.utils.logger import get_logger
+from src.utils.network_checker import build_proxy_url, check_proxy
 from src.utils.novel_id_extractor import extract_novel_ids
 
 logger = get_logger(__name__)
@@ -43,12 +44,19 @@ def _is_enabled(value: Any) -> bool:
     return bool(value)
 
 
+def disabled_proxy_config() -> Dict[str, Any]:
+    """返回一份独立的「不使用代理」配置（纯函数，避免共享可变字典）。"""
+    return {"enabled": False, "proxy_url": ""}
+
+
 class OneClickCrawlManager:
     """App 级一键爬取调度器（每个 App 实例一份）。"""
 
-    def __init__(self, app: Any) -> None:
+    def __init__(self, app: Any, *, proxy_checker: Optional[Any] = None) -> None:
         self.app = app
         self.db = DatabaseManager()
+        # P3.12：探测入口可注入，缺省复用 P3.11 的公共 check_proxy
+        self._proxy_checker = proxy_checker or check_proxy
         self._lock = threading.Lock()
         self._running = False
         self._run_seq = 0
@@ -131,7 +139,13 @@ class OneClickCrawlManager:
                 self._notify("one_click_crawl.site_no_url", name=name, severity="warning")
                 return
 
-            proxy_config = self._build_proxy_config(site)
+            proxy_config, proxy_reason = self._build_proxy_config(site)
+            if proxy_reason:
+                logger.warning(f"一键爬取 [{name}] 跳过代理: {proxy_reason}")
+                self._notify(
+                    "one_click_crawl.proxy_disabled", name=name,
+                    reason=proxy_reason, severity="warning",
+                )
             urls = collect_book_urls(site, proxy_config)
             book_ids = extract_novel_ids(urls, site)
             book_ids = self._filter_new_ids(site_id, book_ids)
@@ -159,32 +173,41 @@ class OneClickCrawlManager:
             if not handed_off:
                 self._site_finished(seq)
 
-    def _build_proxy_config(self, site: Dict[str, Any]) -> Dict[str, Any]:
-        """构造该站点的代理配置（与爬取管理页的代理检查逻辑一致）。"""
+    def _build_proxy_config(self, site: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
+        """构造站点代理配置，返回 ``(config, reason)``。
+
+        P3.12：复用 P3.11 的公共 ``check_proxy``（本方法在一键爬取的站点后台
+        线程执行，不会阻塞 UI）。代理不可用、配置不完整或探测抛错时统一降级为
+        直连，并返回具体原因，供调用方写日志与 App 级通知。
+        """
         if not _is_enabled(site.get("proxy_enabled")):
-            return {"enabled": False, "proxy_url": ""}
+            return disabled_proxy_config(), ""
         try:
             proxy = self.db.get_enabled_proxy()
         except Exception as e:
             logger.error(f"读取代理设置失败: {e}")
-            proxy = None
+            return disabled_proxy_config(), f"读取代理设置失败: {e}"
         if not proxy:
-            logger.warning("站点已启用代理但没有可用代理设置，本次不使用代理")
-            return {"enabled": False, "proxy_url": ""}
+            return disabled_proxy_config(), "站点已启用代理但没有可用代理设置"
 
-        proxy_url = str(proxy.get("proxy_url") or "").strip()
+        proxy_url = build_proxy_url(proxy)
         if not proxy_url:
-            proxy_type = str(proxy.get("type") or "http").strip().lower()
-            host = str(proxy.get("host") or "").strip()
-            port = str(proxy.get("port") or "").strip()
-            username = str(proxy.get("username") or "").strip()
-            password = str(proxy.get("password") or "").strip()
-            if not host or not port:
-                logger.warning("代理配置缺少 host/port，本次不使用代理")
-                return {"enabled": False, "proxy_url": ""}
-            auth = f"{username}:{password}@" if username and password else ""
-            proxy_url = f"{proxy_type}://{auth}{host}:{port}"
-        return {"enabled": True, "proxy_url": proxy_url, "name": proxy.get("name", "")}
+            return disabled_proxy_config(), "代理配置缺少 host/port 且未提供 proxy_url"
+
+        config: Dict[str, Any] = {
+            "enabled": True,
+            "proxy_url": proxy_url,
+            "name": proxy.get("name", ""),
+        }
+        try:
+            result = self._proxy_checker(config)
+        except Exception as e:
+            logger.error(f"代理探测异常: {e}")
+            return disabled_proxy_config(), f"代理探测异常: {e}"
+        if result is None or not getattr(result, "ok", False):
+            detail = str(getattr(result, "message", "") or "未知原因")
+            return disabled_proxy_config(), f"代理 {proxy_url} 不可用（{detail}）"
+        return config, ""
 
     def _filter_new_ids(self, site_id: int, book_ids: List[str]) -> List[str]:
         """剔除已爬取过的短篇书籍；连载书籍保留以便增量更新。"""

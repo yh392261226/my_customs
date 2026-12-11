@@ -87,7 +87,7 @@ Footer {
 }
 
 .bookshelf-screen .bookshelf-sort-order {
-    width: 15%;
+    width: 10%;
     min-width: 15;
     height: 3;
     background: $surface;
@@ -106,7 +106,7 @@ Footer {
 }
 
 .bookshelf-screen .bookshelf-search-select {
-    width: 15%;
+    width: 10%;
     min-width: 15;
     height: 3;
     background: $surface;
@@ -115,7 +115,7 @@ Footer {
 }
 
 .bookshelf-screen .bookshelf-source-select {
-    width: 15%;
+    width: 10%;
     min-width: 15;
     height: 3;
     background: $surface;

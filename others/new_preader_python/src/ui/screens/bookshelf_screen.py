@@ -9,7 +9,7 @@ import unicodedata
 from typing import Dict, Any, Optional, List, ClassVar, Set
 from webbrowser import get
 from src.core import book
-from src.core.book import Book
+from src.core.book import Book, READING_STATUS_VALUES, normalize_reading_status
 from dataclasses import dataclass
 
 from textual.app import ComposeResult
@@ -24,7 +24,9 @@ from textual import on, events
 from src.locales.i18n_manager import get_global_i18n
 from src.themes.theme_manager import ThemeManager
 from src.core.bookshelf import Bookshelf
-from src.core.book_manager import BookManager
+from src.core.book_manager import BookManager, ImportOutcome
+from src.core.book_query import BookSearchSpec, series_group_key
+from src.ui.widgets.filter_bar import FilterBar
 from src.core.library_filter import LibraryFilter, matches_book
 from src.core.statistics_direct import StatisticsManagerDirect
 
@@ -41,6 +43,7 @@ from src.ui.styles.style_manager import apply_style_isolation
 from src.config.default_config import SUPPORTED_FORMATS
 from src.utils.logger import get_logger
 from src.utils.string_utils import normalize_match_text
+from src.utils.cache_utils import TTLLRUCache, make_cache_key
 
 logger = get_logger(__name__)
 
@@ -115,6 +118,14 @@ class BookshelfScreen(Screen[None]):
         # 设置类的TITLE属性
         self.__class__.TITLE = self.title
         self.logger = get_logger(__name__)
+        # P5.2：筛选状态收敛到 P2.23 FilterBar.get_filters() 结构，
+        # 页面不再散落地维护 keyword/format/author 三套局部变量。
+        self._filter_state = FilterBar(
+            fields=("keyword", "format", "author", "category")
+        )
+        # P5.15：书库健康面板点击类别后，按路径集合做 UI 侧后置筛选
+        self._health_paths: Optional[frozenset] = None
+        self._health_key = ""
         
         # 初始化序号到书籍路径的映射
         self._book_index_mapping: Dict[str, str] = {}
@@ -128,14 +139,16 @@ class BookshelfScreen(Screen[None]):
         self._all_books: List[Book] = []
         
         # 分页优化：缓存和性能相关
-        self._books_cache: Dict[str, List[Book]] = {}  # 缓存搜索结果
-        self._last_cache_key = ""  # 上次缓存键
-        self._cache_timestamp = 0  # 缓存时间戳
+        # P5.4：淘汰顺序与 TTL 统一交给 P2.29 TTLLRUCache，页面不再自写 LRU。
         self._cache_ttl = 300  # 缓存有效期（秒）
         self._cache_max_size = 1000  # 最大缓存条目数
+        self._books_cache = TTLLRUCache(
+            max_size=self._cache_max_size, ttl_seconds=self._cache_ttl
+        )
+        self._last_cache_key = ""  # 上次缓存键
         self._cache_hits = 0  # 缓存命中次数
         self._cache_misses = 0  # 缓存未命中次数
-        self._cache_eviction_policy = "lru"  # 缓存淘汰策略
+        self._cache_eviction_policy = "ttl_lru"  # 由公共缓存类实现
         self._cache_memory_limit = 100 * 1024 * 1024  # 内存限制100MB
         
         # 表格初始化状态
@@ -152,6 +165,7 @@ class BookshelfScreen(Screen[None]):
             (get_global_i18n().t("common.progress"), "progress"),
             (get_global_i18n().t("common.tag"), "tags"),
             (get_global_i18n().t("common.categories"), "categories"),
+            (get_global_i18n().t("bookshelf.status_column"), "reading_status"),  # P5.14 阅读状态列
             (get_global_i18n().t("common.set_categories"), "categories_action"),
             (get_global_i18n().t("common.read"), "read_action"),  # 阅读按钮列
             (get_global_i18n().t("common.browser"), "browser_read_action"),  # 浏览器阅读按钮列
@@ -220,6 +234,7 @@ class BookshelfScreen(Screen[None]):
             (get_global_i18n().t("bookshelf.last_read"), 'last_read'),
             (get_global_i18n().t("common.progress"), 'progress'),
             (get_global_i18n().t("bookshelf.file_size"), 'file_size'),
+            (get_global_i18n().t("bookshelf.group_by_series"), 'series'),  # P5.14 按丛书分组
         ]
         sort_order_options = [
             (get_global_i18n().t("sort.ascending"), "asc"),
@@ -241,6 +256,11 @@ class BookshelfScreen(Screen[None]):
                         Button(get_global_i18n().t("recycle_bin.open"), id="recycle-bin-btn", classes="btn"),
                         Button(get_global_i18n().t("common.get_books"), id="get-books-btn", classes="btn"),
                         Button(get_global_i18n().t("common.refresh"), id="refresh-btn", classes="btn"),
+                        # P5.12：智能书单的两个入口（保存当前筛选 / 打开书单列表）
+                        Button(get_global_i18n().t("smart_booklist.save_entry"), id="save-smart-booklist-btn", classes="btn"),
+                        Button(get_global_i18n().t("smart_booklist.list_entry"), id="smart-booklist-btn", classes="btn"),
+                        # P5.15：书库健康面板入口
+                        Button(get_global_i18n().t("bookshelf.health_entry"), id="library-health-btn", classes="btn"),
                         Button(get_global_i18n().t("common.back"), id="back-btn", classes="btn"),
                         id="bookshelf-toolbar",
                         classes="btn-row"
@@ -281,6 +301,15 @@ class BookshelfScreen(Screen[None]):
                             options=author_options,
                             value="all",
                             prompt=get_global_i18n().t("bookshelf.select_source"),
+                            classes="bookshelf-source-select"
+                        ),
+                        # P5.14：阅读状态筛选（未读/在读/已读/搁置）
+                        Select(
+                            id="bookshelf-status-filter",
+                            options=[(get_global_i18n().t("bookshelf.all_statuses"), "all")]
+                                    + [(s, s) for s in READING_STATUS_VALUES],
+                            value="all",
+                            prompt=get_global_i18n().t("bookshelf.status_column"),
                             classes="bookshelf-source-select"
                         ),
                         Button(get_global_i18n().t("library_filter.button"), id="filter-btn", classes="btn bookshelf-search-btn"),
@@ -497,6 +526,142 @@ class BookshelfScreen(Screen[None]):
             pass
         return keys
     
+    def _filter_books_by_state(
+        self,
+        all_books: List[Book],
+        search_keyword: str = "",
+        search_format: str = "all",
+        search_author: str = "all",
+    ) -> List[Book]:
+        """P5.2 书架筛选单一入口：统一检索 + UI 专属后置条件。
+
+        多关键词解析、简繁/大小写归一化、格式/作者/分类比对与排序全部由
+        `Bookshelf.search_books()`（内部复用 `src.core.book_query` 纯函数）完成；
+        页面只保留依赖阅读信息或运行时状态的后置条件，不再自行拼一套筛选逻辑。
+        """
+        def clean(value: Any, default: str = "") -> str:
+            if value is None or value == "" or value == "all":
+                return default
+            if hasattr(value, "value") and getattr(value, "value", "") == "":
+                return default
+            return str(value)
+
+        active = self._filter_state.get_filters()
+        active.update({
+            "keyword": str(search_keyword or ""),
+            "format": clean(search_format),
+            "author": clean(search_author),
+        })
+        self._filter_state.set_filters(active)
+        spec = BookSearchSpec.from_filters(self._filter_state.get_filters())
+
+        matched = self.bookshelf.search_books(
+            query=str(search_keyword or ""),
+            filters=self._filter_state.get_filters(),
+            sort=spec.sort,
+        )
+        # DB 命中集合只决定「哪些书通过筛选」；复用书架内存对象以保留
+        # file_not_found 标记、正文缓存等运行时状态。
+        by_path = {book.path: book for book in all_books}
+        filtered = [by_path.get(getattr(book, "path", ""), book) for book in matched]
+
+        # T 键同类搜索：按规范化核心书名键精确匹配（UI 专属条件）
+        similar_core = getattr(self, "_similar_search_core", "")
+        if similar_core:
+            filtered = [
+                book for book in filtered
+                if normalize_book_title(getattr(book, "title", "") or "") == similar_core
+            ]
+
+        # 数据完整性 / 阅读状态：依赖阅读信息，保留为 UI 侧后置条件
+        library_condition = getattr(self, "_library_filter", None)
+        if library_condition and not library_condition.is_empty():
+            filtered = [
+                book for book in filtered
+                if matches_book(
+                    book,
+                    library_condition,
+                    reading_info_getter=self.bookshelf.get_book_reading_info,
+                )
+            ]
+
+        # P5.15：书库健康面板选中的类别，按报告给出的书籍路径集合收敛结果
+        health_paths = getattr(self, "_health_paths", None)
+        if health_paths is not None:
+            filtered = [
+                book for book in filtered
+                if getattr(book, "path", "") in health_paths
+            ]
+        return filtered
+
+    def _build_book_row_data(
+        self,
+        book: Book,
+        *,
+        index: int,
+        last_read: str,
+        progress: float,
+        tags_display: str,
+        categories_display: str,
+        row_key: Optional[str] = None,
+        permission_checker: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """P5.5 行构建单一真源：统一缺文件标记与权限按钮处理。
+
+        搜索结果、分页结果、主列表三条路径此前各写了一遍按钮判断，且其中
+        两条漏了权限检查、缺文件标记文案也不一致；统一后同一本书在任何
+        路径下显示完全相同。
+        """
+        missing = bool(getattr(book, "file_not_found", False))
+        try:
+            checker = permission_checker or getattr(
+                self.app, "has_permission", lambda key: True
+            )
+        except Exception:
+            checker = permission_checker or (lambda key: True)
+        i18n = get_global_i18n()
+        from src.utils.file_utils import FileUtils
+        size_display = (
+            FileUtils.format_file_size(book.file_size)
+            if getattr(book, "file_size", None) else ""
+        )
+
+        def action(label: str, *, require_file: bool = True,
+                   permission: Optional[str] = None) -> str:
+            if require_file and missing:
+                return ""
+            if permission and not checker(permission):
+                return ""
+            return f"[{i18n.t(label)}]"
+
+        row_data: Dict[str, Any] = {
+            "id": str(index),
+            "title": f"[书籍文件不存在] {book.title}" if missing else book.title,
+            "author": book.author,
+            "format": book.format.upper(),
+            "size": size_display,
+            "last_read": last_read,
+            "progress": f"{progress:.1f}%",
+            "tags": tags_display,
+            "categories": categories_display,
+            "reading_status": normalize_reading_status(getattr(book, "reading_status", "")),
+            "series": str(getattr(book, "series", "") or ""),
+            "categories_action": f"[{i18n.t('common.set_categories')}]",
+            "read_action": action("common.read", permission="bookshelf.read"),
+            "browser_read_action": action("common.browser", permission="bookshelf.read"),
+            "view_action": action("common.view_file", permission="bookshelf.view_file"),
+            "rename_action": action("common.rename"),
+            "preview_action": action("common.preview"),
+            "delete_action": action(
+                "common.delete", require_file=False, permission="bookshelf.delete_book"
+            ),
+            "details_action": f"[{i18n.t('book_details.view_details')}]",
+        }
+        if row_key is not None:
+            row_data["_row_key"] = row_key
+            row_data["_global_index"] = index
+        return row_data
+
     def _load_books(self, search_keyword: str = "", search_format: str = "all", search_author: str = "all", from_search: bool = False) -> None:
         """加载书籍数据
         
@@ -658,138 +823,12 @@ class BookshelfScreen(Screen[None]):
                 all_books = list(self.bookshelf.books.values())
                 filtered_books = []
             
-            # 支持多关键词搜索（逗号分隔，支持AND/OR逻辑）
-            # 格式: "关键词1,关键词2" (OR逻辑) 或 "关键词1+关键词2" (AND逻辑)
-            # 智能拆分：除逗号/加号外，书名中常见的连接符号（. - _ —— 空格 等）
-            # 也会拆成独立词元并各自规范化，要求所有词元同时命中（AND），
-            # 避免「三体.黑暗森林」被截断成「三体」后搜出一堆无关书。
-            keywords = []
-            search_logic = "or"  # 默认OR逻辑
-            
-            if search_keyword:
-                if "+" in search_keyword:
-                    # AND逻辑: 关键词1+关键词2
-                    keywords = [k.strip() for k in search_keyword.split("+") if k.strip()]
-                    search_logic = "and"
-                else:
-                    # OR逻辑: 关键词1,关键词2
-                    keywords = [k.strip() for k in search_keyword.split(",") if k.strip()]
-                    search_logic = "or"
-                # 进一步按书名连接符号拆词元并规范化（空词元丢弃）。
-                # 注意：这里必须用 normalize_search_keyword 而非 normalize_book_title——
-                # 后者会删光标点（「小明，小红，小蓝的假日」→「小明小红小蓝的假日」），
-                # 而字段侧 normalize_match_text 保留逗号，导致永远匹配不上。
-                split_tokens = []
-                for kw in keywords:
-                    for tok in re.split(r'[\s.\-—－~～_·、]+', kw):
-                        tok = tok.strip()
-                        if not tok:
-                            continue
-                        norm = normalize_search_keyword(tok)
-                        split_tokens.append(norm if norm else tok.lower())
-                keywords = [t for t in split_tokens if t]
-            
-            # 处理search_format参数，确保正确处理NoSelection对象
-            actual_search_format = "all"
-            if search_format != "all" and search_format is not None:
-                # 检查是否是空值或NoSelection对象
-                if search_format == "" or (hasattr(search_format, 'value') and getattr(search_format, 'value', '') == ""):
-                    actual_search_format = "all"
-                else:
-                    # 确保search_format是字符串类型
-                    actual_search_format = str(search_format) if search_format else "all"
-            
-            # 处理search_author参数，确保正确处理NoSelection对象
-            actual_search_author = "all"
-            if search_author != "all" and search_author is not None:
-                # 检查是否是空值或NoSelection对象
-                if search_author == "" or (hasattr(search_author, 'value') and getattr(search_author, 'value', '') == ""):
-                    actual_search_author = "all"
-                else:
-                    # 确保search_author是字符串类型
-                    actual_search_author = str(search_author) if search_author else "all"
-            
-            # 数据完整性 / 阅读状态筛选（无作者、无标签、无文件等）
-            library_condition = getattr(self, "_library_filter", None)
-            has_library_condition = bool(
-                library_condition and not library_condition.is_empty()
+            # P5.2：筛选统一走 Bookshelf.search_books()，页面不再自行筛选。
+            filtered_books = self._filter_books_by_state(
+                all_books, search_keyword, search_format, search_author
             )
+            self._show_loading_animation(f"{get_global_i18n().t('book_on_loadding')}", progress=60)
 
-            # T 键同类搜索：按规范化核心书名键精确匹配，只保留同一本书的其他章节。
-            # 用键相等而非子串包含，避免短名（如「沉沦」）命中大量无关书。
-            if getattr(self, '_similar_search_core', ''):
-                core = self._similar_search_core
-                filtered_books = [
-                    b for b in all_books
-                    if normalize_book_title(getattr(b, 'title', '') or '') == core
-                ]
-                self._show_loading_animation(f"{get_global_i18n().t('book_on_loadding')}", progress=60)
-            # 性能优化：批量处理书籍筛选
-            elif (actual_search_format == "all" and actual_search_author == "all"
-                    and not keywords and not has_library_condition):
-                # 没有搜索条件时，直接使用所有书籍
-                filtered_books = all_books
-                # 更新进度：筛选完成
-                self._show_loading_animation(f"{get_global_i18n().t('book_on_loadding')}", progress=40)
-            else:
-                # 有搜索条件时进行筛选
-                total_books = len(all_books)
-                filtered_books = []
-                # 搜索词/作者的归一化与书籍无关，循环外计算一次即可（原先每本书重复计算）
-                normalized_keywords = [normalize_match_text(k) for k in keywords] if keywords else []
-                normalized_author = (
-                    normalize_match_text(actual_search_author)
-                    if actual_search_author != "all" else ""
-                )
-                for i, book in enumerate(all_books):
-                    # 更新筛选进度
-                    if i % 10 == 0:  # 每10本书更新一次进度
-                        progress = 40 + (i / total_books * 20)  # 40% - 60%
-                        self._show_loading_animation(f"{get_global_i18n().t('book_on_loadding')}", progress=progress)
-                    
-                    # 检查文件格式
-                    format_match = True
-                    
-                    if actual_search_format != "all":
-                        # 书籍的format包含点号（如.txt），下拉框值没有点号（如txt）
-                        book_format_without_dot = book.format.lower().lstrip('.')
-                        format_match = book_format_without_dot == actual_search_format.lower()
-                    
-                    # 检查作者匹配（简繁 / 大小写统一后再比较）
-                    author_match = True
-                    if actual_search_author != "all":
-                        author_match = normalize_match_text(book.author) == normalized_author
-                    
-                    # 检查关键词匹配
-                    keyword_match = False
-                    if format_match and author_match:
-                        if keywords:
-                            normalized_fields = (
-                                normalize_match_text(getattr(book, 'title', '') or ''),
-                                normalize_match_text(getattr(book, 'author', '') or ''),
-                                normalize_match_text(getattr(book, 'pinyin', '') or ''),
-                                normalize_match_text(getattr(book, 'tags', '') or ''),
-                            )
-                            matched = [
-                                any(k and k in field for field in normalized_fields)
-                                for k in normalized_keywords
-                            ]
-                            keyword_match = all(matched) if search_logic == "and" else any(matched)
-                        else:
-                            # 没有关键词时，只按格式和作者筛选
-                            keyword_match = True
-                    
-                    condition_match = True
-                    if has_library_condition and keyword_match and author_match and format_match:
-                        condition_match = matches_book(
-                            book,
-                            library_condition,
-                            reading_info_getter=self.bookshelf.get_book_reading_info,
-                        )
-
-                    if keyword_match and author_match and format_match and condition_match:
-                        filtered_books.append(book)
-            
             # 更新进度：排序开始
             self._show_loading_animation(f"{get_global_i18n().t('book_on_loadding')}", progress=60)
 
@@ -902,53 +941,15 @@ class BookshelfScreen(Screen[None]):
                 table._cell_tooltips[(row_key, "categories")] = categories_full
             categories_display = self._format_categories(categories_full)
             
-            # 如果文件不存在，在标题前添加标记
-            display_title = book.title
-            if getattr(book, 'file_not_found', False):
-                display_title = f"[🈚] {book.title}"
-            
-            # 添加基础列数据
-            from src.utils.file_utils import FileUtils
-            size_display = FileUtils.format_file_size(book.file_size) if hasattr(book, 'file_size') and book.file_size else ""
-            
-            # 构建行数据
-            row_data = {
-                'id': str(global_index),  # 添加ID列显示全局索引
-                'title': display_title,
-                'author': book.author,
-                'format': book.format.upper(),
-                'size': size_display,
-                'last_read': last_read,
-                'progress': f"{progress:.1f}%",
-                'tags': tags_display,
-                'categories': categories_display,
-                'categories_action': f"[{get_global_i18n().t('common.set_categories')}]",
-                'read_action': '',
-                'browser_read_action': '',
-                'view_action': '',
-                'rename_action': '',
-                'preview_action': '',
-                'delete_action': '',
-                'details_action': f"[{get_global_i18n().t('book_details.view_details')}]",
-                '_row_key': row_key,  # 添加行键信息用于虚拟滚动组件
-                '_global_index': global_index  # 添加全局索引用于显示
-            }
-            
-            # 根据权限设置操作按钮
-            if getattr(self.app, "has_permission", lambda k: True)("bookshelf.read") and not getattr(book, 'file_not_found', False):
-                row_data['read_action'] = f"[{get_global_i18n().t('common.read')}]"
-                row_data['browser_read_action'] = f"[{get_global_i18n().t('common.browser')}]"
-            
-            if getattr(self.app, "has_permission", lambda k: True)("bookshelf.view_file") and not getattr(book, 'file_not_found', False):
-                row_data['view_action'] = f"[{get_global_i18n().t('common.view_file')}]"
-            
-            if not getattr(book, 'file_not_found', False):
-                row_data['rename_action'] = f"[{get_global_i18n().t('common.rename')}]"
-                row_data['preview_action'] = f"[{get_global_i18n().t('common.preview')}]"
-            
-            if getattr(self.app, "has_permission", lambda k: True)("bookshelf.delete_book"):
-                row_data['delete_action'] = f"[{get_global_i18n().t('common.delete')}]"
-            
+            row_data = self._build_book_row_data(
+                book,
+                index=global_index,
+                last_read=last_read,
+                progress=progress,
+                tags_display=tags_display,
+                categories_display=categories_display,
+                row_key=row_key,
+            )
             virtual_data.append(row_data)
         
         # 填充表格数据
@@ -1132,6 +1133,17 @@ class BookshelfScreen(Screen[None]):
             # 确保author_value是字符串类型
             self._search_author = str(author_value) if author_value else "all"
 
+        # P5.14：阅读状态写入统一筛选状态，由 Bookshelf.search_books 的
+        # book_matches_filters 精筛，同时纳入 P5.3 缓存 key 的 filter_signature。
+        try:
+            status_value = self.query_one("#bookshelf-status-filter", Select).value
+        except Exception:
+            status_value = "all"
+        status_text = "" if str(status_value) in ("", "all", "None", "Select.BLANK") else normalize_reading_status(status_value)
+        status_filters = self._filter_state.get_filters()
+        status_filters["reading_status"] = status_text
+        self._filter_state.set_filters(status_filters)
+
         # 高级筛选条件（self._library_filter）仅由「筛选」对话框设置，
         # 此处不再受下拉框影响，直接沿用上次确定的值。
 
@@ -1250,7 +1262,7 @@ class BookshelfScreen(Screen[None]):
             else:
                 self.notify(get_global_i18n().t("bookshelf.np_sort"), severity="warning")
         elif event.button.id == "batch-ops-btn":
-            if getattr(self.app, "has_permission", lambda k: True)("bookshelf.delete_book"):
+            if getattr(self.app, "has_permission", lambda k: True)("bookshelf.batch_ops"):
                 self._show_batch_ops_menu()
             else:
                 self.notify(get_global_i18n().t("bookshelf.np_opts"), severity="warning")
@@ -1260,6 +1272,17 @@ class BookshelfScreen(Screen[None]):
             self._show_library_filter()
         elif event.button.id == "similar-books-btn":
             self._show_similar_books()
+        elif event.button.id in ("save-smart-booklist-btn", "smart-booklist-btn"):
+            if getattr(self.app, "has_permission", lambda k: True)("bookshelf.read"):
+                focus = "save" if event.button.id == "save-smart-booklist-btn" else "list"
+                self._show_smart_booklist_dialog(focus)
+            else:
+                self.notify(get_global_i18n().t("bookshelf.np_search"), severity="warning")
+        elif event.button.id == "library-health-btn":
+            if getattr(self.app, "has_permission", lambda k: True)("bookshelf.read"):
+                self.app.push_screen("library_health", self._apply_health_paths)
+            else:
+                self.notify(get_global_i18n().t("bookshelf.np_search"), severity="warning")
         elif event.button.id == "refresh-btn":
             if getattr(self.app, "has_permission", lambda k: True)("bookshelf.read"):
                 self._refresh_bookshelf()
@@ -1299,6 +1322,9 @@ class BookshelfScreen(Screen[None]):
         if event.select.id == "bookshelf-source-filter" :
             logger.info("来源下拉框选择变化")
             self._perform_search()
+        if event.select.id == "bookshelf-status-filter":
+            # P5.14：状态变化立即重跑统一搜索
+            self._perform_search()
         
         # 处理排序选择变化
         if event.select.id in ["sort-key-radio", "sort-order-radio"]:
@@ -1333,7 +1359,8 @@ class BookshelfScreen(Screen[None]):
                 "add_date": "add_date",
                 "last_read": "last_read_date",
                 "progress": "progress",
-                "file_size": "file_size"
+                "file_size": "file_size",
+                "series": "series"  # P5.14 按丛书分组
             }
 
             actual_sort_key = key_mapping.get(sort_key, "title")
@@ -1472,55 +1499,14 @@ class BookshelfScreen(Screen[None]):
                     table._cell_tooltips[(row_key, "categories")] = categories_full
                 categories_display = self._format_categories(categories_full)
                 
-                # 添加操作按钮
-                # 文件不存在时，不显示阅读、浏览器阅读、查看文件、重命名、预览按钮
-                if getattr(book, 'file_not_found', False):
-                    read_button = ""
-                    browser_read_button = ""
-                    view_file_button = ""
-                    rename_button = ""
-                    preview_button = ""
-                    delete_button = f"[{get_global_i18n().t('common.delete')}]"
-                else:
-                    read_button = f"[{get_global_i18n().t('common.read')}]"
-                    browser_read_button = f"[{get_global_i18n().t('common.browser')}]"
-                    view_file_button = f"[{get_global_i18n().t('common.view_file')}]"
-                    rename_button = f"[{get_global_i18n().t('common.rename')}]"
-                    preview_button = f"[{get_global_i18n().t('common.preview')}]"
-                    delete_button = f"[{get_global_i18n().t('common.delete')}]"
-                # 查看详情按钮（只读，始终显示）
-                details_button = f"[{get_global_i18n().t('book_details.view_details')}]"
-                
-                # 如果文件不存在，在标题前添加标记
-                display_title = book.title
-                if getattr(book, 'file_not_found', False):
-                    display_title = f"[书籍文件不存在] {book.title}"
-                
-                # 格式化文件大小显示
-                from src.utils.file_utils import FileUtils
-                size_display = FileUtils.format_file_size(book.file_size) if hasattr(book, 'file_size') and book.file_size else ""
-                
-                # 以「列键 -> 值」字典构建整行数据，再按表格实际存在的列顺序取值，
-                # 这样即使按权限过滤了部分操作列也能保证行值与列一一对应。
-                row_data = {
-                    "id": str(global_index),
-                    "title": display_title,
-                    "author": book.author,
-                    "format": book.format.upper(),
-                    "size": size_display,
-                    "last_read": last_read,
-                    "progress": f"{progress:.1f}%",
-                    "tags": tags_display,
-                    "categories": categories_display,
-                    "categories_action": f"[{get_global_i18n().t('common.set_categories')}]",
-                    "read_action": read_button,
-                    "browser_read_action": browser_read_button,
-                    "view_action": view_file_button,
-                    "rename_action": rename_button,
-                    "preview_action": preview_button,
-                    "delete_action": delete_button,
-                    "details_action": details_button,
-                }
+                row_data = self._build_book_row_data(
+                    book,
+                    index=global_index,
+                    last_read=last_read,
+                    progress=progress,
+                    tags_display=tags_display,
+                    categories_display=categories_display,
+                )
                 table.add_row(
                     *[row_data[k] for k in self._visible_column_keys(table)],
                     key=f"{book.path}_{global_index}"  # 使用唯一的key，避免重复（book.path + 索引）
@@ -1669,6 +1655,10 @@ class BookshelfScreen(Screen[None]):
         elif column_key == "categories":
             # 分类排序
             return " | ".join(getattr(book, "categories", []) or [])
+        elif column_key == "series":
+            # P5.14 按丛书分组：复用纯函数的「丛书名 + 序号」复合键，
+            # 让既有完成后置/缓存排序四处调用都得到一致的分组顺序。
+            return series_group_key(book)
         elif column_key == "add_date":
             # 添加日期排序
             from datetime import datetime
@@ -2436,7 +2426,57 @@ class BookshelfScreen(Screen[None]):
         from src.ui.dialogs.search_dialog import SearchDialog
         dialog = SearchDialog(self.theme_manager, bookshelf=self.bookshelf)
         self.app.push_screen(dialog, handle_search_result)
-        
+
+    def _apply_health_paths(self, result: Optional[Dict[str, Any]]) -> None:
+        """P5.15：接收健康面板返回的类别与路径，回到书架页重跑统一搜索。"""
+        if not result:
+            return
+        self._health_paths = frozenset(result.get("paths") or ())
+        self._health_key = str(result.get("key") or "")
+        self._perform_search()
+        self.notify(
+            f"{get_global_i18n().t('library_health.jumped')}"
+            f"{get_global_i18n().t(f'library_health.cat_{self._health_key}')}"
+            f" ({len(self._health_paths)})"
+        )
+
+    def _show_smart_booklist_dialog(self, focus: str = "list") -> None:
+        """P5.12：保存当前筛选 / 打开智能书单列表，DB 读写统一交给对话框。"""
+        from src.ui.dialogs.smart_booklist_dialog import SmartBooklistDialog
+
+        db_manager = getattr(self.bookshelf, "db_manager", None)
+        if db_manager is None:
+            self.notify(get_global_i18n().t("smart_booklist.no_db"), severity="warning")
+            return
+        dialog = SmartBooklistDialog(
+            db_manager, self._filter_state.get_filters(), focus=focus
+        )
+        self.app.push_screen(dialog, self._apply_smart_booklist)
+
+    def _apply_smart_booklist(self, result: Optional[Dict[str, Any]]) -> None:
+        """P5.12：套用书单条件到可见控件，再走统一搜索入口（不另写筛选逻辑）。"""
+        if not result:
+            return
+        filters = dict(result.get("filters") or {})
+        self._filter_state.set_filters(filters)
+        try:
+            self.query_one("#bookshelf-search-input", Input).value = filters.get("keyword", "")
+        except Exception as e:
+            logger.debug(f"回填书单关键词失败: {e}")
+        # Select 只接受 options 内的值；不在选项里的条件静默跳过，避免空白 Select。
+        for selector, key in (
+            ("#bookshelf-format-filter", "format"),
+            ("#bookshelf-source-filter", "author"),
+            ("#bookshelf-status-filter", "reading_status"),
+        ):
+            value = filters.get(key, "") or "all"
+            try:
+                self.query_one(selector, Select).value = value
+            except Exception as e:
+                logger.debug(f"回填书单 {key} 失败: {e}")
+        self._perform_search()
+        self.notify(f"{get_global_i18n().t('smart_booklist.applied')}{result.get('name', '')}")
+
     def _show_sort_menu(self) -> None:
         """显示排序菜单"""
         def handle_sort_result(result: Optional[Dict[str, Any]]) -> None:
@@ -2519,55 +2559,14 @@ class BookshelfScreen(Screen[None]):
                         table._cell_tooltips[(row_key, "categories")] = categories_full
                     categories_display = self._format_categories(categories_full)
 
-                    # 添加操作按钮
-                    # 文件不存在时，不显示阅读、浏览器阅读、查看文件、重命名、预览按钮
-                    if getattr(book, 'file_not_found', False):
-                        read_button = ""
-                        browser_read_button = ""
-                        view_file_button = ""
-                        rename_button = ""
-                        preview_button = ""
-                        delete_button = f"[{get_global_i18n().t('common.delete')}]"
-                    else:
-                        read_button = f"[{get_global_i18n().t('common.read')}]"
-                        browser_read_button = f"[{get_global_i18n().t('common.browser')}]"
-                        view_file_button = f"[{get_global_i18n().t('common.view_file')}]"
-                        rename_button = f"[{get_global_i18n().t('common.rename')}]"
-                        preview_button = f"[{get_global_i18n().t('common.preview')}]"
-                        delete_button = f"[{get_global_i18n().t('common.delete')}]"
-                    # 查看详情按钮（只读，始终显示）
-                    details_button = f"[{get_global_i18n().t('book_details.view_details')}]"
-
-                    # 如果文件不存在，在标题前添加标记
-                    display_title = book.title
-                    if getattr(book, 'file_not_found', False):
-                        display_title = f"[书籍文件不存在] {book.title}"
-
-                    # 格式化文件大小显示
-                    from src.utils.file_utils import FileUtils
-                    size_display = FileUtils.format_file_size(book.file_size) if hasattr(book, 'file_size') and book.file_size else ""
-
-                    # 以「列键 -> 值」字典构建整行数据，再按表格实际存在的列顺序取值，
-                    # 保证行值与列一一对应（兼容按权限过滤操作列）。
-                    row_data = {
-                        "id": str(index),
-                        "title": display_title,
-                        "author": book.author,
-                        "format": book.format.upper(),
-                        "size": size_display,
-                        "last_read": last_read,
-                        "progress": f"{progress:.1f}%",
-                        "tags": tags_display,
-                        "categories": categories_display,
-                        "categories_action": f"[{get_global_i18n().t('common.set_categories')}]",
-                        "read_action": read_button,
-                        "browser_read_action": browser_read_button,
-                        "view_action": view_file_button,
-                        "rename_action": rename_button,
-                        "preview_action": preview_button,
-                        "delete_action": delete_button,
-                        "details_action": details_button,
-                    }
+                    row_data = self._build_book_row_data(
+                        book,
+                        index=index,
+                        last_read=last_read,
+                        progress=progress,
+                        tags_display=tags_display,
+                        categories_display=categories_display,
+                    )
                     table.add_row(
                         *[row_data[k] for k in self._visible_column_keys(table)],
                         key=f"{book.path}_{index}"  # 使用唯一的key，避免重复（book.path + 索引）
@@ -2622,7 +2621,7 @@ class BookshelfScreen(Screen[None]):
             sort_btn.display = getattr(self.app, "has_permission", lambda k: True)("bookshelf.read")
             
             batch_ops_btn = self.query_one("#batch-ops-btn", Button)
-            batch_ops_btn.display = getattr(self.app, "has_permission", lambda k: True)("bookshelf.delete_book")
+            batch_ops_btn.display = getattr(self.app, "has_permission", lambda k: True)("bookshelf.batch_ops")
             
             refresh_btn = self.query_one("#refresh-btn", Button)
             refresh_btn.display = getattr(self.app, "has_permission", lambda k: True)("bookshelf.read")
@@ -2643,7 +2642,15 @@ class BookshelfScreen(Screen[None]):
     
     
     def _show_batch_ops_menu(self) -> None:
-        """显示批量操作菜单"""
+        """显示批量操作菜单（P4.22：入口只校验批量操作权限，不再只验删除权限）。"""
+        permission_key = "bookshelf.batch_ops"
+        allowed = bool(getattr(self.app, "has_permission", lambda k: True)(permission_key))
+        logger.info("权限检查: operation=batch_ops_entry permission_key=%s allowed=%s",
+                    permission_key, allowed)
+        if not allowed:
+            self.notify(get_global_i18n().t("bookshelf.np_opts"), severity="warning")
+            return
+
         def handle_batch_ops(result: Optional[Dict[str, Any]]) -> None:
             """处理批量操作结果"""
             if result and result.get("refresh"):
@@ -2764,11 +2771,12 @@ class BookshelfScreen(Screen[None]):
             # 3) 后台逐本导入（add_book 内部会与数据库对比去重并入库）
             added = 0
             failed: List[str] = []
+            outcome = ImportOutcome()
             last_notify = [0]
             last_anim_pct = [-1]
             for i, fp in enumerate(book_files):
                 try:
-                    if self.book_manager.add_book(fp, index_content=False):
+                    if self.book_manager.add_book(fp, index_content=False, outcome=outcome):
                         added += 1
                     else:
                         failed.append(fp)
@@ -2787,16 +2795,17 @@ class BookshelfScreen(Screen[None]):
                     self.app.call_from_thread(lambda m=msg: self.notify(m, severity="information"))
 
             self.app.call_from_thread(self._hide_loading_animation)
+            logger.info("导入明细:\n" + outcome.details_text())
             if added > 0 or not failed:
                 self.app.call_from_thread(
                     lambda: self.notify(
-                        i18n.t("bookshelf.import_done", added=added, failed=len(failed)),
+                        f"{i18n.t('bookshelf.import_done', added=added, failed=len(failed))}\n{outcome.details_text(limit=8)}",
                         severity="information",
                     )
                 )
             else:
                 self.app.call_from_thread(
-                    lambda: self.notify(i18n.t("bookshelf.add_books_failed"), severity="error")
+                    lambda: self.notify(f"{i18n.t('bookshelf.add_books_failed')}\n{outcome.details_text(limit=8)}", severity="error")
                 )
             self.app.call_from_thread(self._refresh_after_import)
 
@@ -2815,11 +2824,12 @@ class BookshelfScreen(Screen[None]):
         def worker() -> None:
             added = 0
             failed: List[str] = []
+            outcome = ImportOutcome()
             last_notify = [0]
             last_anim_pct = [-1]
             for i, fp in enumerate(file_paths):
                 try:
-                    if self.book_manager.add_book(fp, index_content=False):
+                    if self.book_manager.add_book(fp, index_content=False, outcome=outcome):
                         added += 1
                     else:
                         failed.append(fp)
@@ -2837,16 +2847,17 @@ class BookshelfScreen(Screen[None]):
                     self.app.call_from_thread(lambda m=msg: self.notify(m, severity="information"))
 
             self.app.call_from_thread(self._hide_loading_animation)
+            logger.info("导入明细:\n" + outcome.details_text())
             if added > 0 or not failed:
                 self.app.call_from_thread(
                     lambda: self.notify(
-                        i18n.t("bookshelf.import_done", added=added, failed=len(failed)),
+                        f"{i18n.t('bookshelf.import_done', added=added, failed=len(failed))}\n{outcome.details_text(limit=8)}",
                         severity="information",
                     )
                 )
             else:
                 self.app.call_from_thread(
-                    lambda: self.notify(i18n.t("bookshelf.add_books_failed"), severity="error")
+                    lambda: self.notify(f"{i18n.t('bookshelf.add_books_failed')}\n{outcome.details_text(limit=8)}", severity="error")
                 )
             self.app.call_from_thread(self._refresh_after_import)
 
@@ -2997,6 +3008,10 @@ class BookshelfScreen(Screen[None]):
         self._search_format = "all"
         self._search_author = "all"
         self._library_filter = None
+        # P5.14/P5.15：状态下拉与健康面板类别也要一并清除
+        self._health_paths = None
+        self._health_key = ""
+        self.query_one("#bookshelf-status-filter", Select).value = "all"
         self.query_one("#sort-key-radio", Select).value = "last_read"
         self.query_one("#sort-order-radio", Select).value = "desc"
         self.query_one("#bookshelf-search-input", Input).value = ""
@@ -3227,8 +3242,8 @@ class BookshelfScreen(Screen[None]):
             self.notify(get_global_i18n().t("bookshelf.np_sort"), severity="warning")
 
     def action_batch_ops(self) -> None:
-        """l键 - 批量操作"""
-        if getattr(self.app, "has_permission", lambda k: True)("bookshelf.delete_book"):
+        """l键 - 批量操作（P4.22：入口权限改为批量操作键）"""
+        if getattr(self.app, "has_permission", lambda k: True)("bookshelf.batch_ops"):
             self._show_batch_ops_menu()
         else:
             self.notify(get_global_i18n().t("bookshelf.np_opts"), severity="warning")
@@ -3522,104 +3537,68 @@ class BookshelfScreen(Screen[None]):
     def _filter_signature(self) -> str:
         """当前高级筛选条件的签名（参与搜索参数与缓存键，避免条件切换后命中旧缓存）"""
         condition = getattr(self, "_library_filter", None)
-        if not condition or condition.is_empty():
-            return "all"
-        parts = list(condition.active_keys())
-        if condition.categories:
-            parts.append("categories=" + ",".join(condition.categories))
-        return "|".join(parts)
+        parts = []
+        if condition and not condition.is_empty():
+            parts.extend(condition.active_keys())
+            if condition.categories:
+                parts.append("categories=" + ",".join(condition.categories))
+        # P5.15：健康面板类别必须参与签名，否则切换类别会命中旧的搜索参数/缓存
+        health_paths = getattr(self, "_health_paths", None)
+        if health_paths is not None:
+            parts.append(f"health={getattr(self, '_health_key', '')}:{len(health_paths)}")
+        return "|".join(parts) if parts else "all"
 
     def _get_cache_key(self) -> str:
-        """生成缓存键"""
-        return (f"{self._search_keyword}_{self._search_format}_{self._search_author}_"
-                f"{self._filter_signature()}")
+        """P5.3：由 P2.29 `make_cache_key` 统一构造缓存键。
+
+        查询语句先归一化，并纳入排序、当前用户、FilterBar 条件签名与
+        高级库条件签名；避免不同排序 / 不同用户 / 繁简写法不同时命中同一份缓存。
+        """
+        spec = BookSearchSpec.from_filters(self._filter_state.get_filters())
+        return make_cache_key(
+            normalize_match_text(str(getattr(self, "_search_keyword", "") or "")),
+            f"{getattr(self, '_sort_column', None)}:{getattr(self, '_sort_reverse', False)}",
+            getattr(self, "_last_user_id", None),
+            spec.filter_signature,
+            self._filter_signature(),
+        )
 
     def _invalidate_books_cache(self) -> None:
         """清除书籍缓存并重置搜索参数，强制下次 _load_books 完全重新加载"""
         self._books_cache.clear()
         self._similar_groups_cache.clear()
         self._last_cache_key = ""
-        self._cache_timestamp = 0
         # 重置上次搜索参数，确保 _load_books 不会命中 page_change_only 分支
         self._last_search_params = ""
         self._all_books = []
         self.logger.debug("书籍缓存已清除，下次加载将完全重新获取数据")
 
     def _load_books_from_cache(self, cache_key: str) -> Optional[List[Book]]:
-        """从缓存加载书籍数据"""
-        import time
-        import sys
-        current_time = time.time()
-        
-        # 检查缓存是否有效
-        if cache_key in self._books_cache:
-            # 检查缓存是否过期
-            if current_time - self._cache_timestamp < self._cache_ttl:
-                self._cache_hits += 1
-                self.logger.debug(f"缓存命中: {cache_key}, 命中率: {self._get_cache_hit_rate():.2%}")
-                return self._books_cache[cache_key]
-            else:
-                # 缓存过期，移除
-                del self._books_cache[cache_key]
-                self.logger.debug(f"缓存过期已移除: {cache_key}")
-        
-        self._cache_misses += 1
-        self.logger.debug(f"缓存未命中: {cache_key}, 命中率: {self._get_cache_hit_rate():.2%}")
-        return None
+        """P5.4：命中判定与 TTL 过期由公共 `TTLLRUCache` 负责。"""
+        cached = self._books_cache.get(cache_key)
+        if cached is None:
+            self._cache_misses += 1
+            self.logger.debug(f"缓存未命中: {cache_key}, 命中率: {self._get_cache_hit_rate():.2%}")
+            return None
+        self._cache_hits += 1
+        self.logger.debug(f"缓存命中: {cache_key}, 命中率: {self._get_cache_hit_rate():.2%}")
+        return cached
 
     def _save_books_to_cache(self, cache_key: str, books: List[Book]) -> None:
-        """保存书籍数据到缓存"""
-        import time
-        import sys
-        
-        # 检查内存使用情况，如果超过限制则自动清理
-        if self._check_cache_memory_limit() and self._books_cache:
-            self.auto_clean_cache(target_memory_mb=50.0)
-            
-            # 如果清理后仍然超过限制，使用淘汰策略
-            if self._check_cache_memory_limit():
-                self._evict_cache_entries()
-        
-        # 保存到缓存
-        self._books_cache[cache_key] = books
-        self._cache_timestamp = time.time()
+        """P5.4：写入公共 `TTLLRUCache`；容量淘汰与过期由缓存类自身处理。"""
+        self._books_cache.set(cache_key, books)
         self._last_cache_key = cache_key
         self.logger.debug(f"缓存已保存: {cache_key}, 缓存大小: {len(self._books_cache)}")
-        
-        # 记录缓存统计
-        stats = self.get_cache_stats()
-        if stats['memory_usage_mb'] > 10.0:
-            self.logger.info(f"缓存统计: {stats['total_entries']} 个条目, {stats['memory_usage_mb']:.2f}MB, 命中率: {stats['hit_rate']:.2%}")
-    
+
     def _get_cache_hit_rate(self) -> float:
         """获取缓存命中率"""
         total = self._cache_hits + self._cache_misses
         return self._cache_hits / total if total > 0 else 0.0
     
     def _check_cache_memory_limit(self) -> bool:
-        """检查是否超过内存限制"""
-        import sys
-        # 估算缓存占用的内存
-        cache_size = sum(sys.getsizeof(book_list) for book_list in self._books_cache.values())
-        return cache_size > self._cache_memory_limit or len(self._books_cache) > self._cache_max_size
-    
-    def _evict_cache_entries(self) -> None:
-        """根据淘汰策略移除缓存条目"""
-        if self._cache_eviction_policy == "lru":
-            # LRU策略：移除最久未使用的缓存
-            # 这里简化实现，移除最早的缓存条目
-            if self._books_cache:
-                oldest_key = next(iter(self._books_cache.keys()))
-                del self._books_cache[oldest_key]
-                self.logger.debug(f"LRU缓存淘汰: {oldest_key}")
-        elif self._cache_eviction_policy == "random":
-            # 随机移除一个缓存条目
-            import random
-            if self._books_cache:
-                random_key = random.choice(list(self._books_cache.keys()))
-                del self._books_cache[random_key]
-                self.logger.debug(f"随机缓存淘汰: {random_key}")
-    
+        """P5.4：条目上限由 `TTLLRUCache` 保证，这里只保留统计口径。"""
+        return len(self._books_cache) >= self._cache_max_size
+
     def clear_cache(self) -> None:
         """清空缓存"""
         self._books_cache.clear()
@@ -3630,7 +3609,7 @@ class BookshelfScreen(Screen[None]):
     def get_cache_stats(self) -> Dict[str, Any]:
         """获取缓存统计信息"""
         import sys
-        cache_size = sum(sys.getsizeof(book_list) for book_list in self._books_cache.values())
+        cache_size = len(self._books_cache) * 1024  # TTLLRUCache 不暴露逐条列表，按条目粗估
         return {
             "total_entries": len(self._books_cache),
             "memory_usage_bytes": cache_size,
@@ -3644,28 +3623,10 @@ class BookshelfScreen(Screen[None]):
         }
     
     def auto_clean_cache(self, target_memory_mb: float = 50.0) -> None:
-        """自动清理缓存到目标内存大小"""
-        import sys
-        current_memory = sum(sys.getsizeof(book_list) for book_list in self._books_cache.values()) / (1024 * 1024)
-        
-        if current_memory <= target_memory_mb:
-            self.logger.debug(f"当前缓存内存使用: {current_memory:.2f}MB, 无需清理")
+        """P5.4：公共缓存已按 max_size + TTL 自动淘汰；超过目标时整体清空。"""
+        estimated_mb = len(self._books_cache) * 1024 / (1024 * 1024)
+        if estimated_mb <= target_memory_mb:
             return
-        
-        target_bytes = target_memory_mb * 1024 * 1024
-        entries_to_remove = []
-        current_total = 0
-        
-        # 计算需要移除的缓存条目
-        for key, book_list in self._books_cache.items():
-            entry_size = sys.getsizeof(book_list)
-            if current_total + entry_size > target_bytes:
-                entries_to_remove.append(key)
-            else:
-                current_total += entry_size
-        
-        # 移除超出限制的缓存
-        for key in entries_to_remove:
-            del self._books_cache[key]
-        
-        self.logger.debug(f"自动清理缓存: 移除 {len(entries_to_remove)} 个条目, 内存从 {current_memory:.2f}MB 降至 {current_total / (1024 * 1024):.2f}MB")
+        removed = len(self._books_cache)
+        self._books_cache.clear()
+        self.logger.debug(f"自动清理缓存: 清空 {removed} 个条目")

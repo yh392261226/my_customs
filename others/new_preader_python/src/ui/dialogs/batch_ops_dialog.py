@@ -5,13 +5,17 @@
 
 import os
 import json
+import csv
+import re
+import time
 import asyncio
 from datetime import datetime, date
-from typing import Callable, List, Set, Optional, Dict, Any, Tuple
+from dataclasses import dataclass
+from typing import Callable, List, Set, Optional, Dict, Any, Tuple, Sequence
 from textual.screen import ModalScreen
 from textual.app import ComposeResult
 from textual.containers import Container, Vertical, Horizontal, Center
-from textual.widgets import Header, Static, Button, Label, Input, Select, Header, Footer
+from textual.widgets import Header, Static, Button, Label, Input, Select, Checkbox, Header, Footer
 from textual.widgets import DataTable, Log
 from textual import on, events
 from src.ui.messages import RefreshBookshelfMessage, UpdateDuplicateGroupsMessage
@@ -20,15 +24,28 @@ from src.ui.styles.universal_style_isolation import apply_universal_style_isolat
 from src.locales.i18n import I18n
 from src.locales.i18n_manager import get_global_i18n
 from src.themes.theme_manager import ThemeManager
-from src.core.bookshelf import Bookshelf
+from src.core.bookshelf import (
+    Bookshelf, TAG_EDIT_OVERWRITE, TAG_EDIT_APPEND, TAG_EDIT_REMOVE, parse_tag_input,
+    METADATA_MATCH_FIELD, METADATA_EDITABLE_FIELDS, METADATA_EXPORT_FIELDS,
+    book_metadata_row, metadata_rows_to_csv, parse_metadata_csv,
+    metadata_field_text, regex_rename_rows,
+)
 from src.core.library_filter import UNKNOWN_AUTHORS, LibraryFilter, filter_books
 from src.ui.dialogs.confirm_dialog import ConfirmDialog
+from src.ui.dialogs.operation_preview_dialog import OperationPreviewDialog, PreviewItem
+from src.ui.models.book_selection import BookSelectionModel
+from src.ui.utils.async_worker_mixin import (
+    AsyncWorkerMixin, TERMINAL, call_on_ui_thread,
+)
+from src.ui.widgets.task_progress_panel import TaskProgressPanel
+from src.core.task_service import TaskContext, TaskJob, TaskService, TaskStatus
+from src.utils.error_codes import ErrorCode, describe
 from src.ui.dialogs.category_picker_dialog import CategoryPickerDialog
 from src.ui.dialogs.duplicate_books_dialog import DuplicateBooksDialog
 from src.ui.dialogs.dedup_mode_dialog import DedupModeDialog
 from src.config.default_config import SUPPORTED_FORMATS
-from src.utils.book_duplicate_detector_optimized import OptimizedBookDuplicateDetector, DuplicateGroup
-from src.utils.book_duplicate_detector_ultra import UltraBookDuplicateDetector  # 新增：超高性能检测器
+# P4.18：检测入口统一为 V3；旧检测器不再在此导入，模型统一取 V1
+from src.utils.book_duplicate_detector import DuplicateGroup
 from src.utils import dedup_staging
 from src.utils.file_utils import FileUtils
 from src.utils.logger import get_logger
@@ -39,8 +56,92 @@ from src.ui.dialogs.log_viewer_popup import LogViewerPopup  # noqa: F401 兼容�
 
 logger = get_logger(__name__)
 
+
+def batch_preview_items(action: str, targets: Sequence[str], *,
+                        before: str = "", after: str = "",
+                        risk: str = "low",
+                        before_values: Optional[Sequence[str]] = None,
+                        after_values: Optional[Sequence[str]] = None) -> List[PreviewItem]:
+    """把批量操作的目标路径快照转换成通用预览条目（纯函数，N4 / P4.8）。
+
+    所有写操作共用 ``OperationPreviewDialog``，调用方只需给出差异数据，
+    不需要再各自定义预览弹窗或组装表格行。P4.21 起可用 ``before_values`` /
+    ``after_values`` 提供与 ``targets`` 等长的逐项差异（正则改名预览）。
+    """
+    items: List[PreviewItem] = []
+    for index, target in enumerate(targets):
+        item_before = (str(before_values[index])
+                       if before_values is not None and index < len(before_values)
+                       else before)
+        item_after = (str(after_values[index])
+                      if after_values is not None and index < len(after_values)
+                      else after)
+        items.append(PreviewItem(action, str(target), item_before, item_after, risk))
+    return items
+
+
+@dataclass(frozen=True)
+class TagEditRequest:
+    """P4.20：标签编辑弹窗的结构化结果（模式 + 已规整标签）。"""
+
+    mode: str
+    tags: Tuple[str, ...]
+
+
+# P4.20：三模式到 core 方法 / 结果文案的单一分发表
+TAG_EDIT_METHODS = {
+    TAG_EDIT_OVERWRITE: "batch_set_tags",
+    TAG_EDIT_APPEND: "batch_add_tags",
+    TAG_EDIT_REMOVE: "batch_remove_tags",
+}
+TAG_EDIT_NOTICE_KEYS = {
+    TAG_EDIT_OVERWRITE: "batch_ops.books_tags_updated",
+    TAG_EDIT_APPEND: "batch_ops.books_tags_appended",
+    TAG_EDIT_REMOVE: "batch_ops.books_tags_removed",
+}
+
+
+def metadata_field_options(t: Callable[..., str]) -> Tuple[Tuple[str, str], ...]:
+    """P4.21：可导出字段的固定选项，白名单由 core 单一真源提供。"""
+    keys = {
+        "path": "batch_ops.metadata_field_path",
+        "title": "batch_ops.metadata_field_title",
+        "author": "batch_ops.metadata_field_author",
+        "tags": "batch_ops.metadata_field_tags",
+        "categories": "batch_ops.metadata_field_categories",
+    }
+    return tuple((t(keys[field]), field) for field in METADATA_EXPORT_FIELDS)
+
+
+# P4.22：操作类型 → 现有权限键的单一分发表（不新增鉴权机制）
+BATCH_DEFAULT_PERMISSION = "bookshelf.batch_ops"
+BATCH_PERMISSION_KEYS = {
+    "delete_selected": "bookshelf.delete_book",
+    "remove_missing": "bookshelf.delete_book",
+    "export_metadata": "bookshelf.get_books",
+    "merge_selected": "bookshelf.add_book",
+    "import_metadata": "bookshelf.batch_ops",
+    "regex_rename": "bookshelf.batch_ops",
+    "set_tags": "bookshelf.batch_ops",
+    "clear_tags": "bookshelf.batch_ops",
+    "convert_traditional": "bookshelf.batch_ops",
+    "typeset": "bookshelf.batch_ops",
+    "set_author": "bookshelf.batch_ops",
+    "set_categories": "bookshelf.batch_ops",
+    "mark_crawled": "bookshelf.batch_ops",
+    "unmark_crawled": "bookshelf.batch_ops",
+    "fill_missing": "bookshelf.batch_ops",
+}
+
+
+def batch_permission_key(kind: str) -> str:
+    """返回某类批量操作应校验的既有权限键（纯函数）。"""
+    return BATCH_PERMISSION_KEYS.get(kind, BATCH_DEFAULT_PERMISSION)
+
+
+
 class BatchInputDialog(ModalScreen[Optional[str]]):
-    """批量输入对话框；传入 options 时改为下拉选择框。"""
+    """批量输入对话框；``options`` 改下拉，``mode_options`` 叠加模式单选 + 输入。"""
     
     CSS_PATH = "../styles/batch_input_overrides.tcss"
     
@@ -51,6 +152,8 @@ class BatchInputDialog(ModalScreen[Optional[str]]):
         description: str = "",
         options: Optional[List[Tuple[str, str]]] = None,
         default_value: Optional[str] = None,
+        mode_options: Optional[List[Tuple[str, str]]] = None,
+        default_mode: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.title = title
@@ -59,6 +162,9 @@ class BatchInputDialog(ModalScreen[Optional[str]]):
         self.description = str(description) if description else ""
         self.options = list(options) if options else []
         self.default_value = default_value
+        # P4.20：可选的模式单选；提供时与输入框同时展示，返回 TagEditRequest
+        self.mode_options = list(mode_options) if mode_options else []
+        self.default_mode = default_mode or (self.mode_options[0][1] if self.mode_options else None)
     
     def compose(self) -> ComposeResult:
         """组合对话框界面"""
@@ -68,6 +174,15 @@ class BatchInputDialog(ModalScreen[Optional[str]]):
                 yield Label(str(self.title), id="batch-input-title")
                 if self.description and self.description != "":
                     yield Label(str(self.description), id="batch-input-description")
+                if self.mode_options:
+                    yield Center(
+                        Select(
+                            options=self.mode_options,
+                            value=self.default_mode if self.default_mode is not None else self.mode_options[0][1],
+                            allow_blank=False,
+                            id="batch-input-mode",
+                        )
+                    )
                 if self.options:
                     yield Center(
                         Select(
@@ -92,7 +207,14 @@ class BatchInputDialog(ModalScreen[Optional[str]]):
             input_widget = self.query_one("#batch-input", Input)
             input_widget.focus()
     
-    def _current_value(self) -> Optional[str]:
+    def _current_value(self) -> Any:
+        """普通输入返回字符串；带模式单选时返回结构化 ``TagEditRequest``。"""
+        if self.mode_options:
+            mode = self.query_one("#batch-input-mode", Select).value
+            if mode is None or mode == Select.BLANK:
+                mode = self.default_mode or self.mode_options[0][1]
+            text_value = self.query_one("#batch-input", Input).value.strip()
+            return TagEditRequest(mode=str(mode), tags=tuple(parse_tag_input(text_value)))
         if self.options:
             value = self.query_one("#batch-input-select", Select).value
             if value is None or value == Select.BLANK:
@@ -109,9 +231,8 @@ class BatchInputDialog(ModalScreen[Optional[str]]):
     
     @on(Input.Submitted, "#batch-input")
     def on_input_submitted(self) -> None:
-        """输入框回车提交"""
-        input_widget = self.query_one("#batch-input", Input)
-        self.dismiss(input_widget.value.strip())
+        """输入框回车提交（模式弹窗同样带上所选模式）。"""
+        self.dismiss(self._current_value())
     
     def on_key(self, event: events.Key) -> None:
         """按键事件处理"""
@@ -119,7 +240,201 @@ class BatchInputDialog(ModalScreen[Optional[str]]):
             self.dismiss("")
             event.stop()
 
-class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
+
+# ─── P4.21：导出/导入/正则改名共用的通用表单 ─────────────────────────
+BATCH_FORM_TEXT = "text"
+BATCH_FORM_CHECKBOXES = "checkboxes"
+BATCH_FORM_FILEPICKER = "file_picker"
+
+
+@dataclass(frozen=True)
+class BatchFormField:
+    """通用批量表单字段描述（文本输入 / 字段勾选 / 文件选择）。"""
+
+    key: str
+    label: str
+    kind: str = BATCH_FORM_TEXT
+    default: Any = ""
+    options: Tuple[Tuple[str, str], ...] = ()
+    placeholder: str = ""
+    file_extensions: Tuple[str, ...] = ()
+
+
+def metadata_example_csv() -> str:
+    """HOTFIX-UI04：用 P4.21 导出单一真源生成一行 CSV 示例（纯函数）。"""
+    return metadata_rows_to_csv(
+        [{
+            METADATA_MATCH_FIELD: "/path/to/book.txt",
+            "title": "New Title",
+            "author": "New Author",
+            "tags": "tag1,tag2",
+            "categories": "cat1,cat2",
+        }],
+        METADATA_EXPORT_FIELDS,
+    )
+
+
+class BatchFormDialog(ModalScreen[Optional[Dict[str, Any]]]):
+    """P4.21：多输入框 + 字段勾选 + 文件选择的可复用弹窗。
+
+    导出字段选择、导入文件路径、正则改名三个流程共用同一表单组件，
+    收集结果后统一交给 ``_run_batch`` + ``batch_preview_items``。
+    HOTFIX-UI04 起 ``BATCH_FORM_FILEPICKER`` 复用系统 ``FileExplorerScreen``，
+    不再要求用户手打绝对路径；``example`` 展示与导出格式同源的 CSV 示例。
+    """
+
+    CSS_PATH = "../styles/batch_input_overrides.tcss"
+
+    def __init__(self, title: str, fields: Sequence[BatchFormField],
+                 description: str = "", example: str = "",
+                 centered: bool = False) -> None:
+        super().__init__()
+        self.title = title
+        self.description = description
+        self.example = example
+        self.centered = centered
+        self.fields = tuple(fields)
+        self._picked_paths: Dict[int, str] = {
+            index: str(field.default or "")
+            for index, field in enumerate(self.fields)
+            if field.kind == BATCH_FORM_FILEPICKER
+        }
+
+    def compose(self) -> ComposeResult:
+        t = get_global_i18n().t
+        classes = "batch-form batch-form-centered" if self.centered else "batch-form"
+        with Container(id="batch-input-dialog-container", classes="batch-form-container"):
+            with Vertical(id="batch-input-dialog", classes=classes):
+                yield Label(str(self.title), id="batch-input-title")
+                if self.description:
+                    yield Label(str(self.description), id="batch-input-description")
+                for index, field in enumerate(self.fields):
+                    yield Label(field.label, id=f"batch-form-label-{index}")
+                    if field.kind == BATCH_FORM_CHECKBOXES:
+                        for opt_index, (label, value) in enumerate(field.options):
+                            yield Checkbox(
+                                label,
+                                value=value in tuple(field.default or ()),
+                                id=f"batch-form-check-{index}-{opt_index}",
+                            )
+                    elif field.kind == BATCH_FORM_FILEPICKER:
+                        with Horizontal(id=f"batch-form-file-{index}",
+                                        classes="batch-form-file-row"):
+                            yield Button(t("batch_ops.metadata_browse"),
+                                         id=f"batch-form-browse-{index}")
+                            yield Static(
+                                self._picked_paths.get(index, "") or field.placeholder,
+                                id=f"batch-form-path-{index}",
+                            )
+                    else:
+                        input_widget = Input(
+                            value=str(field.default or ""),
+                            placeholder=field.placeholder,
+                            id=f"batch-form-input-{index}",
+                        )
+                        if self.centered:
+                            with Horizontal(classes="batch-form-centered-row"):
+                                yield input_widget
+                        else:
+                            yield input_widget
+                if self.example:
+                    yield Label(t("batch_ops.metadata_import_example_title"),
+                                id="batch-input-example-title")
+                    yield Static(self.example, id="batch-input-example")
+                with Horizontal(id="batch-input-buttons"):
+                    yield Button(t("common.ok"), id="ok-btn", variant="primary")
+                    yield Button(t("common.cancel"), id="cancel-btn")
+
+    def on_mount(self) -> None:
+        apply_universal_style_isolation(self)
+        # 复用 BatchInputDialog 的既有样式命名空间
+        self.add_class("batchinput-component")
+        inputs = self.query(Input)
+        if len(inputs) > 0:
+            inputs.first().focus()
+        elif any(field.kind == BATCH_FORM_FILEPICKER for field in self.fields):
+            try:
+                self.query_one("#batch-form-browse-0", Button).focus()
+            except Exception:
+                pass
+
+    def collect(self) -> Dict[str, Any]:
+        """按字段描述收集当前值（纯读取，供 UI 与验证脚本共用）。"""
+        result: Dict[str, Any] = {}
+        for index, field in enumerate(self.fields):
+            if field.kind == BATCH_FORM_CHECKBOXES:
+                checked = []
+                for opt_index, (_label, value) in enumerate(field.options):
+                    widget = self.query_one(
+                        f"#batch-form-check-{index}-{opt_index}", Checkbox
+                    )
+                    if widget.value:
+                        checked.append(value)
+                result[field.key] = tuple(checked)
+            elif field.kind == BATCH_FORM_FILEPICKER:
+                result[field.key] = self._picked_paths.get(index, "").strip()
+            else:
+                result[field.key] = self.query_one(
+                    f"#batch-form-input-{index}", Input
+                ).value.strip()
+        return result
+
+    def _open_file_browser(self, index: int) -> None:
+        """复用系统文件浏览器选择文件；结果只写入本字段的路径状态。"""
+        t = get_global_i18n().t
+        field = self.fields[index]
+        extensions = set(field.file_extensions) or {".csv"}
+
+        def on_selected(result: Any) -> None:
+            if not result:
+                return
+            path = result[0] if isinstance(result, list) else result
+            if not isinstance(path, str) or not path:
+                return
+            self._picked_paths[index] = path
+            try:
+                self.query_one(f"#batch-form-path-{index}", Static).update(path)
+            except Exception:
+                pass
+
+        try:
+            from src.ui.screens.file_explorer_screen import FileExplorerScreen
+            app = self.app
+            screen = FileExplorerScreen(
+                theme_manager=getattr(app, "theme_manager", None),
+                bookshelf=getattr(app, "bookshelf", None),
+                statistics_manager=getattr(app, "statistics_manager", None),
+                selection_mode="file",
+                title=t("batch_ops.metadata_import_pick_title"),
+                file_extensions=extensions,
+                default_diff_mode=False,
+            )
+            self.app.push_screen(screen, on_selected)
+        except Exception as exc:
+            logger.warning("打开文件浏览器失败: %s", exc)
+            self.notify(t("batch_ops.metadata_pick_failed", error=str(exc)),
+                        severity="error")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        button_id = event.button.id or ""
+        if button_id.startswith("batch-form-browse-"):
+            self._open_file_browser(int(button_id.rsplit("-", 1)[1]))
+        elif button_id == "ok-btn":
+            self.dismiss(self.collect())
+        elif button_id == "cancel-btn":
+            self.dismiss(None)
+
+    @on(Input.Submitted)
+    def on_input_submitted(self) -> None:
+        self.dismiss(self.collect())
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "escape":
+            self.dismiss(None)
+            event.stop()
+
+
+class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
     """批量操作对话框"""
     
     CSS_PATH = "../styles/batch_ops_overrides.tcss"
@@ -156,19 +471,23 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
     # 支持的书籍文件扩展名（从配置文件读取）
     SUPPORTED_EXTENSIONS = set(SUPPORTED_FORMATS)
     
-    def __init__(self, theme_manager: ThemeManager, bookshelf: Bookshelf):
+    def __init__(self, theme_manager: ThemeManager, bookshelf: Bookshelf,
+                 task_service: Optional[TaskService] = None):
         """
         初始化批量操作对话框
         
         Args:
             theme_manager: 主题管理器
             bookshelf: 书架
+            task_service: 任务服务；缺省由 AsyncWorkerMixin 懒加载单例
         """
         super().__init__()
         self.i18n = get_global_i18n()
         self.theme_manager = theme_manager
         self.bookshelf = bookshelf
-        self.selected_books: Set[str] = set()
+        self.task_service = task_service
+        # P4.1：选中状态收敛到 N2 公共模型，翻页/排序只改变可见键，不改变选择集合
+        self.selected_books = BookSelectionModel()
         # 执行过会改动书籍数据的操作时置位；弹窗不自动关闭，
         # 等用户主动退出时再把该标志返回给书库页面做一次刷新
         self._needs_refresh = False
@@ -236,6 +555,8 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                     Button(get_global_i18n().t("common.delete"), id="delete-btn", variant="error"),
                     Button(get_global_i18n().t("common.clean_invalid_short"), id="remove-missing-btn", variant="error"),
                     Button(get_global_i18n().t("common.export"), id="export-btn"),
+                    Button(get_global_i18n().t("batch_ops.metadata_import_btn"), id="import-btn"),
+                    Button(get_global_i18n().t("batch_ops.regex_rename_btn"), id="regex-rename-btn"),
                     Button(get_global_i18n().t('common.view_log'), id="view-logs-btn", variant="success"),
                     # Button(get_global_i18n().t("recycle_bin.open"), id="recycle-bin-btn", variant="primary"),
                     Button(get_global_i18n().t("common.cancel"), id="cancel-btn"),
@@ -282,6 +603,9 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 
                 # 状态信息
                 Label(get_global_i18n().t("batch_ops.status_info"), id="batch-ops-status"),
+
+                # 任务进度（P2.31 试点：复用公共面板）
+                TaskProgressPanel(id="batch-task-progress"),
                 
                 id="batch-ops-container"
             )
@@ -701,15 +1025,11 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 from src.core.idle_auto_dedup_manager import request_stop_idle_auto_dedup
                 request_stop_idle_auto_dedup(self.app)
 
-                # 1. 【关键修复】设置所有取消标志（包括V3检测器）
+                # 1. P4.18：V3 是唯一生产检测入口，取消广播到其活跃实例
                 from src.utils.book_duplicate_detector_v2 import SmartDuplicateDetectorV3
                 SmartDuplicateDetectorV3.request_cancel()
                 
-                try:
-                    from src.utils.book_duplicate_detector_ultra import UltraBookDuplicateDetector
-                    UltraBookDuplicateDetector.request_cancel()
-                except ImportError:
-                    pass
+                # P4.18：Ultra 已弃用且无生产调用点，退出清理由 shutdown_coordinator 兼容处理
                 
                 if hasattr(self, '_duplicate_cancel_requested'):
                     self._duplicate_cancel_requested = True
@@ -869,20 +1189,12 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 # 直接按列键定位选中列，不再依赖它位于表格末尾
                 column_key = "selected"
 
-                if book_id in self.selected_books:
-                    self.selected_books.discard(book_id)
-                    try:
-                        table.update_cell(row_key, column_key, "□")
-                    except Exception:
-                        # 如果update_cell失败，重新渲染表格
-                        self._load_books()
-                else:
-                    self.selected_books.add(book_id)
-                    try:
-                        table.update_cell(row_key, column_key, "✓")
-                    except Exception:
-                        # 如果update_cell失败，重新渲染表格
-                        self._load_books()
+                is_selected = self.selected_books.toggle(book_id)
+                try:
+                    table.update_cell(row_key, column_key, "✓" if is_selected else "□")
+                except Exception:
+                    # 如果update_cell失败，重新渲染表格
+                    self._load_books()
 
                 self._update_status()
         except Exception as e:
@@ -1628,7 +1940,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             Dict[int, List[Dict[str, Any]]]: 按站点归拢的来源列表
         """
         db = getattr(self.bookshelf, 'db_manager', None)
-        paths = [p for p in self.selected_books if p]
+        paths = list(self.selected_books.selected_paths())
         if not db or not paths:
             return {}
 
@@ -1653,65 +1965,82 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         return grouped
 
     def _mark_selected_as_crawled(self) -> None:
-        """把选中书籍对应的原始书籍ID补录进「已爬取」账本"""
-        if not self.selected_books:
-            self.notify(get_global_i18n().t("common.no_book_selected"), severity="warning")
+        """P4.23：补录已爬取账本，统一走通用预览 + ``_run_batch``。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
             return
-
         db = getattr(self.bookshelf, 'db_manager', None)
         if not db:
             return
-
         grouped = self._resolve_selected_sources()
         if not grouped:
-            self.notify(get_global_i18n().t("batch_ops.mark_crawled_no_source"), severity="warning")
+            self.notify(t("batch_ops.mark_crawled_no_source"), severity="warning")
             return
+        preview = batch_preview_items(t("crawler.mark_crawled"), paths,
+                                      before="", after=f"{len(grouped)} sites")
 
-        total = 0
-        for site_id, sources in grouped.items():
-            try:
-                total += db.record_crawled_novel_ids(site_id, sources)
-            except Exception as e:
-                logger.error(f"补录已爬取记录失败 site={site_id}: {e}")
+        def worker(context: TaskContext, _targets: Tuple[str, ...]) -> int:
+            context.checkpoint()
+            total = 0
+            for site_id, sources in grouped.items():
+                try:
+                    total += db.record_crawled_novel_ids(site_id, sources)
+                except Exception as exc:
+                    logger.error("补录已爬取记录失败 site=%s: %s", site_id, exc)
+            return total
 
-        self.notify(
-            get_global_i18n().t("batch_ops.mark_crawled_done", count=total),
-            severity="information",
-        )
+        def on_done(job: TaskJob, value: Any) -> None:
+            if job.status == TaskStatus.SUCCEEDED:
+                self.notify(t("batch_ops.mark_crawled_done", count=value or 0),
+                            severity="information")
+
+        self._run_batch("mark_crawled", paths, worker, preview,
+                        title=t("crawler.mark_crawled"), on_done=on_done,
+                        clear_selection=False, mark_changed=False)
 
     def _unmark_selected_as_crawled(self) -> None:
-        """把选中书籍对应的原始书籍ID从「已爬取」账本中剔除（允许重新爬取）"""
-        if not self.selected_books:
-            self.notify(get_global_i18n().t("common.no_book_selected"), severity="warning")
+        """P4.23：剔除已爬取账本，统一走通用预览 + ``_run_batch``。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
             return
-
         db = getattr(self.bookshelf, 'db_manager', None)
         if not db:
             return
-
         grouped = self._resolve_selected_sources()
         if not grouped:
-            self.notify(get_global_i18n().t("batch_ops.mark_crawled_no_source"), severity="warning")
+            self.notify(t("batch_ops.mark_crawled_no_source"), severity="warning")
             return
+        preview = batch_preview_items(t("crawler.unmark_crawled"), paths,
+                                      before="", after=f"{len(grouped)} sites")
 
-        total = 0
-        for site_id, sources in grouped.items():
-            try:
-                total += db.unregister_crawled_novel_ids(
-                    site_id, [s['novel_id'] for s in sources]
-                )
-            except Exception as e:
-                logger.error(f"剔除已爬取记录失败 site={site_id}: {e}")
+        def worker(context: TaskContext, _targets: Tuple[str, ...]) -> int:
+            context.checkpoint()
+            total = 0
+            for site_id, sources in grouped.items():
+                try:
+                    total += db.unregister_crawled_novel_ids(
+                        site_id, [s['novel_id'] for s in sources]
+                    )
+                except Exception as exc:
+                    logger.error("剔除已爬取记录失败 site=%s: %s", site_id, exc)
+            return total
 
-        self.notify(
-            get_global_i18n().t("batch_ops.unmark_crawled_done", count=total),
-            severity="information",
-        )
+        def on_done(job: TaskJob, value: Any) -> None:
+            if job.status == TaskStatus.SUCCEEDED:
+                self.notify(t("batch_ops.unmark_crawled_done", count=value or 0),
+                            severity="information")
+
+        self._run_batch("unmark_crawled", paths, worker, preview,
+                        title=t("crawler.unmark_crawled"), on_done=on_done,
+                        clear_selection=False, mark_changed=False)
 
     def action_merge_selected(self) -> None:
-        """C键 - 合并选中的书籍"""
-        import asyncio
-        asyncio.create_task(self._merge_selected_books())
+        """C键 - 合并选中的书籍（P4.7：统一走 _run_batch）"""
+        self._merge_selected_books()
 
     def action_merge_mode(self) -> None:
         """z键 - 合并模式（排查书库全部书籍，不限定网站）"""
@@ -1912,28 +2241,24 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         asyncio.create_task(self._set_tags_for_selected_books())
 
     def action_clear_tags(self) -> None:
-        """Ctrl+T键 - 清空标签"""
-        import asyncio
-        asyncio.create_task(self._clear_tags_for_selected_books())
+        """Ctrl+T键 - 清空标签（P4.4：统一走 _run_batch）"""
+        self._clear_tags_for_selected_books()
 
     def action_convert_traditional(self) -> None:
         """c键 - 繁体转换简体"""
-        import asyncio
-        asyncio.create_task(self._convert_traditional_to_simplified())
+        self._convert_traditional_to_simplified()
 
     def action_typeset_books(self) -> None:
-        """s键 - 按当前排版规则重排选中的书籍"""
-        import asyncio
-        asyncio.create_task(self._typeset_selected_books())
+        """s键 - 按当前排版规则重排选中的书籍（P4.3：统一走 _run_batch）"""
+        self._typeset_selected_books()
 
     def action_delete_selected(self) -> None:
         """r键 - 删除选中的书籍"""
         self._delete_selected_books()
 
     def action_remove_missing(self) -> None:
-        """R键 - 清理无效/不存在的书籍"""
-        import asyncio
-        asyncio.create_task(self._remove_missing_books())
+        """R键 - 清理无效/不存在的书籍（P4.5：统一走 _run_batch）"""
+        self._remove_missing_books()
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         """
@@ -1951,7 +2276,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         elif event.button.id == "move-down-btn":
             self._move_selected_book_down()
         elif event.button.id == "merge-btn":
-            await self._merge_selected_books()
+            self._merge_selected_books()
         elif event.button.id == "merge-mode-btn":
             self._open_batch_merge_mode()
         elif event.button.id == "compare-read-btn":
@@ -1971,15 +2296,19 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         elif event.button.id == "set-categories-btn":
             await self._set_categories_for_selected_books()
         elif event.button.id == "clear-tags-btn":
-            await self._clear_tags_for_selected_books()
+            self._clear_tags_for_selected_books()
         elif event.button.id == "convert-traditional-btn":
-            await self._convert_traditional_to_simplified()
+            self._convert_traditional_to_simplified()
         elif event.button.id == "typeset-btn":
-            await self._typeset_selected_books()
+            self._typeset_selected_books()
         elif event.button.id == "remove-missing-btn":
-            await self._remove_missing_books()
+            self._remove_missing_books()
         elif event.button.id == "export-btn":
             self._export_selected_books()
+        elif event.button.id == "import-btn":
+            self._import_metadata_for_selected_books()
+        elif event.button.id == "regex-rename-btn":
+            self._regex_rename_selected_books()
         elif event.button.id == "search-btn":
             self._perform_search()
         elif event.button.id == "filter-btn":
@@ -2005,9 +2334,9 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         """按当前页数据切片统一设置选中状态，并刷新表格与状态。"""
         current_paths = self._current_page_book_paths()
         if selected:
-            self.selected_books.update(current_paths)
+            self.selected_books.select_page(current_paths)
         else:
-            self.selected_books.difference_update(current_paths)
+            self.selected_books.clear_page(current_paths)
         self._load_books()
 
     def _select_all_books(self) -> None:
@@ -2019,57 +2348,196 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         current_paths = self._current_page_book_paths()
         to_select = [path for path in current_paths if path not in self.selected_books]
         to_deselect = [path for path in current_paths if path in self.selected_books]
-        self.selected_books.difference_update(to_deselect)
-        self.selected_books.update(to_select)
+        self.selected_books.clear_page(to_deselect)
+        self.selected_books.select_page(to_select)
         self._load_books()
     
     def _deselect_all_books(self) -> None:
         """取消选择当前页"""
         self._set_current_page_selection(False)
     
-    def _delete_selected_books(self) -> None:
-        """删除选中的书籍（整批进回收站，可按批次撤销）"""
-        if not self.selected_books:
-            self.notify(get_global_i18n().t("common.no_book_selected"), severity="warning")
+    # ─── 统一批量执行封装（N4 / P4.1） ───────────────────────────────
+    # 各重操作只准备预览条目与领域 worker；调度、进度与终态收尾由此处承担，
+    # 任务状态的唯一真源是注入的 TaskService（A1/A4/A5）。
+
+    def _on_batch_progress(self, job: TaskJob, state: Dict[str, Any],
+                           panel: TaskProgressPanel) -> None:
+        """把后台任务的中间进度派回 UI 线程渲染；终态由 run_task 统一处理。"""
+        if state.get("job_id") != job.id or job.status in TERMINAL:
+            return
+        call_on_ui_thread(self, panel.update_from_task, job)
+
+    def _check_batch_permission(self, kind: str,
+                                permission_key: Optional[str] = None) -> bool:
+        """P4.22：写操作前的单一权限检查入口（沿用 ``app.has_permission``）。
+
+        super_admin 模式下既有实现恒返回 True，不新增鉴权机制；无论放行与否
+        都写入日志，便于审计每次批量写操作实际使用的权限键。
+        """
+        key = permission_key or batch_permission_key(kind)
+        checker = getattr(self.app, "has_permission", None)
+        try:
+            allowed = True if checker is None else bool(checker(key))
+        except Exception as exc:
+            logger.warning("权限检查异常: operation=%s key=%s error=%s", kind, key, exc)
+            allowed = False
+        logger.info("权限检查: operation=%s permission_key=%s allowed=%s",
+                    kind, key, allowed)
+        if not allowed:
+            self.notify(get_global_i18n().t("batch_ops.permission_denied", permission=key),
+                        severity="error")
+        return allowed
+
+    def _run_batch(
+        self,
+        kind: str,
+        paths: Sequence[str],
+        worker: Callable[[TaskContext, Tuple[str, ...]], Any],
+        preview: Sequence[PreviewItem],
+        *,
+        title: str,
+        on_done: Optional[Callable[[TaskJob, Any], None]] = None,
+        on_start: Optional[Callable[[], None]] = None,
+        on_finally: Optional[Callable[[], None]] = None,
+        clear_selection: bool = True,
+        allow_empty_paths: bool = False,
+        mark_changed: bool = True,
+        concurrency_key: Optional[str] = None,
+        permission_key: Optional[str] = None,
+    ) -> None:
+        """统一批量执行入口：权限校验 → 通用预览 → 后台任务 → 终态收尾。
+
+        ``worker(context, targets)`` 在 ``TaskService`` 的后台线程运行，返回值
+        经 ``on_done(job, value)`` 交回 UI 线程；``on_start`` / ``on_finally``
+        在 UI 线程成对执行，供静默去重这类必须成对收尾的逻辑复用。
+        P4.22 起每个写操作先按 ``kind`` 查 ``BATCH_PERMISSION_KEYS`` 校验权限。
+        """
+        t = get_global_i18n().t
+        if not self._check_batch_permission(kind, permission_key):
+            return
+        # 与 run_task 共用同一个 TaskService：进度面板、取消按钮、任务查询
+        # 读到的都是同一份状态，避免各自建服务造成状态分裂。
+        service = self.get_task_service()
+        targets = tuple(paths)
+        if not targets and not allow_empty_paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
             return
 
-        from src.core.recycle_bin import OP_DELETE, get_recycle_bin
+        def on_confirm(confirmed: Optional[bool]) -> None:
+            if not confirmed:
+                return
+            panel = self.query_one("#batch-task-progress", TaskProgressPanel)
+            panel.task_service = service
+            state: Dict[str, Any] = {"job_id": None, "result": None}
+            unsubscribe = service.subscribe(
+                lambda job: self._on_batch_progress(job, state, panel)
+            )
 
-        batch_id = get_recycle_bin(self.bookshelf.db_manager).create_batch(
-            OP_DELETE, "批量删除"
+            def task_worker(context: TaskContext) -> None:
+                state["result"] = worker(context, targets)
+
+            def finish(job: TaskJob) -> None:
+                try:
+                    unsubscribe()
+                    panel.update_from_task(job)
+                    if on_done is not None:
+                        on_done(job, state["result"])
+                    if job.status == TaskStatus.SUCCEEDED:
+                        if clear_selection:
+                            self.selected_books.clear()
+                            self._clear_table_selection()
+                        self._load_books()
+                        self._update_status()
+                    elif job.status == TaskStatus.CANCELLED:
+                        self.notify(t("batch_ops.batch_cancelled"), severity="warning")
+                    else:
+                        info = job.error_info
+                        error = info.message if info else describe(ErrorCode.UNKNOWN.value)
+                        self.notify(t("batch_ops.batch_failed", error=error), severity="error")
+                finally:
+                    if on_finally is not None:
+                        on_finally()
+
+            if on_start is not None:
+                on_start()
+            try:
+                # P2.27：run_task 内部调用 TaskService.submit() 启动唯一后台线程
+                job = self.run_task(
+                    kind, task_worker, on_success=finish, on_failure=finish,
+                    mark_changed=mark_changed, concurrency_key=concurrency_key,
+                )
+                state["job_id"] = job.id
+                panel.bind_task(job.id)
+            except Exception as exc:
+                unsubscribe()
+                logger.error(f"提交批量任务失败 [{kind}]: {exc}")
+                self.notify(t("batch_ops.batch_failed", error=str(exc)), severity="error")
+                if on_finally is not None:
+                    on_finally()
+
+        self.app.push_screen(
+            OperationPreviewDialog(title, preview, confirm_text=t("common.confirm")),
+            callback=on_confirm,
         )
-        deleted = 0
-        for book_id in list(self.selected_books):
-            if self.bookshelf.remove_book(
-                book_id, delete_file=True, operation=OP_DELETE,
-                reason="批量删除", batch_id=batch_id,
-            ):
-                deleted += 1
-        self._last_recycle_batch_id = batch_id if deleted else None
 
-        self.notify(
-            get_global_i18n().t("batch_ops.books_deleted", count=deleted),
-            severity="information"
-        )
-        if deleted:
-            self.notify(get_global_i18n().t("recycle_bin.undo_hint"),
-                        severity="information", timeout=6)
+    def _delete_selected_books(self) -> None:
+        """删除选中的书籍（整批进回收站，可按批次撤销；P4.6：后台化）。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
+            return
+        preview = batch_preview_items(t("common.delete_selected"), paths,
+                                      before="在书库中", after="移入回收站", risk="high")
 
-        # 重新加载书籍列表
-        self._load_books()
-        self.selected_books.clear()
-        self._update_status()
+        def worker(context: TaskContext, targets: Tuple[str, ...]) -> Dict[str, Any]:
+            from src.core.recycle_bin import OP_DELETE, get_recycle_bin
 
-        # 标记数据已变更：停留在批量操作弹窗，最终关闭时再刷新书库
-        self._mark_changed()
+            context.checkpoint()
+            batch_id = get_recycle_bin(self.bookshelf.db_manager).create_batch(
+                OP_DELETE, "批量删除"
+            )
+            deleted = 0
+            for index, book_id in enumerate(targets, start=1):
+                context.checkpoint()
+                if self.bookshelf.remove_book(
+                    book_id, delete_file=True, operation=OP_DELETE,
+                    reason="批量删除", batch_id=batch_id,
+                ):
+                    deleted += 1
+                context.update_progress(index, len(targets), t("batch_ops.batch_running"))
+            return {"deleted": deleted, "batch_id": batch_id}
+
+        def on_done(job: TaskJob, value: Any) -> None:
+            if job.status != TaskStatus.SUCCEEDED or not isinstance(value, dict):
+                return
+            deleted = value["deleted"]
+            self._last_recycle_batch_id = value["batch_id"] if deleted else None
+            self.notify(t("batch_ops.books_deleted", count=deleted),
+                        severity="information")
+            if deleted:
+                self.notify(t("recycle_bin.undo_hint"),
+                            severity="information", timeout=6)
+
+        self._run_batch("delete_selected", paths, worker, preview,
+                        title=t("batch_ops.delete_confirm"), on_done=on_done)
+
+    def _get_operation_log(self):
+        """P4.14：U 键撤销的统一日志入口；可注入绑定自定义 DB 的实例。"""
+        injected = getattr(self, "operation_log", None)
+        if injected is not None:
+            return injected
+        from src.core.operation_log import OperationLog
+
+        return OperationLog.get_instance()
 
     def action_undo_last_operation(self) -> None:
-        """U 键 - 撤销最近一次批量删除 / 合并（整批恢复）。"""
-        from src.core.recycle_bin import get_recycle_bin
-
+        """U 键 - 撤销最近一次可撤销批次（P4.14：统一走 OperationLog）。"""
         t = get_global_i18n().t
-        batch_id = self._last_recycle_batch_id
-        if not batch_id:
+        log = self._get_operation_log()
+        # 预检保持老行为：没有可撤销批次时不弹确认框，只提示
+        if log.latest_undoable() is None:
+            self._last_recycle_batch_id = None
             self.notify(t("recycle_bin.no_undo"), severity="warning")
             return
 
@@ -2078,7 +2546,11 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         def on_confirm(confirmed: Optional[bool]) -> None:
             if not confirmed:
                 return
-            result = get_recycle_bin(self.bookshelf.db_manager).restore_batch(batch_id)
+            # 单一真源：批次选择、状态同步与回收站恢复全部由 OperationLog 承担
+            report = log.undo_latest()
+            if report.get("status") != "undone":
+                self.notify(t("recycle_bin.no_undo"), severity="warning")
+                return
             self._last_recycle_batch_id = None
             try:
                 from src.ui.messages import RefreshBookshelfMessage
@@ -2086,7 +2558,7 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 self.app.post_message(RefreshBookshelfMessage())
             except Exception:
                 pass
-            self.notify(t("recycle_bin.undo_success", count=result.get("ok", 0)),
+            self.notify(t("recycle_bin.undo_success", count=(report.get("db") or {}).get("ok", 0)),
                         severity="information")
             self._load_books()
             self._mark_changed()
@@ -2148,193 +2620,336 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             self.notify(f"打开对比阅读失败: {e}", severity="error")
     
     def _export_selected_books(self) -> None:
-        """导出选中的书籍"""
-        if not self.selected_books:
-            self.notify(get_global_i18n().t("common.no_book_selected"), severity="warning")
+        """P4.21：字段可选的 CSV 导出，写文件走通用预览 + 后台任务。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
             return
-        
-        try:
-            # 获取选中的书籍
-            selected_books = []
-            for book_path in self.selected_books:
-                book = self.bookshelf.get_book(book_path)
-                if book:
-                    selected_books.append(book.to_dict())
-            
-            if not selected_books:
-                self.notify(get_global_i18n().t("batch_ops.no_valid_books"), severity="warning")
-                return
-            
-            # 创建导出数据
-            export_data = {
-                "books": selected_books,
-                "export_time": datetime.now().isoformat(),
-                "export_count": len(selected_books)
-            }
-            
-            # 生成导出文件名
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            export_filename = f"books_export_{timestamp}.json"
-            export_path = os.path.join(os.path.expanduser("~"), "Downloads", export_filename)
-            
-            # 确保下载目录存在
-            os.makedirs(os.path.dirname(export_path), exist_ok=True)
-            
-            # 导出数据
-            with open(export_path, 'w', encoding='utf-8') as f:
-                json.dump(export_data, f, indent=4, ensure_ascii=False)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_path = os.path.join(os.path.expanduser("~"), "Downloads",
+                                    f"books_export_{timestamp}.csv")
 
-            self.selected_books.clear()  # 清空选中状态
-            self._clear_table_selection()  # 清除表格的视觉选中状态
-            self._update_status()
-            
-            self.notify(
-                get_global_i18n().t("batch_ops.books_exported_success", 
-                           count=len(selected_books), 
-                           path=export_path),
-                severity="information"
-            )
-            
-        except Exception as e:
-            logger.error(get_global_i18n().t("batch_ops.export_failed", error=e))
-            self.notify(
-                get_global_i18n().t("batch_ops.export_failed", error=str(e)),
-                severity="error"
-            )
-    
-    async def _set_author_for_selected_books(self) -> None:
-        """为选中的书籍设置作者"""
-        if not self.selected_books:
-            self.notify(get_global_i18n().t("common.no_book_selected"), severity="warning")
-            return
-        
-        def handle_author_input(author: Optional[str]) -> None:
-            """处理作者输入结果"""
-            if not author:  # 用户取消或输入为空
+        def on_form(result: Optional[Dict[str, Any]]) -> None:
+            if not result:
                 return
-            
-            try:
-                # 调用bookshelf的批量设置作者方法
-                success_count = self.bookshelf.batch_set_author(list(self.selected_books), author)
-                
-                self.notify(
-                    get_global_i18n().t("batch_ops.books_author_updated", count=success_count),
-                    severity="information"
-                )
-                
-                # 重新加载书籍列表以显示更新后的作者信息
-                self._load_books()
-                self.selected_books.clear()  # 清空选中状态
-                self._clear_table_selection()  # 清除表格的视觉选中状态
-                self._update_status()
-                
-                # 标记数据已变更：停留在批量操作弹窗，最终关闭时再刷新书库
-                self._mark_changed()
-                
+            fields = tuple(result.get("fields") or ())
+            if not fields:
+                self.notify(t("batch_ops.metadata_no_fields"), severity="warning")
+                return
+            raw_path = str(result.get("path") or "").strip()
+            if not raw_path:
+                self.notify(t("batch_ops.metadata_no_path"), severity="warning")
+                return
+            out_path = os.path.abspath(os.path.expanduser(raw_path))
+            preview = batch_preview_items(
+                t("batch_ops.metadata_export_action"), paths,
+                before=t("batch_ops.metadata_import_before"),
+                after=", ".join(fields),
+            )
 
-                
-            except Exception as e:
-                logger.error(get_global_i18n().t("batch_ops.set_author_failed", error=str(e)))
-                self.notify(
-                    get_global_i18n().t("batch_ops.set_author_failed", error=str(e)),
-                    severity="error"
-                )
-        
-        # 弹出输入对话框获取作者
+            def worker(context: TaskContext, targets: Tuple[str, ...]) -> int:
+                context.checkpoint()
+                rows = []
+                for path in targets:
+                    book = self.bookshelf.get_book(path)
+                    if book is not None:
+                        rows.append(book_metadata_row(book, fields))
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with open(out_path, "w", encoding="utf-8-sig", newline="") as handle:
+                    handle.write(metadata_rows_to_csv(rows, fields))
+                context.update_progress(len(targets), len(targets),
+                                        t("batch_ops.batch_running"))
+                return len(rows)
+
+            def on_done(job: TaskJob, value: Any) -> None:
+                if job.status == TaskStatus.SUCCEEDED:
+                    self.notify(t("batch_ops.metadata_export_done",
+                                  count=value or 0, path=out_path),
+                                severity="information")
+
+            self._run_batch("export_metadata", paths, worker, preview,
+                            title=t("batch_ops.metadata_export_confirm"),
+                            on_done=on_done, clear_selection=False,
+                            mark_changed=False)
+
         self.app.push_screen(
-            BatchInputDialog(
-                get_global_i18n().t("common.set_author"),
-                get_global_i18n().t("common.author"),
-                get_global_i18n().t("common.set_author")
+            BatchFormDialog(
+                t("batch_ops.metadata_export_title"),
+                [
+                    BatchFormField(
+                        "fields", t("batch_ops.metadata_fields_label"),
+                        kind=BATCH_FORM_CHECKBOXES,
+                        default=tuple(METADATA_EXPORT_FIELDS),
+                        options=metadata_field_options(t),
+                    ),
+                    BatchFormField("path", t("batch_ops.metadata_path_label"),
+                                   default=default_path),
+                ],
+                description=t("batch_ops.metadata_export_desc"),
             ),
-            callback=handle_author_input
+            callback=on_form,
         )
-        
 
-    
-    async def _set_tags_for_selected_books(self) -> None:
-        """为选中的书籍设置标签"""
-        if not self.selected_books:
-            self.notify(get_global_i18n().t("common.no_book_selected"), severity="warning")
-            return
-        
-        # 弹出输入对话框获取标签（逗号分隔）
-        def on_tags_input(tags_input: str | None) -> None:
-            if not tags_input:  # 用户取消或输入为空
+    def _import_metadata_for_selected_books(self) -> None:
+        """P4.21：CSV 按 ``path`` 匹配导入；解析在预览阶段完成，写入走后台。"""
+        t = get_global_i18n().t
+
+        def on_form(result: Optional[Dict[str, Any]]) -> None:
+            if not result:
                 return
-            
+            raw_path = str(result.get("path") or "").strip()
+            if not raw_path:
+                self.notify(t("batch_ops.metadata_no_file"), severity="warning")
+                return
+            csv_path = os.path.abspath(os.path.expanduser(raw_path))
             try:
-                # 解析标签（逗号分隔，去除空格）
-                # 注意：请勿将单个汉字用逗号分隔，应输入完整标签如"小说,科幻"
-                tags = [tag.strip() for tag in tags_input.split(',') if tag.strip()]
-                
-                # 调用bookshelf的批量设置标签方法
-                success_count = self.bookshelf.batch_set_tags(list(self.selected_books), tags)
-                
-                self.notify(
-                    get_global_i18n().t("batch_ops.books_tags_updated", count=success_count),
-                    severity="information"
-                )
-                
-                # 重新加载书籍列表
-                self._load_books()
-                self.selected_books.clear()  # 清空选中状态
-                self._clear_table_selection()  # 清除表格的视觉选中状态
-                self._update_status()
-                
-                # 标记数据已变更：停留在批量操作弹窗，最终关闭时再刷新书库
-                self._mark_changed()
-                
+                with open(csv_path, "r", encoding="utf-8-sig", newline="") as handle:
+                    rows = parse_metadata_csv(handle.read(), METADATA_EDITABLE_FIELDS)
+            except (OSError, UnicodeError, ValueError, csv.Error) as exc:
+                logger.warning("元数据 CSV 解析失败 [%s]: %s", csv_path, exc)
+                self.notify(t("batch_ops.metadata_import_invalid", error=str(exc)),
+                            severity="error")
+                return
+            if not rows:
+                self.notify(t("batch_ops.metadata_no_match"), severity="warning")
+                return
 
-                
-            except Exception as e:
-                logger.error(get_global_i18n().t("batch_ops.set_tags_failed", error=str(e)))
-                self.notify(
-                    get_global_i18n().t("batch_ops.set_tags_failed", error=str(e)),
-                    severity="error"
-                )
-        
+            matched_paths: List[str] = []
+            for row in rows:
+                resolved = self.bookshelf._resolve_book_path(row[METADATA_MATCH_FIELD])
+                if resolved and resolved not in matched_paths:
+                    matched_paths.append(resolved)
+            if not matched_paths:
+                self.notify(t("batch_ops.metadata_no_match"), severity="warning")
+                return
+            fields = tuple(f for f in METADATA_EDITABLE_FIELDS
+                           if any(f in row for row in rows))
+            preview = batch_preview_items(
+                t("batch_ops.metadata_import_action"), matched_paths,
+                before=t("batch_ops.metadata_import_before"),
+                after=", ".join(fields),
+            )
+
+            def worker(context: TaskContext, _targets: Tuple[str, ...]) -> int:
+                context.checkpoint()
+                count = self.bookshelf.apply_metadata_rows(rows, fields)
+                context.update_progress(len(matched_paths), len(matched_paths),
+                                        t("batch_ops.batch_running"))
+                return count
+
+            def on_done(job: TaskJob, value: Any) -> None:
+                if job.status == TaskStatus.SUCCEEDED:
+                    self.notify(t("batch_ops.metadata_import_done", count=value or 0),
+                                severity="information")
+
+            self._run_batch("import_metadata", matched_paths, worker, preview,
+                            title=t("batch_ops.metadata_import_confirm"),
+                            on_done=on_done)
+
+        self.app.push_screen(
+            BatchFormDialog(
+                t("batch_ops.metadata_import_title"),
+                [BatchFormField("path", t("batch_ops.metadata_import_path_label"),
+                                kind=BATCH_FORM_FILEPICKER,
+                                placeholder=t("batch_ops.metadata_import_placeholder"),
+                                file_extensions=(".csv",))],
+                description=t("batch_ops.metadata_import_desc"),
+                example=metadata_example_csv(),
+            ),
+            callback=on_form,
+        )
+
+    def _regex_rename_selected_books(self) -> None:
+        """P4.21：正则改名先预览后执行；非法正则在预览阶段拦截，不建任务。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
+            return
+
+        def on_form(result: Optional[Dict[str, Any]]) -> None:
+            if not result:
+                return
+            pattern = str(result.get("pattern") or "")
+            replacement = str(result.get("replacement") or "")
+            if not pattern:
+                self.notify(t("batch_ops.regex_invalid",
+                              error=t("batch_ops.regex_empty")), severity="error")
+                return
+            source_rows = []
+            for path in paths:
+                book = self.bookshelf.get_book(path)
+                if book is not None:
+                    source_rows.append(book_metadata_row(book, ("title",)))
+            if not source_rows:
+                self.notify(t("batch_ops.no_valid_books"), severity="warning")
+                return
+            try:
+                rename_rows = regex_rename_rows(source_rows, pattern, replacement, "title")
+            except (re.error, ValueError) as exc:
+                logger.warning("正则改名预览失败: %s", exc)
+                self.notify(t("batch_ops.regex_invalid", error=str(exc)),
+                            severity="error")
+                return
+            source_paths = [row[METADATA_MATCH_FIELD] for row in source_rows]
+            preview = batch_preview_items(
+                t("batch_ops.regex_rename_action"), source_paths,
+                before_values=[row["title"] for row in source_rows],
+                after_values=[row["title"] for row in rename_rows],
+                risk="medium",
+            )
+
+            def worker(context: TaskContext, _targets: Tuple[str, ...]) -> int:
+                context.checkpoint()
+                count = self.bookshelf.apply_metadata_rows(rename_rows, ("title",))
+                context.update_progress(len(source_paths), len(source_paths),
+                                        t("batch_ops.batch_running"))
+                return count
+
+            def on_done(job: TaskJob, value: Any) -> None:
+                if job.status == TaskStatus.SUCCEEDED:
+                    self.notify(t("batch_ops.regex_rename_done", count=value or 0),
+                                severity="information")
+
+            self._run_batch("regex_rename", source_paths, worker, preview,
+                            title=t("batch_ops.regex_rename_confirm"),
+                            on_done=on_done)
+
+        self.app.push_screen(
+            BatchFormDialog(
+                t("batch_ops.regex_rename_title"),
+                [
+                    BatchFormField("pattern", t("batch_ops.regex_pattern_label"),
+                                   placeholder=t("batch_ops.regex_pattern_placeholder")),
+                    BatchFormField("replacement", t("batch_ops.regex_replacement_label"),
+                                   placeholder=t("batch_ops.regex_replacement_placeholder")),
+                ],
+                description=t("batch_ops.regex_rename_desc"),
+                centered=True,
+            ),
+            callback=on_form,
+        )
+
+    async def _set_author_for_selected_books(self) -> None:
+        """P4.23：批量设置作者，统一走通用预览 + ``_run_batch``。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
+            return
+
+        def handle_author_input(author: Optional[str]) -> None:
+            if not author:
+                return
+            preview = batch_preview_items(t("common.set_author"), paths,
+                                          before="", after=author)
+
+            def worker(context: TaskContext, targets: Tuple[str, ...]) -> int:
+                context.checkpoint()
+                return self.bookshelf.batch_set_author(list(targets), author)
+
+            def on_done(job: TaskJob, value: Any) -> None:
+                if job.status == TaskStatus.SUCCEEDED:
+                    self.notify(t("batch_ops.books_author_updated", count=value or 0),
+                                severity="information")
+
+            self._run_batch("set_author", paths, worker, preview,
+                            title=t("common.set_author"), on_done=on_done)
+
+        self.app.push_screen(
+            BatchInputDialog(t("common.set_author"), t("common.author"),
+                             t("common.set_author")),
+            callback=handle_author_input,
+        )
+
+    async def _set_tags_for_selected_books(self) -> None:
+        """P4.20：标签编辑（覆盖/追加/移除），统一走通用预览与 ``_run_batch``。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
+            return
+
+        mode_options = [
+            (t("batch_ops.tag_mode_overwrite"), TAG_EDIT_OVERWRITE),
+            (t("batch_ops.tag_mode_append"), TAG_EDIT_APPEND),
+            (t("batch_ops.tag_mode_remove"), TAG_EDIT_REMOVE),
+        ]
+        mode_labels = dict(mode_options)
+
+        def on_tags_edit(request: Any) -> None:
+            if not isinstance(request, TagEditRequest):
+                return
+            if not request.tags:
+                self.notify(t("batch_ops.tag_edit_empty"), severity="warning")
+                return
+            method_name = TAG_EDIT_METHODS.get(request.mode)
+            notice_key = TAG_EDIT_NOTICE_KEYS.get(request.mode)
+            if method_name is None or notice_key is None:
+                return
+
+            tags_text = ",".join(request.tags)
+            mode_label = mode_labels.get(request.mode, request.mode)
+            preview = batch_preview_items(
+                t("common.set_tags"), paths,
+                before=t("common.tag"),
+                after=f"{mode_label} · {tags_text}",
+            )
+
+            def worker(context: TaskContext, targets: Tuple[str, ...]) -> int:
+                context.checkpoint()
+                context.update_progress(0, len(targets), t("batch_ops.batch_running"))
+                count = getattr(self.bookshelf, method_name)(list(targets), list(request.tags))
+                context.update_progress(len(targets), len(targets), t("batch_ops.batch_running"))
+                return count
+
+            def on_done(job: TaskJob, value: Any) -> None:
+                if job.status == TaskStatus.SUCCEEDED:
+                    self.notify(t(notice_key, count=value or 0), severity="information")
+
+            self._run_batch("set_tags", paths, worker, preview,
+                            title=t("batch_ops.tag_edit_confirm"), on_done=on_done)
+
         self.app.push_screen(
             BatchInputDialog(
-                get_global_i18n().t("common.set_tags"),
-                get_global_i18n().t("common.tag"),
-                get_global_i18n().t("common.set_tags") + "\n" + get_global_i18n().t("common.comma_separated") + "\n" + "请输入完整的标签，如：小说,科幻,经典"
+                t("batch_ops.tag_edit_title"),
+                t("common.tag"),
+                t("batch_ops.tag_edit_description") + "\n" + t("common.comma_separated"),
+                mode_options=mode_options,
+                default_mode=TAG_EDIT_OVERWRITE,
             ),
-            callback=on_tags_input
+            callback=on_tags_edit,
         )
 
     async def _set_categories_for_selected_books(self) -> None:
-        """为选中的书籍批量设置分类。"""
-        if not self.selected_books:
-            self.notify(get_global_i18n().t("common.no_book_selected"), severity="warning")
+        """P4.23：批量设置分类，统一走通用预览 + ``_run_batch``。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
             return
 
         def on_categories(categories: Optional[List[str]]) -> None:
             if categories is None:
                 return
-            try:
-                count = self.bookshelf.batch_set_categories(
-                    list(self.selected_books), categories
-                )
-                logger.info(
-                    "批量设置分类提交: paths=%s, categories=%s, updated=%s",
-                    list(self.selected_books), categories, count,
-                )
-                self.notify(
-                    get_global_i18n().t("common.categories_updated") + f" ({count})",
-                    severity="information",
-                )
-                self._load_books()
-                self.selected_books.clear()
-                self._clear_table_selection()
-                self._update_status()
-                self._mark_changed()
-            except Exception as exc:
-                logger.error(f"批量设置分类失败: {exc}")
-                self.notify(
-                    get_global_i18n().t("common.category_update_failed"),
-                    severity="error",
-                )
+            preview = batch_preview_items(t("common.batch_set_categories"), paths,
+                                          before="", after=", ".join(categories))
+
+            def worker(context: TaskContext, targets: Tuple[str, ...]) -> int:
+                context.checkpoint()
+                count = self.bookshelf.batch_set_categories(list(targets), categories)
+                logger.info("批量设置分类提交: paths=%s, categories=%s, updated=%s",
+                            list(targets), categories, count)
+                return count
+
+            def on_done(job: TaskJob, value: Any) -> None:
+                if job.status == TaskStatus.SUCCEEDED:
+                    self.notify(t("common.categories_updated") + f" ({value or 0})",
+                                severity="information")
+
+            self._run_batch("set_categories", paths, worker, preview,
+                            title=t("common.batch_set_categories"), on_done=on_done)
 
         picker_kwargs = {}
         if len(self.selected_books) == 1:
@@ -2360,220 +2975,122 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             CategoryPickerDialog(self.theme_manager, **picker_kwargs),
             callback=on_categories,
         )
-    
-    async def _convert_traditional_to_simplified(self) -> None:
-        """为选中的书籍执行繁体转简体"""
-        if not self.selected_books:
-            self.notify(
-                get_global_i18n().t("common.no_book_selected"),
-                severity="warning"
-            )
+
+    def _convert_traditional_to_simplified(self) -> None:
+        """为选中的书籍执行繁体转简体（P4.1：统一走 _run_batch）。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
             return
-        
-        # 使用ConfirmDialog实现确认功能
-        def on_confirm(confirmed: Optional[bool]) -> None:
-            """处理确认结果"""
-            if not confirmed:
-                return
-            
-            async def convert_async():
-                """异步执行繁体转简体"""
-                try:
-                    # 调用bookshelf的批量繁体转简体方法
-                    success_count = self.bookshelf.batch_convert_traditional_to_simplified(list(self.selected_books))
-                    
-                    self.notify(
-                        get_global_i18n().t("batch_ops.books_converted", count=success_count),
-                        severity="information"
-                    )
-                    
-                    # 重新加载书籍列表
-                    self._load_books()
-                    self.selected_books.clear()  # 清空选中状态
-                    self._clear_table_selection()  # 清除表格的视觉选中状态
-                    
-                except Exception as e:
-                    self.notify(
-                        get_global_i18n().t("batch_ops.convert_failed", error=str(e)),
-                        severity="error"
-                    )
-            
-            # 启动异步任务
-            asyncio.create_task(convert_async())
-        
-        # 显示确认对话框
-        self.app.push_screen(
-            ConfirmDialog(
-                theme_manager=self.theme_manager,
-                title=get_global_i18n().t("batch_ops.convert_confirm"),
-                message=get_global_i18n().t("batch_ops.convert_confirm_message")
-            ),
-            callback=on_confirm
-        )
+        preview = batch_preview_items(t("common.trad_to_simp"), paths,
+                                      before="繁体", after="简体")
 
-    async def _typeset_selected_books(self) -> None:
-        """按当前排版规则重排选中的 .txt 书籍内容"""
-        if not self.selected_books:
-            self.notify(
-                get_global_i18n().t("common.no_book_selected"),
-                severity="warning"
-            )
+        def worker(context: TaskContext, targets: Tuple[str, ...]) -> int:
+            context.checkpoint()
+            context.update_progress(0, len(targets), t("batch_ops.batch_running"))
+            count = self.bookshelf.batch_convert_traditional_to_simplified(list(targets))
+            context.update_progress(len(targets), len(targets), t("batch_ops.batch_running"))
+            return count
+
+        def on_done(job: TaskJob, value: Any) -> None:
+            if job.status == TaskStatus.SUCCEEDED:
+                self.notify(t("batch_ops.books_converted", count=value or 0),
+                            severity="information")
+
+        self._run_batch("convert_traditional", paths, worker, preview,
+                        title=t("batch_ops.convert_confirm"), on_done=on_done)
+
+    def _typeset_selected_books(self) -> None:
+        """按当前排版规则重排选中的 .txt 书籍内容（P4.3：后台化）。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
             return
+        preview = batch_preview_items(t("batch_ops.shortcut_s"), paths,
+                                      before="原排版", after="新排版", risk="medium")
 
-        def on_confirm(confirmed: Optional[bool]) -> None:
-            if not confirmed:
-                return
+        def worker(context: TaskContext, targets: Tuple[str, ...]) -> int:
+            context.checkpoint()
+            context.update_progress(0, len(targets), t("batch_ops.batch_running"))
+            count = self.bookshelf.batch_typeset_books(list(targets))
+            context.update_progress(len(targets), len(targets), t("batch_ops.batch_running"))
+            return count
 
-            async def typeset_async():
-                try:
-                    success_count = self.bookshelf.batch_typeset_books(list(self.selected_books))
-                    self.notify(
-                        get_global_i18n().t("batch_ops.books_typeset", count=success_count),
-                        severity="information"
-                    )
-                    self._load_books()
-                    self.selected_books.clear()
-                    self._clear_table_selection()
-                    self._update_status()
-                    # 文件内容已改动：关闭弹窗时统一刷新书库
-                    self._mark_changed()
-                except Exception as e:
-                    logger.error(f"重排书籍失败: {e}")
-                    self.notify(
-                        get_global_i18n().t("batch_ops.typeset_failed", error=str(e)),
-                        severity="error"
-                    )
+        def on_done(job: TaskJob, value: Any) -> None:
+            if job.status == TaskStatus.SUCCEEDED:
+                self.notify(t("batch_ops.books_typeset", count=value or 0),
+                            severity="information")
 
-            asyncio.create_task(typeset_async())
+        self._run_batch("typeset", paths, worker, preview,
+                        title=t("batch_ops.typeset_confirm"), on_done=on_done)
 
-        self.app.push_screen(
-            ConfirmDialog(
-                theme_manager=self.theme_manager,
-                title=get_global_i18n().t("batch_ops.typeset_confirm"),
-                message=get_global_i18n().t("batch_ops.typeset_confirm_message")
-            ),
-            callback=on_confirm
-        )
-
-    async def _clear_tags_for_selected_books(self) -> None:
-        """清空选中书籍的标签"""
-        if not self.selected_books:
-            self.notify(
-                get_global_i18n().t("common.no_book_selected"),
-                severity="warning"
-            )
+    def _clear_tags_for_selected_books(self) -> None:
+        """清空选中书籍的标签（P4.4：后台化）。"""
+        t = get_global_i18n().t
+        paths = self.selected_books.selected_paths()
+        if not paths:
+            self.notify(t("common.no_book_selected"), severity="warning")
             return
-        
-        # 使用ConfirmDialog实现确认功能
-        def on_confirm(confirmed: Optional[bool]) -> None:
-            """处理确认结果"""
-            if not confirmed:
-                return
-            
-            async def clear_tags_async():
-                """异步清空标签"""
-                try:
-                    # 调用bookshelf的批量清空标签方法
-                    success_count = self.bookshelf.batch_clear_tags(list(self.selected_books))
-                    
-                    self.notify(
-                        get_global_i18n().t("batch_ops.books_tags_cleared", count=success_count),
-                        severity="information"
-                    )
-                    
-                    # 重新加载书籍列表
-                    self._load_books()
-                    self.selected_books.clear()  # 清空选中状态
-                    self._clear_table_selection()  # 清除表格的视觉选中状态
-                    self._update_status()
-                    
-                    # 标记数据已变更：停留在批量操作弹窗，最终关闭时再刷新书库
-                    self._mark_changed()
-                    
+        preview = batch_preview_items(t("common.clear_tags"), paths,
+                                      before="有标签", after="无标签")
 
-                    
-                except Exception as e:
-                    logger.error(get_global_i18n().t("batch_ops.clear_tags_failed", error=str(e)))
-                    self.notify(
-                        get_global_i18n().t("batch_ops.clear_tags_failed", error=str(e)),
-                        severity="error"
-                    )
-            
-            # 执行异步操作
-            self.call_later(clear_tags_async)
-        
-        # 弹出确认对话框
-        self.app.push_screen(
-            ConfirmDialog(
-                self.theme_manager,
-                get_global_i18n().t("batch_ops.clear_tags_confirm"),
-                get_global_i18n().t("batch_ops.clear_tags_confirm_message")
-            ),
-            callback=on_confirm
-        )
-    
-    async def _remove_missing_books(self) -> None:
-        """批量删除不存在的书籍"""
-        # 使用ConfirmDialog实现确认功能
-        def on_confirm(confirmed: Optional[bool]) -> None:
-            """处理确认结果"""
-            if not confirmed:
-                return
-            
-            async def remove_missing_async():
-                """异步删除不存在书籍"""
-                try:
-                    # 显示处理中消息
-                    self.notify(
-                        get_global_i18n().t("batch_ops.remove_missing_processing"),
-                        severity="information"
-                    )
-                    
-                    # 调用bookshelf的验证并删除不存在书籍方法
-                    removed_count, removed_books = self.bookshelf.verify_and_remove_missing_books()
-                    
-                    if removed_count > 0:
-                        self.notify(
-                            get_global_i18n().t("batch_ops.remove_missing_completed", count=removed_count),
-                            severity="information"
-                        )
-                    else:
-                        self.notify(
-                            get_global_i18n().t("batch_ops.remove_missing_no_books"),
-                            severity="information"
-                        )
-                    
-                    # 重新加载书籍列表
-                    self._load_books()
-                    self.selected_books.clear()  # 清空选中状态
-                    self._clear_table_selection()  # 清除表格的视觉选中状态
-                    self._update_status()
-                    
-                    # 标记数据已变更：停留在批量操作弹窗，最终关闭时再刷新书库
-                    self._mark_changed()
-                    
-                except Exception as e:
-                    logger.error(get_global_i18n().t("batch_ops.remove_missing_failed", error=str(e)))
-                    self.notify(
-                        get_global_i18n().t("batch_ops.remove_missing_failed", error=str(e)),
-                        severity="error"
-                    )
-            
-            # 执行异步操作
-            self.call_later(remove_missing_async)
-        
-        # 弹出确认对话框
-        self.app.push_screen(
-            ConfirmDialog(
-                self.theme_manager,
-                get_global_i18n().t("batch_ops.remove_missing_confirm"),
-                get_global_i18n().t("batch_ops.remove_missing_confirm_message")
-            ),
-            callback=on_confirm
-        )
-    
+        def worker(context: TaskContext, targets: Tuple[str, ...]) -> int:
+            context.checkpoint()
+            context.update_progress(0, len(targets), t("batch_ops.batch_running"))
+            count = self.bookshelf.batch_clear_tags(list(targets))
+            context.update_progress(len(targets), len(targets), t("batch_ops.batch_running"))
+            return count
 
-    
+        def on_done(job: TaskJob, value: Any) -> None:
+            if job.status == TaskStatus.SUCCEEDED:
+                self.notify(t("batch_ops.books_tags_cleared", count=value or 0),
+                            severity="information")
+
+        self._run_batch("clear_tags", paths, worker, preview,
+                        title=t("batch_ops.clear_tags_confirm"), on_done=on_done)
+
+    def _remove_missing_books(self) -> None:
+        """扫描并清理文件已缺失的书籍（P4.5：后台化）。"""
+        t = get_global_i18n().t
+        # 预览阶段不做全库 stat 扫描，避免大库在 UI 线程卡顿；实际核验与
+        # 删除都由 Bookshelf 的单一入口在后台线程完成。
+        preview = batch_preview_items(t("batch_ops.shortcut_R"), ("(全库扫描)",),
+                                      before="待核验", after="移除失效记录",
+                                      risk="medium")
+
+        def worker(context: TaskContext, targets: Tuple[str, ...]) -> Any:
+            context.checkpoint()
+            context.update_progress(0, 1, t("batch_ops.remove_missing_processing"))
+            result = self.bookshelf.verify_and_remove_missing_books()
+            context.update_progress(1, 1, t("batch_ops.batch_running"))
+            return result
+
+        def on_done(job: TaskJob, value: Any) -> None:
+            if job.status != TaskStatus.SUCCEEDED:
+                return
+            count = value[0] if isinstance(value, tuple) else 0
+            # P4.12：把 Bookshelf 建的统一批次 id 回传给 U 键撤销入口，
+            # 使清理缺失也能整批恢复（原来只 notify 计数，按 U 会走 no_undo）。
+            # 清理 0 本时 begin 仍会建空批次，不能覆盖上一次可撤销的批次；
+            # 有删除却拿不到 op_id 时清空，避免 U 键撤销到过期批次。
+            if count:
+                self._last_recycle_batch_id = getattr(
+                    self.bookshelf, "_last_operation_id", None
+                )
+                self.notify(t("batch_ops.remove_missing_completed", count=count),
+                            severity="information")
+            else:
+                self.notify(t("batch_ops.remove_missing_no_books"),
+                            severity="information")
+
+        self._run_batch("remove_missing", (), worker, preview,
+                        title=t("batch_ops.remove_missing_confirm"),
+                        on_done=on_done, clear_selection=False,
+                        allow_empty_paths=True)
+
+
     def _perform_search(self) -> None:
         """执行搜索操作"""
         # 用户手动搜索时退出 T 键的同类精确匹配模式
@@ -3127,8 +3644,8 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         default_id = sorted(ordered, key=lambda sid: counts[sid], reverse=True)[0] if ordered else None
         return sites_by_id, ordered, default_id
 
-    async def _merge_selected_books(self) -> None:
-        """合并选中的书籍"""
+    def _merge_selected_books(self) -> None:
+        """合并选中的书籍（P4.7：写操作统一走 _run_batch）"""
         if not self.selected_books:
             self.notify(get_global_i18n().t("common.no_book_selected"), severity="warning")
             return
@@ -3149,66 +3666,75 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
         sites_by_id, site_ids, default_site_id = self._resolve_merge_sites(books_to_merge)
         
         def execute_merge(title: str, author: str, site_id: Optional[int], new_tags: Optional[str]) -> None:
-            """执行合并；确定了书籍网站时补写一条对应网站的爬取历史。"""
-            try:
-                # 真正开始合并时才暂停静默去重，取消输入对话框不会误暂停
+            """执行合并；确定了书籍网站时补写一条对应网站的爬取历史（P4.7）。"""
+            app = self.app  # UI 线程捕获，供静默去重暂停/恢复在终态复用
+
+            def pause_dedup() -> None:
+                # 真正开始合并时才暂停静默去重，取消输入对话框/预览不会误暂停
                 try:
                     from src.core.idle_auto_dedup_manager import pause_idle_auto_dedup
-                    if pause_idle_auto_dedup(self.app):
+                    if pause_idle_auto_dedup(app):
                         self.notify("已暂停静默去重，合并完成后自动继续", timeout=4)
                 except Exception:
                     pass
 
+            def resume_dedup() -> None:
+                try:
+                    from src.core.idle_auto_dedup_manager import resume_idle_auto_dedup
+                    resume_idle_auto_dedup(app)
+                except Exception:
+                    pass
+
+            def worker(context: TaskContext, targets: Tuple[str, ...]) -> Dict[str, Any]:
+                # 取消后不允许写任何文件或 DB：首个 checkpoint 在所有写入之前
+                context.checkpoint()
                 from src.core.recycle_bin import OP_MERGE, get_recycle_bin
+
                 batch_id = get_recycle_bin(self.bookshelf.db_manager).create_batch(
                     OP_MERGE, f"合并为 {title}"
                 )
                 new_book = self.bookshelf.merge_books(
-                    books_to_merge,
-                    title,
-                    author,
+                    list(targets), title, author,
                     new_tags.strip() if new_tags else "",
-                    batch_id=batch_id,
-                    operation=OP_MERGE,
-                    site_id=site_id,
+                    batch_id=batch_id, operation=OP_MERGE, site_id=site_id,
                 )
-                
+                if new_book and site_id:
+                    try:
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        self.bookshelf.db_manager.add_crawl_history(
+                            site_id=site_id,
+                            novel_id=f"merged_{timestamp}",
+                            novel_title=title,
+                            status="success",
+                            file_path=new_book.path,
+                            error_message="",
+                        )
+                    except Exception as e:
+                        logger.error(f"写入合并爬取历史失败 [{title}]: {e}")
+                context.update_progress(1, 1, t("batch_ops.batch_running"))
+                return {"new_book": new_book, "batch_id": batch_id}
+
+            def on_done(job: TaskJob, value: Any) -> None:
+                if job.status != TaskStatus.SUCCEEDED:
+                    return
+                new_book = value.get("new_book") if isinstance(value, dict) else None
                 if new_book:
-                    if site_id:
-                        try:
-                            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                            self.bookshelf.db_manager.add_crawl_history(
-                                site_id=site_id,
-                                novel_id=f"merged_{timestamp}",
-                                novel_title=title,
-                                status="success",
-                                file_path=new_book.path,
-                                error_message="",
-                            )
-                        except Exception as e:
-                            logger.error(f"写入合并爬取历史失败 [{title}]: {e}")
-                    
-                    self._last_recycle_batch_id = batch_id
+                    self._last_recycle_batch_id = value["batch_id"]
                     self.notify(t("batch_ops.merge_success", title=title), severity="information")
                     self.notify(t("recycle_bin.undo_hint"), severity="information", timeout=6)
-                    
-                    self._load_books()
-                    self.selected_books.clear()
                     self._sorted_books.clear()
-                    self._clear_table_selection()
-                    self._update_status()
-                    self._mark_changed()
                 else:
                     self.notify(t("batch_ops.merge_failed"), severity="error")
-            except Exception as e:
-                logger.error(f"合并书籍失败: {e}")
-                self.notify(t("batch_ops.merge_failed"), severity="error")
-            finally:
-                try:
-                    from src.core.idle_auto_dedup_manager import resume_idle_auto_dedup
-                    resume_idle_auto_dedup(self.app)
-                except Exception:
-                    pass
+
+            preview = batch_preview_items(t("batch_ops.merge"), books_to_merge,
+                                          before="源文件", after=f"合并为 {title}", risk="high")
+            preview.append(PreviewItem(t("batch_ops.merge"), title, "",
+                                       f"作者 {author or '未指定'}", "medium"))
+            self._run_batch(
+                "merge_selected", books_to_merge, worker, preview,
+                title=t("batch_ops.merge_confirm"), on_done=on_done,
+                on_start=pause_dedup, on_finally=resume_dedup,
+            )
 
         # 弹出输入对话框获取新书籍标题
         def on_title_input(new_title: Optional[str]) -> None:
@@ -3395,6 +3921,10 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
             loop = asyncio.get_event_loop()
             
             # 显示进度条的回调函数（兼容V2引擎的3参数格式）
+            # P4.16：按时间节流（默认 200ms 一次），大库检测时避免每次回调都排队一次 UI 刷新
+            from src.utils.book_duplicate_detector_v2 import should_emit_progress
+            _last_progress_emit: List[Optional[float]] = [None]
+
             def progress_callback(current, total, message=""):
                 """
                 进度回调（兼容V1和V2引擎）
@@ -3402,6 +3932,13 @@ class BatchOpsDialog(ModalScreen[Dict[str, Any]]):
                 V1格式: progress_callback(current, total)
                 V2格式: progress_callback(current, total, message)
                 """
+                # P4.16：首帧与完成帧强制透传，其余帧 200ms 内最多刷新一次
+                emit_at = should_emit_progress(
+                    current, total, _last_progress_emit[0], time.monotonic()
+                )
+                if emit_at is None:
+                    return
+                _last_progress_emit[0] = emit_at
                 # 确保进度百分比正确，限制在0-100之间
                 progress_percent = min(int((current / total) * 100) if total > 0 else 0, 100)
                 self.call_after_refresh(

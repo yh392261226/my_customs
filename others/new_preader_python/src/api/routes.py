@@ -59,7 +59,24 @@ def _with_public_ids(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 _PORTAL_BOOK_FIELDS = (
     "book_key", "book_id", "title", "novel_title", "name", "author",
     "format", "status", "pinyin", "tags", "categories", "add_date", "file_size",
+    # P6.16：跨设备进度只下发公开摘要字段，绝不下发物理路径或完整 metadata
+    "reading_progress", "device_name", "updated_at",
 )
+
+
+def _with_progress_summary(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把最新阅读进度摘要挂到书单项上（书库卡片「上次在 X 读到 Y%」单一入口）。"""
+    try:
+        from src.core.reading_progress_service import reading_progress_summaries
+        summaries = reading_progress_summaries(db.list_progress_metadata())
+    except Exception:  # 元数据表缺失 / 损坏时不影响书单本身
+        summaries = {}
+    for item in items:
+        summary = summaries.get(str(item.get("path") or "")) or {}
+        item["reading_progress"] = summary.get("progress", 0.0)
+        item["device_name"] = summary.get("device_name", "")
+        item["updated_at"] = summary.get("updated_at", "")
+    return items
 
 
 def _portal_book(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -313,14 +330,28 @@ def route_book_index() -> Dict[str, Any]:
 def route_portal_book_list(query: Dict[str, List[str]]) -> Dict[str, Any]:
     """浏览器书库分页列表：只返回公开字段，彻底不下发真实路径。"""
     result = route_list("books", query)
-    result["items"] = [_portal_book(item) for item in result["items"] if item.get("book_key")]
+    result["items"] = [_portal_book(item) for item in _with_progress_summary(result["items"])
+                       if item.get("book_key")]
     return result
+
+
+def route_portal_annotations_export() -> Dict[str, Any]:
+    """书库页笔记/标注导出：快照只含公开书籍标识与三类标注（P6.17）。"""
+    from src.utils.browser_reader_server_manager import portal_annotations_snapshot
+    return portal_annotations_snapshot()
+
+
+def route_portal_annotations_import(body: Dict[str, Any]) -> Dict[str, Any]:
+    """书库页笔记/标注导入：复用后端去重合并，重复条目不会新增。"""
+    from src.utils.browser_reader_server_manager import import_portal_annotations
+    return import_portal_annotations(body)
 
 
 def route_portal_book_index() -> Dict[str, Any]:
     """浏览器离线书单：只返回公开字段，彻底不下发真实路径。"""
     result = route_book_index()
-    result["items"] = [_portal_book(item) for item in result["items"] if item.get("book_key")]
+    result["items"] = [_portal_book(item) for item in _with_progress_summary(result["items"])
+                       if item.get("book_key")]
     result["total"] = len(result["items"])
     return result
 
@@ -691,3 +722,138 @@ def _log_task(kind: str, payload: Dict[str, Any], result: Dict[str, Any]) -> Non
             conn.close()
     except Exception:  # noqa: BLE001
         pass
+
+# ---------------------------------------------------------------------------
+# P3.20：爬取任务 API（领域状态以 TaskService 为单一真源）
+# ---------------------------------------------------------------------------
+class CrawlApiService:
+    """爬取任务 API 门面：提交 / 查询 / 取消。
+
+    依赖可注入（``manager`` / ``task_service``），便于 HTTP 层与测试复用；
+    本身不持有任务状态，状态一律从 ``TaskService`` 读取，避免 API 另建账本。
+    """
+
+    def __init__(self, manager: Any = None, task_service: Any = None):
+        self._manager = manager
+        self._task_service = task_service
+
+    @property
+    def manager(self) -> Any:
+        if self._manager is None:
+            from src.core.crawler_manager import CrawlerManager
+            self._manager = CrawlerManager()
+        return self._manager
+
+    @property
+    def task_service(self) -> Any:
+        if self._task_service is None:
+            from src.core.task_service import TaskService
+            self._task_service = TaskService.get_instance()
+        return self._task_service
+
+    def _job_for(self, task_id: str) -> Any:
+        """把外部 id 解析为 TaskService 任务；兼容直接传 crawl_task_id。"""
+        job = self.task_service.get(task_id)
+        if job is not None:
+            return job
+        bridge = getattr(self.manager, "crawl_bridge", None)
+        job_id = bridge.job_id(task_id) if bridge is not None else None
+        return self.task_service.get(job_id) if job_id else None
+
+    def run(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        """提交一次爬取，返回可用于查询/取消的 task_id。"""
+        try:
+            site_id = int(body.get("site_id"))
+        except (TypeError, ValueError):
+            return {"success": False, "error": "site_id 无效"}
+
+        raw_ids = body.get("novel_ids")
+        if isinstance(raw_ids, str):
+            raw_ids = [part.strip() for part in raw_ids.split(",")]
+        if not isinstance(raw_ids, list):
+            return {"success": False, "error": "novel_ids 不能为空"}
+        novel_ids = [str(part).strip() for part in raw_ids if str(part).strip()]
+        if not novel_ids:
+            return {"success": False, "error": "novel_ids 不能为空"}
+
+        proxy_config = body.get("proxy_config") or {"enabled": False, "proxy_url": ""}
+        if not isinstance(proxy_config, dict):
+            return {"success": False, "error": "proxy_config 无效"}
+
+        crawl_task_id = self.manager.start_crawl_task(
+            site_id=site_id,
+            novel_ids=novel_ids,
+            proxy_config=proxy_config,
+            parser_override=body.get("parser_override") or None,
+            force=bool(body.get("force", False)),
+        )
+        bridge = getattr(self.manager, "crawl_bridge", None)
+        job_id = bridge.job_id(crawl_task_id) if bridge is not None else None
+        task_id = job_id or crawl_task_id
+        job = self.task_service.get(task_id) if job_id else None
+        return {
+            "success": True,
+            "task_id": task_id,
+            "crawl_task_id": crawl_task_id,
+            "status": job.status.value if job is not None else "pending",
+            "total": len(novel_ids),
+        }
+
+    def status(self, task_id: str) -> Dict[str, Any]:
+        """查询任务状态；不存在返回 success=False 由 HTTP 层映射 404。"""
+        job = self._job_for(task_id)
+        if job is None:
+            return {"success": False, "error": "任务不存在"}
+        return {
+            "success": True,
+            "task_id": task_id,
+            "status": job.status.value,
+            "kind": job.kind,
+            "progress": job.progress,
+            "total": job.total,
+            "message": job.message,
+            "error": job.error,
+            "created_at": job.created_at,
+            "updated_at": job.updated_at,
+        }
+
+    def cancel(self, task_id: str) -> Dict[str, Any]:
+        """取消任务；TaskService.cancel 会立即把状态置为 cancelled。"""
+        job = self._job_for(task_id)
+        if job is None:
+            return {"success": False, "error": "任务不存在"}
+        updated = self.task_service.cancel(job.id)
+        if updated is None:
+            return {"success": False, "error": "任务不存在"}
+        return {"success": True, "task_id": task_id, "status": updated.status.value}
+
+
+_CRAWL_API_SERVICE: Optional[CrawlApiService] = None
+
+
+def set_crawl_api_service(service: Optional[CrawlApiService]) -> None:
+    """P3.20：注入 / 注销 API 门面（测试与上层装配复用）。"""
+    global _CRAWL_API_SERVICE
+    _CRAWL_API_SERVICE = service
+
+
+def get_crawl_api_service() -> CrawlApiService:
+    global _CRAWL_API_SERVICE
+    if _CRAWL_API_SERVICE is None:
+        _CRAWL_API_SERVICE = CrawlApiService()
+    return _CRAWL_API_SERVICE
+
+
+def route_crawl_run(body: Dict[str, Any]) -> Dict[str, Any]:
+    """POST /api/crawls/run"""
+    return get_crawl_api_service().run(body)
+
+
+def route_crawl_task_status(task_id: str) -> Dict[str, Any]:
+    """GET /api/crawls/tasks/{id}"""
+    return get_crawl_api_service().status(task_id)
+
+
+def route_crawl_task_cancel(task_id: str) -> Dict[str, Any]:
+    """POST /api/crawls/tasks/{id}/cancel"""
+    return get_crawl_api_service().cancel(task_id)

@@ -14,6 +14,7 @@ other_project/
 .codebuddy/
 library/
 current_log.log
+.dev_backups/
 .iflow/
 develop
 .folderslice.assetmeta/

@@ -24,6 +24,8 @@ from collections import defaultdict  # 【关键】修复：添加缺失的导�
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 
+from src.utils.book_duplicate_detector import deprecated_detector
+
 
 # 【终极保险】程序退出时强制关闭所有活跃的executor
 def _cleanup_all_executors():
@@ -235,6 +237,7 @@ class UltraBookDuplicateDetector:
             cls._fingerprint_cache.clear()
     
     @staticmethod
+    @deprecated_detector()
     def find_duplicates(books: List[Book], progress_callback=None, batch_callback=None) -> List[DuplicateGroup]:
         """
         查找重复书籍（超高性能版本 - 支持安全退出）

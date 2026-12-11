@@ -5,7 +5,7 @@
 
 import json
 import os
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -262,6 +262,70 @@ class TagManager:
             logger.error(f"删除标签失败: {e}")
             return False
     
+    def _tag_id(self, cursor, name: str) -> int:
+        """取标签 id，不存在则创建（tags 表为字典表，幂等）。"""
+        now = datetime.now().isoformat()
+        cursor.execute(
+            "INSERT OR IGNORE INTO tags (name, color, description, created_at, updated_at) "
+            "VALUES (?, '#cccccc', '', ?, ?)",
+            (name, now, now),
+        )
+        row = cursor.execute("SELECT id FROM tags WHERE name = ?", (name,)).fetchone()
+        return int(row[0])
+
+    def sync_book_tags(self, book_path: str, tags: Any) -> List[str]:
+        """P5.8 标签写入单一真源：先写 `tags` / `book_tags`，再回写 `books.tags` 展示缓存。
+
+        ``tags`` 可为逗号分隔字符串或名称序列，统一复用 `normalize_tag_list()`。
+        """
+        from src.core.bookshelf import normalize_tag_list
+
+        raw = tags if isinstance(tags, str) else ",".join(str(x) for x in (tags or []))
+        names = normalize_tag_list(raw.replace("，", ",").split(","))
+        with self.db_manager._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM book_tags WHERE book_path = ?", (book_path,))
+            for name in names:
+                cursor.execute(
+                    "INSERT OR IGNORE INTO book_tags (book_path, tag_id) VALUES (?, ?)",
+                    (book_path, self._tag_id(cursor, name)),
+                )
+            cursor.execute(
+                "UPDATE books SET tags = ? WHERE path = ?",
+                (",".join(names), book_path),
+            )
+            conn.commit()
+        return names
+
+    def book_tag_names(self, book_path: str) -> List[str]:
+        """P5.8 以 `book_tags` 为真源读取某本书的标签名。"""
+        with self.db_manager._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT t.name FROM tags t "
+                "INNER JOIN book_tags bt ON t.id = bt.tag_id "
+                "WHERE bt.book_path = ? ORDER BY t.name",
+                (book_path,),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
+    def migrate_legacy_book_tags(self) -> int:
+        """P5.8 把历史 `books.tags` 逗号串迁移到 `tags` + `book_tags`。
+
+        只处理 `book_tags` 中尚无关联且 `books.tags` 非空的书，可重复执行；
+        迁移后展示缓存与关联表保持一致。
+        """
+        with self.db_manager._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT b.path, b.tags FROM books b "
+                "WHERE COALESCE(b.tags, '') <> '' "
+                "AND NOT EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_path = b.path)"
+            ).fetchall()
+        migrated = 0
+        for path, legacy in rows:
+            if self.sync_book_tags(str(path), str(legacy or "")):
+                migrated += 1
+        return migrated
+
     def add_tag_to_book(self, book_path: str, tag_id: int) -> bool:
         """
         为书籍添加标签

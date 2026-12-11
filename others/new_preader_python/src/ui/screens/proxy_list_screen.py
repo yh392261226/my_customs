@@ -5,7 +5,6 @@
 
 import asyncio
 from typing import Dict, Any, Optional, List, ClassVar
-from requests import get
 from textual.screen import Screen
 from textual.containers import Container, Vertical, Horizontal, ScrollableContainer
 from textual.widgets import Static, Button, Label, Input, Select, Checkbox, Header, Footer
@@ -21,10 +20,12 @@ from src.themes.theme_manager import ThemeManager
 from src.utils.logger import get_logger
 from src.core.database_manager import DatabaseManager
 from src.ui.styles.universal_style_isolation import apply_universal_style_isolation, remove_universal_style_isolation
+from src.ui.utils.async_worker_mixin import AsyncWorkerMixin, run_proxy_check
+from src.utils.network_checker import build_proxy_url
 
 logger = get_logger(__name__)
 
-class ProxyListScreen(Screen[None]):
+class ProxyListScreen(AsyncWorkerMixin, Screen[None]):
 
     # 使用 Textual BINDINGS 进行快捷键绑定
     BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
@@ -536,25 +537,16 @@ class ProxyListScreen(Screen[None]):
         # 测试连接
         self._update_status(get_global_i18n().t('proxy_settings.on_test'), "information")
         
-        # 构建代理URL
-        proxy_type = proxy_data.get("type", "HTTP").lower()
-        host = proxy_data.get("host")
-        port = proxy_data.get("port")
-        username = proxy_data.get("username", "")
-        password = proxy_data.get("password", "")
-        
-        if username and password:
-            proxy_url = f"{proxy_type}://{username}:{password}@{host}:{port}"
-        else:
-            proxy_url = f"{proxy_type}://{host}:{port}"
-        
-        # 执行真实的代理连接测试
-        test_result = self._real_test_proxy_connection(proxy_url)
-        
-        if test_result:
-            self._update_status(get_global_i18n().t('common.action_success'), "success")
-        else:
-            self._update_status(get_global_i18n().t('common.action_failed'), "error")
+        # P3.11：URL 由公共纯函数构造，网络探测走 TaskService worker 线程
+        proxy_url = build_proxy_url(proxy_data)
+
+        def on_result(result) -> None:
+            if result is not None and result.ok:
+                self._update_status(get_global_i18n().t('common.action_success'), "success")
+            else:
+                self._update_status(get_global_i18n().t('common.action_failed'), "error")
+
+        run_proxy_check(self, {'enabled': True, 'proxy_url': proxy_url}, on_result)
     
     # Actions for BINDINGS
     def action_add_proxy(self) -> None:
@@ -622,86 +614,6 @@ class ProxyListScreen(Screen[None]):
         else:
             self._update_status(get_global_i18n().t('proxy_settings.no_permission'), "warning")
     
-    def _real_test_proxy_connection(self, proxy_url: str) -> bool:
-        """
-        真实的代理连接测试
-        
-        Args:
-            proxy_url: 代理URL
-            
-        Returns:
-            bool: 代理是否可用
-        """
-        import requests
-        import time
-        
-        try:
-            # 设置代理
-            proxies = {
-                'http': proxy_url,
-                'https': proxy_url
-            }
-            
-            # 测试连接 - 使用多个网站进行测试，提高成功率
-            test_urls = [
-                "http://httpbin.org/ip",  # 测试代理IP
-                "https://www.baidu.com",  # 国内网站测试
-                "https://www.google.com"  # 国际网站测试
-            ]
-            
-            # 设置超时时间 - 增加到30秒
-            timeout = 30
-            connect_timeout = 15  # 连接超时
-            read_timeout = 15     # 读取超时
-            
-            for test_url in test_urls:
-                try:
-                    start_time = time.time()
-                    response = requests.get(
-                        test_url, 
-                        proxies=proxies, 
-                        timeout=(connect_timeout, read_timeout),
-                        stream=True,  # 使用流式下载，避免大文件下载卡住
-                        headers={
-                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                            'Connection': 'keep-alive'
-                        }
-                    )
-                    
-                    # 只读取前1KB内容来验证连接
-                    content = response.raw.read(1024)
-                    end_time = time.time()
-                    
-                    if response.status_code == 200:
-                        logger.info(f"代理连接测试成功: {proxy_url} (响应时间: {end_time - start_time:.2f}s)")
-                        return True
-                    else:
-                        logger.warning(f"测试站点 {test_url} 返回状态码: {response.status_code}")
-                        # 继续尝试下一个URL
-                        
-                except requests.exceptions.ConnectTimeout:
-                    logger.warning(f"代理连接超时 (连接超时 {connect_timeout}s): {proxy_url}")
-                    continue  # 尝试下一个URL
-                except requests.exceptions.ReadTimeout:
-                    logger.warning(f"代理读取超时 (读取超时 {read_timeout}s): {proxy_url}")
-                    continue  # 尝试下一个URL
-                except requests.exceptions.ConnectionError as e:
-                    logger.warning(f"代理连接错误: {proxy_url}, 错误: {e}")
-                    continue  # 尝试下一个URL
-                except Exception as e:
-                    logger.warning(f"代理测试异常 (URL: {test_url}): {e}")
-                    continue  # 尝试下一个URL
-            
-            # 所有URL都失败
-            logger.error(f"代理测试失败: 所有测试URL都无法连接")
-            return False
-                
-        except Exception as e:
-            logger.error(f"代理测试异常: {e}")
-            return False
-
     def on_key(self, event: events.Key) -> None:
         """处理键盘事件"""
         table = self.query_one("#proxy-list-table", DataTable)

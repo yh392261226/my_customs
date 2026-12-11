@@ -17,10 +17,12 @@ from src.locales.i18n_manager import get_global_i18n, t
 from src.themes.theme_manager import ThemeManager
 from src.utils.logger import get_logger
 from src.ui.styles.universal_style_isolation import apply_universal_style_isolation, remove_universal_style_isolation
+from src.ui.utils.async_worker_mixin import AsyncWorkerMixin, run_proxy_check
+from src.utils.network_checker import build_proxy_url
 
 logger = get_logger(__name__)
 
-class ProxyEditDialog(ModalScreen[Optional[Dict[str, Any]]]):
+class ProxyEditDialog(AsyncWorkerMixin, ModalScreen[Optional[Dict[str, Any]]]):
     """代理编辑对话框"""
     
     # 加载CSS样式
@@ -293,25 +295,22 @@ class ProxyEditDialog(ModalScreen[Optional[Dict[str, Any]]]):
         # 显示测试中状态
         self._show_message(get_global_i18n().t('proxy_dialog.testing'), "info")
         
-        # 构建代理URL
-        proxy_type = type_select.value if type_select.value else "HTTP"
-        host = host_input.value.strip()
-        port = port_input.value.strip()
-        username = username_input.value.strip()
-        password = password_input.value
-        
-        if username and password:
-            proxy_url = f"{proxy_type.lower()}://{username}:{password}@{host}:{port}"
-        else:
-            proxy_url = f"{proxy_type.lower()}://{host}:{port}"
-        
-        # 执行真实的代理连接测试
-        test_result = self._real_test_proxy_connection(proxy_url)
-        
-        if test_result:
-            self._show_message(get_global_i18n().t('proxy_dialog.testing_success'), "success")
-        else:
-            self._show_message(get_global_i18n().t('proxy_dialog.testing_failed'), "error")
+        # P3.11：URL 由公共纯函数构造，网络探测走 TaskService worker 线程
+        proxy_url = build_proxy_url({
+            'type': type_select.value if type_select.value else "HTTP",
+            'host': host_input.value.strip(),
+            'port': port_input.value.strip(),
+            'username': username_input.value.strip(),
+            'password': password_input.value,
+        })
+
+        def on_result(result) -> None:
+            if result is not None and result.ok:
+                self._show_message(get_global_i18n().t('proxy_dialog.testing_success'), "success")
+            else:
+                self._show_message(get_global_i18n().t('proxy_dialog.testing_failed'), "error")
+
+        run_proxy_check(self, {'enabled': True, 'proxy_url': proxy_url}, on_result)
     
     def _show_message(self, message: str, message_type: str = "info") -> None:
         """显示消息"""
@@ -336,54 +335,6 @@ class ProxyEditDialog(ModalScreen[Optional[Dict[str, Any]]]):
             else:
                 logger.info(message)
     
-    def _real_test_proxy_connection(self, proxy_url: str) -> bool:
-        """
-        真实的代理连接测试
-        
-        Args:
-            proxy_url: 代理URL
-            
-        Returns:
-            bool: 代理是否可用
-        """
-        import requests
-        import time
-        
-        try:
-            # 设置代理
-            proxies = {
-                'http': proxy_url,
-                'https': proxy_url
-            }
-            
-            # 测试连接 - 使用目标网站进行测试
-            test_url = "https://www.renqixiaoshuo.net"
-            
-            # 设置超时时间
-            timeout = 10
-            
-            start_time = time.time()
-            response = requests.get(test_url, proxies=proxies, timeout=timeout)
-            end_time = time.time()
-            
-            if response.status_code == 200:
-                secs= f"{end_time - start_time:.2f}"
-                logger.info(get_global_i18n().t('proxy_dialog.testing_success_info', url=proxy_url, secs=secs))
-                return True
-            else:
-                logger.error(get_global_i18n().t('proxy_dialog.testing_failed_info', code=response.status_code))
-                return False
-                
-        except requests.exceptions.ConnectTimeout:
-            logger.error(get_global_i18n().t('proxy_dialog.proxy_timeout', url=proxy_url))
-            return False
-        except requests.exceptions.ConnectionError:
-            logger.error(get_global_i18n().t('proxy_dialog.proxy_error', url=proxy_url))
-            return False
-        except Exception as e:
-            logger.error(get_global_i18n().t('proxy_dialog.proxy_error', url=str(e)))
-            return False
-
     def _show_error(self, message: str) -> None:
         """显示错误消息"""
         self._show_message(message, "error")

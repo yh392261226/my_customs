@@ -20,6 +20,14 @@
 2. 内容采样量增加（30000字符 vs Ultra的15000）
 3. 多尺度滑动窗口算法
 4. TXT专用优化（自动过滤非txt文件）
+
+【P4.18 入口收敛】：
+- SmartDuplicateDetectorV3.find_duplicates 是当前唯一的生产检测入口。
+- V1 / optimized / ultra 的 find_duplicates 已用 deprecated_detector 标记弃用。
+
+【P4.19 阈值外置】：
+- dedup.* 四个阈值由 DedupThresholds 统一注入，默认值与外置前硬编码逐值一致。
+- 生产判定统一读 self.thresholds，类属性仅保留兼容读取。
 """
 
 import os
@@ -27,12 +35,13 @@ import hashlib
 import math
 import re
 import time
-from typing import List, Dict, Tuple, Optional, Set, TYPE_CHECKING
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
+import weakref
 
 # 【修复】添加TYPE_CHECKING以支持类型注解的前向引用
 if TYPE_CHECKING:
@@ -41,6 +50,104 @@ if TYPE_CHECKING:
 # 【修复】添加全局logger（与Ultra保持一致）
 from src.utils.logger import get_logger
 logger = get_logger(__name__)
+
+# P4.19：去重阈值的单一真源在默认配置里；V3 与静默去重子类共用同一份阈值。
+from src.config.default_config import DEFAULT_CONFIG
+
+DEDUP_CONFIG_SECTION = "dedup"
+
+
+@dataclass(frozen=True)
+class DedupThresholds:
+    """V3 四级检测判定阈值（默认值 = 外置前硬编码值）。
+
+    hash_threshold：指纹哈希切片匹配的基础比例阈值（原 0.32）；
+    simhash_max_distance：允许的最大 SimHash 汉明距离（原 3）；
+    deep_similarity_threshold：规则A 最低内容相似度（原 0.55）；
+    title_similarity_threshold：Level 3 文件名/标题最低证据分（原 0.50）。
+    """
+
+    hash_threshold: float = DEFAULT_CONFIG[DEDUP_CONFIG_SECTION]["hash_threshold"]
+    simhash_max_distance: int = DEFAULT_CONFIG[DEDUP_CONFIG_SECTION]["simhash_max_distance"]
+    deep_similarity_threshold: float = DEFAULT_CONFIG[DEDUP_CONFIG_SECTION]["deep_similarity_threshold"]
+    title_similarity_threshold: float = DEFAULT_CONFIG[DEDUP_CONFIG_SECTION]["title_similarity_threshold"]
+
+
+def _dedup_number(raw: Any, default, caster, lower, upper):
+    """把配置值收敛为合法数值；类型或范围非法一律回退默认值（可复用纯函数）。"""
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        value = caster(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(float(value)) or not lower <= value <= upper:
+        return default
+    return value
+
+
+def dedup_thresholds_from_config(config: Optional[Mapping[str, Any]] = None) -> DedupThresholds:
+    """从应用配置构造阈值；未传配置时惰性读取 ConfigManager 单例。
+
+    惰性导入避免配置层与检测层循环依赖；读取异常/缺键/非法值均回退默认值。
+    """
+    if config is None:
+        try:
+            from src.config.config_manager import ConfigManager
+            config = ConfigManager.get_instance().get_config()
+        except Exception:
+            config = {}
+    section = config.get(DEDUP_CONFIG_SECTION, {}) if isinstance(config, Mapping) else {}
+    if not isinstance(section, Mapping):
+        section = {}
+    defaults = DEFAULT_CONFIG[DEDUP_CONFIG_SECTION]
+    return DedupThresholds(
+        hash_threshold=_dedup_number(
+            section.get("hash_threshold"), defaults["hash_threshold"], float, 0.0, 1.0
+        ),
+        simhash_max_distance=_dedup_number(
+            section.get("simhash_max_distance"), defaults["simhash_max_distance"], int, 0, 64
+        ),
+        deep_similarity_threshold=_dedup_number(
+            section.get("deep_similarity_threshold"), defaults["deep_similarity_threshold"], float, 0.0, 1.0
+        ),
+        title_similarity_threshold=_dedup_number(
+            section.get("title_similarity_threshold"), defaults["title_similarity_threshold"], float, 0.0, 1.0
+        ),
+    )
+
+
+# P4.16：进度回调按时间节流（默认 200ms 一次），V3 检测器与批量操作 UI 共用同一判定。
+DEFAULT_PROGRESS_INTERVAL = 0.2
+
+
+def should_emit_progress(
+    current: int,
+    total: int,
+    last_emit: Optional[float],
+    now: float,
+    interval: float = DEFAULT_PROGRESS_INTERVAL,
+    force: bool = False,
+    final_when_complete: bool = True,
+) -> Optional[float]:
+    """判断本次进度帧是否应发射。
+
+    返回新的发射时间戳；返回 ``None`` 表示该帧应丢弃。
+    首帧、``force=True`` 的收尾帧强制透传；默认还把 ``current >= total``
+    视为完成帧强制透传（UI 的 100/100）。其余帧在 ``interval`` 时间窗内
+    最多发射一次，避免大库检测时 UI 刷屏。
+
+    ``final_when_complete=False`` 供 V3 指纹阶段使用：其 ``total`` 是书数，
+    最后一本书天然等于 total，若按完成帧处理会与收尾帧重复发射。
+    """
+    if (
+        force
+        or last_emit is None
+        or (final_when_complete and total > 0 and current >= total)
+        or now - last_emit >= interval
+    ):
+        return now
+    return None
 
 
 # ============================================================================
@@ -282,10 +389,11 @@ class SmartDuplicateDetectorV3:
     
     # ===== Ultra原始参数（V3优化版）=====
     SIMHASH_BITS = 64
-    SIMHASH_THRESHOLD = 3  # SimHash汉明距离阈值
+    # P4.19：下面两个类属性仅保留兼容读取，运行期判定统一以 self.thresholds 为准
+    SIMHASH_THRESHOLD = DEFAULT_CONFIG[DEDUP_CONFIG_SECTION]["simhash_max_distance"]
     
     # ===== V7优化后的规则参数（平衡精准度与召回率）=====
-    MIN_CONTENT_SIMILARITY = 0.55      # 规则A：从0.32提高到0.55（【V8】隔离无关书，真重复sim>=0.85）
+    MIN_CONTENT_SIMILARITY = DEFAULT_CONFIG[DEDUP_CONFIG_SECTION]["deep_similarity_threshold"]  # 规则A：从0.32提高到0.55（【V8】隔离无关书，真重复sim>=0.85）
     HIGH_CONFIDENCE = 0.76             # 最终置信度门槛：从0.70提高到0.76（与Ultra一致）
     SUBSET_MIN_RATIO = 0.70            # 包含关系最低匹配率：从0.45提到0.70（【V8】隔离同题材误报，真子集>=0.8）
     SUBSET_SIZE_MIN_RATIO = 0.05       # 大小差异下限：从0.08降到0.05
@@ -306,6 +414,8 @@ class SmartDuplicateDetectorV3:
     ENABLE_TXT_ONLY_MODE = True          # 是否只处理TXT文件
     
     # ===== 性能参数（保持Ultra设置）=====
+    # P4.16：指纹计算进度按时间节流（秒），不再按固定本数发射；子类可覆盖
+    PROGRESS_THROTTLE_SECONDS = DEFAULT_PROGRESS_INTERVAL
     MAX_DEEP_DETECT_SIZE = 2500
     MAX_PAIRS_PER_GROUP = 8000
     MAX_WORKERS = None
@@ -321,15 +431,31 @@ class SmartDuplicateDetectorV3:
     # 【修复】初始化_last_subset_result实例变量
     _last_subset_result: Tuple[bool, Optional['BookComparison']] = (False, None)
     
-    # 取消标志
-    _cancelled: bool = False
+    # P4.15：取消状态按实例隔离；类级弱引用注册表仅供 request_cancel() 广播
+    _active_detectors: "weakref.WeakSet" = weakref.WeakSet()
+    _cancel_registry_lock = threading.Lock()
     _active_executors: List[ThreadPoolExecutor] = []
     _executors_lock = threading.Lock()
-    
+
+    def __init__(self, thresholds: Optional[DedupThresholds] = None):
+        # P4.19：阈值按实例注入（便于测试与按场景覆盖）；None 时读应用配置
+        self.thresholds = thresholds if thresholds is not None else dedup_thresholds_from_config()
+        self._cancel_event = threading.Event()
+        cls = type(self)
+        with cls._cancel_registry_lock:
+            cls._active_detectors.add(self)
+
+    def cancel(self) -> None:
+        """P4.15：设置本实例的取消事件。"""
+        self._cancel_event.set()
+
     @classmethod
     def request_cancel(cls):
-        """请求取消"""
-        cls._cancelled = True
+        """广播取消到本类的活跃实例，并关闭执行器（兼容既有类方法调用点）。"""
+        with cls._cancel_registry_lock:
+            instances = list(cls._active_detectors)
+        for instance in instances:
+            instance.cancel()
         with cls._executors_lock:
             for executor in cls._active_executors:
                 try:
@@ -341,10 +467,10 @@ class SmartDuplicateDetectorV3:
                 except Exception:
                     pass
             cls._active_executors.clear()
-    
-    @classmethod
-    def is_cancelled(cls) -> bool:
-        if cls._cancelled:
+
+    def is_cancelled(self) -> bool:
+        """实例级取消状态；退出信号仍视为取消。"""
+        if self._cancel_event.is_set():
             return True
         # 进程收到 Ctrl+C / SIGTERM 时同样视为取消，避免退出阶段继续执行耗时计算
         try:
@@ -352,10 +478,6 @@ class SmartDuplicateDetectorV3:
             return is_shutdown_requested()
         except Exception:
             return False
-    
-    @classmethod
-    def reset_cancel(cls):
-        cls._cancelled = False
     
     @classmethod
     def register_executor(cls, executor: ThreadPoolExecutor):
@@ -422,7 +544,8 @@ class SmartDuplicateDetectorV3:
         start_time = time.time()
         total = len(books)
         
-        self.reset_cancel()
+        # P4.15：取消状态由实例级 Event 持有，启动时不再 reset，
+        # 避免「点击开始后立即 ESC」设置的取消信号被启动流程清掉。
         logger.info(f"🚀 V3检测器启动 | 书籍总数: {total}")
         
         all_duplicate_groups = []
@@ -520,11 +643,30 @@ class SmartDuplicateDetectorV3:
     # 阶段1：预处理（完全遵循Ultra逻辑）
     # =========================================================================
     
-    def _compute_all_fingerprints(self, books, progress_callback=None):
-        """计算所有书籍指纹（并行化，与Ultra相同）"""
+    def _compute_all_fingerprints(self, books, progress_callback=None, clock=None):
+        """计算所有书籍指纹（并行化，与Ultra相同；进度按时间节流）"""
         fingerprints = []
         completed = [0]
         lock = threading.Lock()
+        last_progress_emit: List[Optional[float]] = [None]
+        monotonic = clock or time.monotonic
+
+        def emit_progress(force: bool = False) -> None:
+            """P4.16：在 lock 内按时间窗发射进度帧，回调异常不影响指纹计算。"""
+            if not progress_callback:
+                return
+            emit_at = should_emit_progress(
+                completed[0], len(books), last_progress_emit[0],
+                monotonic(), interval=self.PROGRESS_THROTTLE_SECONDS, force=force,
+                final_when_complete=False,
+            )
+            if emit_at is None:
+                return
+            last_progress_emit[0] = emit_at
+            try:
+                progress_callback(completed[0], len(books))
+            except Exception:
+                pass
         
         def compute_one(book):
             try:
@@ -570,8 +712,8 @@ class SmartDuplicateDetectorV3:
                 
                 with lock:
                     completed[0] += 1
-                    if progress_callback and completed[0] % 50 == 0:
-                        progress_callback(completed[0], len(books))
+                    # P4.16：由「每 50 本」改为按时间节流（默认 200ms 一次）
+                    emit_progress()
                 
                 return fp
             except Exception as e:
@@ -618,6 +760,9 @@ class SmartDuplicateDetectorV3:
                 except Exception:
                     pass
         
+        # P4.16：收齐 futures 后强制补发尾帧，避免时间节流吞掉最后一次进度
+        with lock:
+            emit_progress(force=True)
         return fingerprints
     
     def _read_book_content(self, path: str, sample_size: int = 15000) -> str:
@@ -744,7 +889,7 @@ class SmartDuplicateDetectorV3:
                 
                 dist = self.hamming_distance(fp1.simhash, fp2.simhash)
                 
-                if dist <= self.SIMHASH_THRESHOLD:
+                if dist <= self.thresholds.simhash_max_distance:
                     # 【防误报】检查文件大小，小文件需要更高的SimHash匹配度
                     size1 = fp1.book.size if hasattr(fp1.book, 'size') and fp1.book.size else 0
                     size2 = fp2.book.size if hasattr(fp2.book, 'size') and fp2.book.size else 0
@@ -814,7 +959,7 @@ class SmartDuplicateDetectorV3:
         groups = []
         BLOCK_SIZE = 4
         NUM_BLOCKS = self.SIMHASH_BITS // BLOCK_SIZE
-        THRESHOLD = self.SIMHASH_THRESHOLD
+        THRESHOLD = self.thresholds.simhash_max_distance
         
         block_indexes: List[Dict[int, List[int]]] = [defaultdict(list) for _ in range(NUM_BLOCKS)]
         
@@ -1235,7 +1380,7 @@ class SmartDuplicateDetectorV3:
             size2 = book2.size if hasattr(book2, 'size') and book2.size else 0
             
             # 规则A: 高内容相似度（V4: 降低门槛 + 大小合理性验证）
-            if has_enough_content and content_similarity >= self.MIN_CONTENT_SIMILARITY:
+            if has_enough_content and content_similarity >= self.thresholds.deep_similarity_threshold:
                 is_duplicate = True
                 duplicate_types.append(DuplicateType.CONTENT_SIMILAR)
                 
@@ -1508,7 +1653,7 @@ class SmartDuplicateDetectorV3:
             file_name_match = fp1.normalized_name == fp2.normalized_name
             feature_sim = self._feature_similarity(fp1, fp2)
             
-            dynamic_threshold = 0.32  # 基础阈值从0.42大幅降低
+            dynamic_threshold = self.thresholds.hash_threshold  # P4.19：外置配置（默认 0.32；原硬编码「基础阈值从0.42大幅降低」）
             
             # 如果有辅助证据，进一步放宽阈值
             if file_name_match:
@@ -1768,7 +1913,7 @@ class SmartDuplicateDetectorV3:
                         
                         content_evidence_score = max(content_evidence_score, score)
                         
-                        if score >= 0.50:  # 【V7收紧】从0.35提高到0.50（减少文件名误报）
+                        if score >= self.thresholds.title_similarity_threshold:  # P4.19：外置配置（默认 0.50；【V7收紧】从0.35提高到0.50）
                             has_content_evidence = True
                             break
                 

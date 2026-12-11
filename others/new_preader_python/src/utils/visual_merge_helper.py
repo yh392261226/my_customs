@@ -18,6 +18,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlparse
 
 from src.utils.logger import get_logger
+from src.utils.request_origin_guard import apply_cors_headers
 from src.utils.browser_manager import BrowserManager
 
 logger = get_logger(__name__)
@@ -186,7 +187,7 @@ class VisualMergeHelper:
                         if hasattr(helper, '_current_html_content') and helper._current_html_content:
                             self.send_response(200)
                             self.send_header('Content-Type', 'text/html; charset=utf-8')
-                            self.send_header('Access-Control-Allow-Origin', '*')
+                            apply_cors_headers(self)
                             self.end_headers()
                             self.wfile.write(helper._current_html_content.encode('utf-8'))
                             logger.debug(f"已发送HTML内容，长度: {len(helper._current_html_content)}")
@@ -268,7 +269,7 @@ class VisualMergeHelper:
 
             def do_OPTIONS(self):
                 self.send_response(200)
-                self.send_header('Access-Control-Allow-Origin', '*')
+                apply_cors_headers(self)
                 self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
                 self.send_header('Access-Control-Allow-Headers', 'Content-Type')
                 self.end_headers()
@@ -276,7 +277,7 @@ class VisualMergeHelper:
             def _send_json(self_self, code: int, data: dict):
                 self_self.send_response(code)
                 self_self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self_self.send_header('Access-Control-Allow-Origin', '*')
+                apply_cors_headers(self_self)
                 self_self.end_headers()
                 self_self.wfile.write(json.dumps(data, ensure_ascii=False).encode('utf-8'))
 

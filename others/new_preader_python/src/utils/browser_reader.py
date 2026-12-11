@@ -11,6 +11,7 @@ import platform
 import tempfile
 import webbrowser
 import json
+import re
 import time
 import uuid
 from typing import Dict, Any, Optional, Callable
@@ -19,6 +20,36 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from threading import Thread
 from urllib.parse import parse_qs, urlparse
 from html import escape as _html_escape
+from src.utils.request_origin_guard import apply_cors_headers
+
+
+def progress_timestamp_ms(data: Any) -> float:
+    """P6.6：从阅读进度记录提取毫秒时间戳，供本地/服务端进度冲突比较。
+
+    兼容 ``updated_at`` / ``timestamp`` / ``last_read_date`` 三类字段；数值按
+    秒或毫秒自动识别，字符串支持 ISO 8601 与纯数字。缺失时返回 0，让调用方
+    以「弹窗询问」代替静默覆盖。
+    """
+    if not isinstance(data, dict):
+        return 0.0
+    for key in ("updated_at", "timestamp", "last_read_date"):
+        value = data.get(key)
+        if value is None or value == "":
+            continue
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            number = float(value)
+            return number * 1000.0 if number < 1e11 else number
+        if isinstance(value, str):
+            try:
+                from datetime import datetime
+                return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp() * 1000.0
+            except (ValueError, TypeError):
+                try:
+                    number = float(value.strip())
+                    return number * 1000.0 if number < 1e11 else number
+                except ValueError:
+                    continue
+    return 0.0
 
 from src.utils.logger import get_logger
 from src.utils.book_identity import (
@@ -29,6 +60,189 @@ logger = get_logger(__name__)
 
 # 浏览器阅读器支持的二进制电子书格式（交由后端解析器统一处理）
 _BROWSER_READER_BINARY_FORMATS = {".epub", ".mobi", ".azw", ".azw3", ".pdf"}
+
+# P6.15：HTTP /reader 大书正文分片阈值与目标片段大小（以字符数近似字节）。
+READER_CHUNK_THRESHOLD = 5 * 1024 * 1024
+READER_CHUNK_TARGET = 256 * 1024
+
+
+class ReaderContentChunks:
+    """大书正文分片单一真源：切分、首屏内容、按需片段与懒加载脚本。
+
+    只在「闭合后标签栈为空」的顶层块级标签边界切分，保证每个片段都能独立
+    插入 ``#content``；不能安全切分时 ``splittable`` 为 False，调用方回退整本内嵌。
+    """
+
+    _TAG_RE = re.compile(r"<(/?)([A-Za-z][\w:.-]*)([^>]*)>", re.S)
+    _VOID_TAGS = frozenset({
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
+    })
+    _LOADER_TEMPLATE = r"""
+<div id="brChunkAnchor" data-br-chunks="__BR_CHUNK_TOTAL__" style="text-align:center;padding:18px;color:#888;font-size:14px"></div>
+<script>
+(function(){
+  var total = __BR_CHUNK_TOTAL__;
+  var endpoint = __BR_CHUNK_ENDPOINT__;
+  var anchor = document.getElementById('brChunkAnchor');
+  if (!anchor) return;
+  var loaded = 1, busy = false, failed = false;
+  function status(text){ anchor.textContent = text || ''; }
+  function refresh(){
+    try { if (typeof window.brOnChunkLoaded === 'function') window.brOnChunkLoaded(loaded, total); } catch(e) {}
+    try { document.dispatchEvent(new CustomEvent('br:chunkloaded', {detail:{loaded:loaded,total:total}})); } catch(e) {}
+  }
+  function maybeLoad(){
+    if (busy || failed || loaded >= total) return;
+    if (anchor.getBoundingClientRect().top < window.innerHeight + 1500) loadNext();
+  }
+  function loadNext(){
+    if (busy || failed || loaded >= total) return Promise.resolve(false);
+    busy = true;
+    return fetch(endpoint + loaded, {credentials:'same-origin'})
+      .then(function(res){
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      })
+      .then(function(data){
+        if (!data || data.success !== true || typeof data.html !== 'string') throw new Error('bad chunk');
+        anchor.insertAdjacentHTML('beforebegin', data.html);
+        loaded += 1;
+        status(loaded >= total ? '' : '正在加载后续正文 (' + loaded + '/' + total + ')');
+        refresh();
+        setTimeout(maybeLoad, 30);
+        return true;
+      })
+      .catch(function(){
+        failed = true;
+        status('后续正文加载失败，点击此处重试 (' + loaded + '/' + total + ')');
+        return false;
+      })
+      .then(function(ok){ busy = false; return ok; });
+  }
+  anchor.addEventListener('click', function(){ failed = false; loadNext(); });
+  window.brReaderChunks = {
+    get loaded(){ return loaded; },
+    get total(){ return total; },
+    loadNext: loadNext,
+    retry: function(){ failed = false; return loadNext(); },
+    loadAll: function(){
+      return loadNext().then(function step(ok){
+        if (!ok || loaded >= total) return loaded;
+        return loadNext().then(step);
+      });
+    }
+  };
+  /* 每次追加片段后重建章节目录；generateTOC 自身清空 tocList，幂等。 */
+  window.brOnChunkLoaded = function(){
+    try { if (typeof generateTOC === 'function') generateTOC(); } catch(e) {}
+  };
+  if ('IntersectionObserver' in window) {
+    try {
+      new IntersectionObserver(function(entries){
+        for (var i = 0; i < entries.length; i++) if (entries[i].isIntersecting) maybeLoad();
+      }, {rootMargin: '1500px 0px'}).observe(anchor);
+    } catch(e) {}
+  }
+  window.addEventListener('scroll', maybeLoad, {passive: true});
+  window.addEventListener('resize', maybeLoad);
+  /* 首屏可交互后按空闲帧补齐余下片段，让目录 / 搜索 / 进度恢复仍覆盖全书。 */
+  var idle = window.requestIdleCallback || function(cb){ return setTimeout(cb, 200); };
+  function pump(){
+    if (loaded >= total || failed) return;
+    idle(function(){ loadNext().then(function(){ setTimeout(pump, 0); }); }, {timeout: 2000});
+  }
+  setTimeout(pump, 1200);
+  setTimeout(maybeLoad, 100);
+})();
+</script>
+"""
+
+    def __init__(self, content: str, threshold: int = READER_CHUNK_THRESHOLD,
+                 target: int = READER_CHUNK_TARGET):
+        self.threshold = max(0, int(threshold))
+        self.target = max(1, int(target))
+        self.chunks = self._split(content or "")
+        # 已成功分片时不保留整本字符串，避免缓存里再存一份 20MB 副本
+        self.full = "" if self.chunks else (content or "")
+
+    @property
+    def count(self) -> int:
+        return len(self.chunks)
+
+    @property
+    def splittable(self) -> bool:
+        return len(self.chunks) > 1
+
+    def initial(self) -> str:
+        return self.chunks[0] if self.chunks else self.full
+
+    def chunk(self, index: Any) -> str:
+        """按序号取片段；越界/非法序号返回空串，调用方据此回 404。"""
+        try:
+            i = int(index)
+        except (TypeError, ValueError):
+            return ""
+        return self.chunks[i] if 0 <= i < len(self.chunks) else ""
+
+    def content_html(self, endpoint: str) -> str:
+        """供 create_reader_html 的 content 参数：首屏片段 + 懒加载脚本。"""
+        if not self.splittable:
+            return self.full
+        return self.initial() + self.loader_html(endpoint)
+
+    def loader_html(self, endpoint: str) -> str:
+        return (self._LOADER_TEMPLATE
+                .replace("__BR_CHUNK_TOTAL__", str(self.count))
+                .replace("__BR_CHUNK_ENDPOINT__", json.dumps(str(endpoint), ensure_ascii=False)))
+
+    def _split(self, content: str) -> list:
+        if len(content) < self.threshold:
+            return []
+        boundaries = self._top_level_boundaries(content)
+        if not boundaries:
+            return []
+        pieces, start, bi = [], 0, 0
+        while start < len(content):
+            goal = min(start + self.target, len(content))
+            cut = len(content)
+            while bi < len(boundaries):
+                pos = boundaries[bi]
+                if pos < goal:
+                    bi += 1
+                    continue
+                cut = pos
+                bi += 1
+                break
+            if cut <= start:
+                cut = goal
+            if cut >= len(content):
+                pieces.append(content[start:])
+                break
+            pieces.append(content[start:cut])
+            start = cut
+        if len(pieces) < 2 or sum(len(p) for p in pieces) != len(content):
+            return []
+        return pieces
+
+    def _top_level_boundaries(self, content: str) -> list:
+        """记录闭合后标签栈为空的位置，避免把嵌套标签拆到两个片段里。"""
+        stack, boundaries = [], []
+        for match in self._TAG_RE.finditer(content):
+            closing, tag, attrs = match.group(1), match.group(2).lower(), match.group(3)
+            if not closing:
+                if tag in self._VOID_TAGS or attrs.rstrip().endswith("/"):
+                    continue
+                stack.append(tag)
+                continue
+            if tag in self._VOID_TAGS:
+                continue
+            if tag in stack:
+                while stack and stack.pop() != tag:
+                    pass
+            if not stack:
+                boundaries.append(match.end())
+        return boundaries
 
 # 浏览器内加密 PDF 解锁逻辑：检测到占位符后向后端请求，需要密码则弹框二次请求
 ENCRYPTED_PDF_JS = r"""
@@ -240,13 +454,29 @@ EXTRA_READER_JS = r"""
     if (u) return u.replace(/\/save_progress$/, '');
     return '';
   }
-  function apiPost(path, data) {
+  function apiPost(path, data, queueKind, queueIdKey) {
     var base = getApiBase();
     if (!base) return Promise.resolve(null);
     var headers = {'Content-Type':'application/json'};
     if (READER_SECRET) headers['X-API-Key'] = READER_SECRET;
+    /* P6.7：标注/生词等可补传的写操作在离线或网络异常时写入共享待传队列。*/
+    var offline = (typeof isBackendOnline !== 'undefined') && !isBackendOnline;
+    function enqueueOffline() {
+      if (!queueKind || !window.BRSyncQueue) return false;
+      var bookKey = window.__BR_BOOK_KEY__ || window.__BR_ACTIVE_BOOK_KEY__ || BOOK;
+      window.BRSyncQueue.enqueueRequest(queueKind, bookKey, base + path, headers, data,
+                                        undefined, queueIdKey);
+      window.BRSyncQueue.notify('已本地保存，待同步');
+      return true;
+    }
+    if (offline) {
+      return Promise.resolve(enqueueOffline() ? {success: false, queued: true} : null);
+    }
     return fetch(base + path, { method:'POST', headers:headers, body: JSON.stringify(data) })
-      .then(function(r){ return r.json(); }).catch(function(){ return null; });
+      .then(function(r){ return r.json(); })
+      .catch(function(){
+        return enqueueOffline() ? {success: false, queued: true} : null;
+      });
   }
   function apiGet(path) {
     var base = getApiBase();
@@ -485,8 +715,9 @@ EXTRA_READER_JS = r"""
   function syncAnnotationsToCloud(){
     if (!getApiBase()) { notify('未连接后端，无法同步'); return; }
     var data = collectAnnotations(); data.book_id = BOOK;
-    apiPost('/save_annotations', data).then(function(res){
-      if (res && res.success) notify('标注已同步到云端'); else notify('同步失败');
+    apiPost('/save_annotations', data, 'annotations').then(function(res){
+      if (res && res.success) notify('标注已同步到云端');
+      else if (!(res && res.queued)) notify('同步失败');
     });
   }
   function loadAnnotationsFromCloud(){
@@ -2159,7 +2390,8 @@ class BrowserReader:
                         startup_password: str = "",
                         download_txt_enabled: bool = False,
                         book_key: Optional[str] = None,
-                        offline_library_url: Optional[str] = None) -> str:
+                        offline_library_url: Optional[str] = None,
+                        initial_progress_ts: Optional[float] = None) -> str:
         """
         创建浏览器阅读器HTML
         
@@ -5876,14 +6108,19 @@ class BrowserReader:
         let syncInterval = parseInt(localStorage.getItem('syncInterval') || '7200000'); // 默认2小时
         let lastSyncTime = localStorage.getItem('lastSyncTime') || null;
         
-        // 书籍ID（用于区分不同书籍的进度）
+        // 书籍ID（用于区分不同书籍的本地进度/标注存储）
         let BOOK_ID = '{book_id or title}';
+        // P6.11：后端进度回调统一按书籍公开标识注册，上报必须用同一个键；
+        // 本地 localStorage 键仍用 BOOK_ID，避免既有本地进度/标注失效。
+        const PROGRESS_BOOK_KEY = window.__BR_BOOK_KEY__ || BOOK_ID;
         
         // 书籍文件路径（用于「查看文件」功能）
         const BOOK_FILE_PATH = {file_path_js};
         
         // 初始进度（从Python端传递）
         const INITIAL_PROGRESS = {initial_progress if initial_progress is not None else 'null'};
+        // P6.6：服务端进度写入时间（毫秒）；缺省 0 表示没有可靠时间戳，此时以弹窗代替静默覆盖
+        const INITIAL_PROGRESS_TS = {initial_progress_ts if initial_progress_ts is not None else '0'};
         
         // 获取书籍特定的本地进度键名
         function getLocalProgressKey(bookId = BOOK_ID) {{
@@ -5960,7 +6197,7 @@ class BrowserReader:
             
             // 优先使用Python端传递的初始进度（仅在首次加载时）
             if (INITIAL_PROGRESS !== null && INITIAL_PROGRESS > 0 && !window.hasLoadedInitialProgress) {{
-                console.log('应用Python端传递的初始进度:', (INITIAL_PROGRESS * 100).toFixed(2) + '%');
+                console.log('处理Python端传递的初始进度:', (INITIAL_PROGRESS * 100).toFixed(2) + '%');
                 
                 const initialData = {{
                     progress: INITIAL_PROGRESS.toFixed(15),
@@ -5969,13 +6206,28 @@ class BrowserReader:
                     current_page: Math.floor(INITIAL_PROGRESS * 100),
                     total_pages: 100,
                     word_count: 0,
-                    timestamp: Date.now(),
+                    timestamp: INITIAL_PROGRESS_TS,
+                    updated_at: INITIAL_PROGRESS_TS,
                     isInitial: true
                 }};
-                
-                applyServerProgress(initialData, INITIAL_PROGRESS, INITIAL_PROGRESS * 100);
-                setLocalProgressData(initialData);
+                // P6.6：本地进度比服务端更新时弹窗询问，默认不静默覆盖
+                let localData = null;
+                try {{ localData = getLocalProgressData(); }} catch (e) {{ localData = null; }}
+                const conflictChoice = window.BRSyncQueue
+                    ? window.BRSyncQueue.resolveProgressConflict(initialData, localData)
+                    : Promise.resolve('server');
                 window.hasLoadedInitialProgress = true;
+                conflictChoice.then(choice => {{
+                    if (choice === 'local' && localData) {{
+                        console.log('冲突解决：使用本地进度');
+                        const localProgress = parseFloat(localData.progress) || 0;
+                        applyServerProgress(localData, localProgress, localProgress * 100);
+                    }} else {{
+                        console.log('冲突解决：使用服务端进度');
+                        applyServerProgress(initialData, INITIAL_PROGRESS, INITIAL_PROGRESS * 100);
+                        setLocalProgressData(initialData);
+                    }}
+                }});
                 return;
             }}
             
@@ -6591,6 +6843,7 @@ class BrowserReader:
         }}
         
         // 在页面加载完成后更新服务器信息
+        let brPrevBackendOnline = false;
         document.addEventListener('DOMContentLoaded', function() {{
             updateServerConnectionInfo();
             
@@ -6599,12 +6852,20 @@ class BrowserReader:
                 if (!isOnline) {{
                     console.log('后端离线，将在用户操作时尝试重连');
                 }}
+                brPrevBackendOnline = !!isOnline;
             }});
             
             // 连接信息已在 checkBackendStatus 内更新，移除独立的 5 秒轮询定时器
             // 每30秒检查一次后端状态（探测带超时与退避，见 checkBackendStatus）
+            // P6.5：仅当状态由离线变在线时统一补传待传队列，已在线不重复 flush
             setInterval(function() {{
-                checkBackendStatus();
+                checkBackendStatus().then(function(online) {{
+                    const nowOnline = !!online;
+                    if (window.BRSyncQueue) {{
+                        window.BRSyncQueue.onReconnect(brPrevBackendOnline, nowOnline);
+                    }}
+                    brPrevBackendOnline = nowOnline;
+                }});
             }}, 30000);
         }});
         
@@ -8005,7 +8266,7 @@ class BrowserReader:
                 loadLocalPaginationProgress();
             }}, 3000); // 3秒超时
 
-            fetch(`${{LOAD_PROGRESS_URL}}?book_id=${{BOOK_ID}}`, {{
+            fetch(`${{LOAD_PROGRESS_URL}}?book_id=${{PROGRESS_BOOK_KEY}}`, {{
                 method: 'GET',
                 headers: {{ 'X-API-Key': READER_SECRET || '' }}
             }})
@@ -8170,7 +8431,7 @@ class BrowserReader:
             // 尝试保存到服务器
             console.log('发送翻页进度数据到服务器:', data);
             // 对BOOK_ID进行URL编码，避免非ASCII字符
-            const encodedBookId = encodeURIComponent(BOOK_ID);
+            const encodedBookId = encodeURIComponent(PROGRESS_BOOK_KEY);
             fetch(SAVE_PROGRESS_URL, {{
                 method: 'POST',
                 headers: {{
@@ -8944,6 +9205,20 @@ class BrowserReader:
             }}, saveProgressInterval);
         }}
         
+        // P6.4：后端离线或网络失败时把进度写入共享待传队列，不再静默丢弃
+        function queueOfflineProgress(data) {{
+            const q = window.BRSyncQueue;
+            if (!q || !SAVE_PROGRESS_URL) return;
+            try {{
+                q.enqueueRequest('progress', PROGRESS_BOOK_KEY, SAVE_PROGRESS_URL,
+                    {{'Content-Type': 'application/json', 'X-Book-ID': encodeURIComponent(PROGRESS_BOOK_KEY), 'X-API-Key': READER_SECRET}},
+                    data);
+                q.notify('已本地保存，待同步');
+            }} catch (e) {{
+                console.error('写入待传队列失败:', e);
+            }}
+        }}
+
         // 保存进度到服务器
         async function saveProgress(progress) {{
             console.log('开始保存进度，SAVE_PROGRESS_URL:', SAVE_PROGRESS_URL);
@@ -9028,15 +9303,16 @@ class BrowserReader:
             const backendOnline = (typeof isBackendOnline === 'undefined')
                 ? !!SAVE_PROGRESS_URL : isBackendOnline;
             if (!backendOnline) {{
-                console.log('后端离线，仅保存到本地');
+                console.log('后端离线，写入待传队列');
                 updateBackendStatusDisplay();
+                queueOfflineProgress(data);
                 return;
             }}
 
             // 尝试保存到服务器
             console.log('发送进度数据到服务器:', data);
             // 对BOOK_ID进行URL编码，避免非ASCII字符
-            const encodedBookId = encodeURIComponent(BOOK_ID);
+            const encodedBookId = encodeURIComponent(PROGRESS_BOOK_KEY);
             fetch(SAVE_PROGRESS_URL, {{
                 method: 'POST',
                 headers: {{
@@ -9060,6 +9336,8 @@ class BrowserReader:
                 console.error('保存进度到服务器失败:', err);
                 console.error('错误详情:', err.message, err.stack);
                 checkBackendStatus().then(() => updateBackendStatusDisplay());
+                // 网络异常时同样入队，避免断网瞬间的进度丢失
+                queueOfflineProgress(data);
                 // 显示错误通知
                 if (typeof showNotification === 'function') {{
                     showNotification('保存进度失败: ' + err.message);
@@ -9089,7 +9367,7 @@ class BrowserReader:
                 loadLocalProgress();
             }}, 3000); // 3秒超时
 
-            fetch(`${{LOAD_PROGRESS_URL}}?book_id=${{BOOK_ID}}`, {{
+            fetch(`${{LOAD_PROGRESS_URL}}?book_id=${{PROGRESS_BOOK_KEY}}`, {{
                 method: 'GET',
                 headers: {{ 'X-API-Key': READER_SECRET || '' }}
             }})
@@ -11379,7 +11657,7 @@ class BrowserReader:
                 
                 console.log('手动同步 - 发送数据:', data);
                 // 对BOOK_ID进行URL编码，避免非ASCII字符
-                const encodedBookId = encodeURIComponent(BOOK_ID);
+                const encodedBookId = encodeURIComponent(PROGRESS_BOOK_KEY);
                 fetch(SAVE_PROGRESS_URL, {{
                     method: 'POST',
                     headers: {{
@@ -11960,7 +12238,7 @@ class BrowserReader:
                     context: word,
                     position: 0,
                     book_id: bookId
-                }});
+                }}, 'vocab', 'word:' + bookId + ':' + word);
             }} catch (e) {{}}
         }}
 
@@ -13390,7 +13668,7 @@ class BrowserReader:
             }}
 
             const data = {{
-                book_id: BOOK_ID,
+                book_id: PROGRESS_BOOK_KEY,
                 progress: progressDecimal.toFixed(15),
                 scrollTop: scrollTop,
                 scrollHeight: scrollHeight,
@@ -14776,11 +15054,16 @@ class BrowserReader:
                 if save_url and load_url:
                     # 注册书籍特定的回调
                     if on_progress_save or on_progress_load or on_annotations_save or on_annotations_load:
-                        # 使用文件路径作为书籍ID
-                        book_id = Path(file_path).stem
-                        server_manager.register_callbacks(
-                            book_id, on_progress_save, on_progress_load,
-                            on_annotations_save, on_annotations_load)
+                        # P6.11：与局域网 /reader 一致，进度回调键用书籍公开标识；
+                        # 标注接口仍按页面 BOOK_ID(文件 stem) 上报，故单独按 stem 注册
+                        if on_progress_save or on_progress_load:
+                            server_manager.register_callbacks(
+                                book_key_for_path(file_path), on_progress_save, on_progress_load)
+                        if on_annotations_save or on_annotations_load:
+                            server_manager.register_callbacks(
+                                Path(file_path).stem,
+                                on_annotations_save=on_annotations_save,
+                                on_annotations_load=on_annotations_load)
                     
                     logger.info(f"使用全局浏览器阅读器服务器: {save_url}")
                 else:
@@ -14845,6 +15128,7 @@ class BrowserReader:
             # 获取书籍ID和初始进度
             book_id = Path(file_path).stem
             initial_progress = None
+            initial_progress_ts = None
             
             # 如果有进度加载回调，尝试获取初始进度
             if on_progress_load:
@@ -14852,6 +15136,7 @@ class BrowserReader:
                     progress_data = on_progress_load(book_id)
                     if progress_data and progress_data.get('progress') is not None:
                         initial_progress = float(progress_data['progress'])
+                        initial_progress_ts = progress_timestamp_ms(progress_data)
                         logger.info(f"从Python端获取到初始进度: {initial_progress * 100:.2f}%")
                 except Exception as e:
                     logger.warning(f"获取初始进度失败: {e}")
@@ -14907,7 +15192,8 @@ class BrowserReader:
                 startup_password_enabled=_startup_password_enabled,
                 startup_password=_startup_password,
                 book_key=book_key,
-                offline_library_url=offline_library_url
+                offline_library_url=offline_library_url,
+                initial_progress_ts=initial_progress_ts
             )
             
             # 创建临时HTML文件：文件名只含公开书籍标识，不再是真实书名/路径派生名
@@ -14917,9 +15203,9 @@ class BrowserReader:
             # 注入「在浏览器中编辑」浮动按钮：启动本地编辑器服务并加入入口
             # （点击后跳转到浏览器编辑器，保存后可一键返回阅读页）
             try:
-                from src.utils.browser_editor import BrowserEditorServer
-                # idle_timeout=0：禁用空闲自动关闭，编辑器服务随阅读页会话长期持有
-                _editor_url = BrowserEditorServer(file_path, idle_timeout=0).start()
+                from src.utils.browser_editor import get_editor_registry
+                # P6.9：走进程级 LRU 池，最多 8 个编辑器实例；空闲 30 分钟自动关闭
+                _editor_url = get_editor_registry().get_or_start(file_path, idle_timeout=1800)
                 html = BrowserReader._inject_editor_button(html, _editor_url, "file://" + html_path)
             except Exception as _e:
                 logger.warning(f"注入浏览器编辑按钮失败: {_e}")
@@ -15009,6 +15295,10 @@ class BrowserReader:
             'function openEditorOverlay(){'
             'if(document.getElementById("brEditorOverlay"))return;'
             'var base=window.__BR_EDITOR_URL__;'
+            # P6.8：点击时按阅读页实际访问 host 重基，手机访问不再打开 127.0.0.1
+            'try{var eu=new URL(base,location.href);'
+            'if(location.hostname&&eu.hostname!==location.hostname){eu.hostname=location.hostname;}'
+            'base=eu.toString();}catch(e){}'
             'var sep=base.indexOf("?")>=0?"&":"?";'
             'var u=base+sep+"return="+encodeURIComponent(window.__BR_RETURN_URL__||location.href);'
             'var ov=document.createElement("div");'
@@ -15147,7 +15437,7 @@ class BrowserReader:
                 if req_path == '/health_check':
                     self.send_response(200)
                     self.send_header('Content-type', 'application/json')
-                    self.send_header('Access-Control-Allow-Origin', '*')
+                    apply_cors_headers(self)
                     self.end_headers()
                     try:
                         from src.utils.browser_reader_server_manager import get_process_instance_id
@@ -15164,7 +15454,7 @@ class BrowserReader:
                 if not _verify_func(self.headers, parsed_q, get_runtime_secret()):
                     self.send_response(401)
                     self.send_header('Content-type', 'application/json')
-                    self.send_header('Access-Control-Allow-Origin', '*')
+                    apply_cors_headers(self)
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "密钥无效或未提供"}).encode())
                     return
@@ -15177,7 +15467,7 @@ class BrowserReader:
                         if data:
                             self.send_response(200)
                             self.send_header('Content-type', 'application/json')
-                            self.send_header('Access-Control-Allow-Origin', '*')
+                            apply_cors_headers(self)
                             self.end_headers()
                             self.wfile.write(json.dumps(data).encode())
                         else:
@@ -15195,7 +15485,7 @@ class BrowserReader:
                         data = {'highlights': [], 'notes': [], 'bookmarks': []}
                     self.send_response(200)
                     self.send_header('Content-type', 'application/json')
-                    self.send_header('Access-Control-Allow-Origin', '*')
+                    apply_cors_headers(self)
                     self.end_headers()
                     self.wfile.write(json.dumps({
                         "success": True,
@@ -15227,7 +15517,7 @@ class BrowserReader:
                         
                         self.send_response(200)
                         self.send_header('Content-Type', content_type)
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(content.encode('utf-8'))
                     else:
@@ -15247,7 +15537,7 @@ class BrowserReader:
                 if not _verify_func(self.headers, parsed_q, get_runtime_secret()):
                     self.send_response(401)
                     self.send_header('Content-type', 'application/json')
-                    self.send_header('Access-Control-Allow-Origin', '*')
+                    apply_cors_headers(self)
                     self.end_headers()
                     self.wfile.write(json.dumps({"error": "密钥无效或未提供"}).encode())
                     return
@@ -15284,12 +15574,15 @@ class BrowserReader:
                         logger.info(f"  - current_page: {current_page}, total_pages: {total_pages}, word_count: {word_count}")
 
                         if on_progress_save:
-                            on_progress_save(progress, scroll_top, scroll_height,
-                                              current_page, total_pages, word_count)
+                            # P6.16：与统一服务一致，按本次请求 UA 绑定设备名供落库读取
+                            from src.core.reading_progress_service import progress_device_scope
+                            with progress_device_scope(self.headers.get('User-Agent', '')):
+                                on_progress_save(progress, scroll_top, scroll_height,
+                                                 current_page, total_pages, word_count)
 
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"status": "success"}).encode())
                     except Exception as e:
@@ -15309,13 +15602,13 @@ class BrowserReader:
                         result = translate_text_via_manager(text, target_lang, source_lang)
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps(result, ensure_ascii=False).encode('utf-8'))
                     except Exception as e:
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": False, "error": str(e)}, ensure_ascii=False).encode('utf-8'))
                 elif req_path == '/save_annotations':
@@ -15333,13 +15626,13 @@ class BrowserReader:
                             })
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": True}, ensure_ascii=False).encode('utf-8'))
                     except Exception as e:
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": False, "error": str(e)}, ensure_ascii=False).encode('utf-8'))
                 elif req_path == '/open_book_content':
@@ -15354,13 +15647,13 @@ class BrowserReader:
                         result = BrowserReader.open_book_content_json(_path, _pwd)
                         self.send_response(200)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps(result, ensure_ascii=False).encode('utf-8'))
                     except Exception as e:
                         self.send_response(500)
                         self.send_header('Content-type', 'application/json')
-                        self.send_header('Access-Control-Allow-Origin', '*')
+                        apply_cors_headers(self)
                         self.end_headers()
                         self.wfile.write(json.dumps({"success": False, "error": str(e)}, ensure_ascii=False).encode('utf-8'))
                 else:
@@ -15370,7 +15663,7 @@ class BrowserReader:
             def do_OPTIONS(self):
                 # CORS预检请求：允许携带 X-Book-ID / X-API-Key 自定义头
                 self.send_response(200)
-                self.send_header('Access-Control-Allow-Origin', '*')
+                apply_cors_headers(self)
                 self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
                 self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Book-ID, X-API-Key')
                 self.end_headers()

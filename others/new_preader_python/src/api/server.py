@@ -12,6 +12,9 @@ API 服务器：基于标准库 http.server 的线程化 JSON 接口服务。
   POST /api/fill-missing
   POST /api/merge
   POST /api/batch
+  POST /api/crawls/run
+  GET  /api/crawls/tasks/{id}
+  POST /api/crawls/tasks/{id}/cancel
 
 说明：/api/* 路由分发已抽为模块级 dispatch_api()，可被浏览器阅读器的
 统一服务（browser_reader_server_manager）直接复用，无需单独监听端口；
@@ -20,10 +23,12 @@ API 服务器：基于标准库 http.server 的线程化 JSON 接口服务。
 
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict
 from urllib.parse import unquote
 
 from . import routes
 from .http_utils import send_json, send_error, read_json_body, parse_query, get_str
+from src.utils.request_origin_guard import apply_cors_headers, guard_request_source
 
 COLLECTIONS = ("books", "websites", "crawls")
 
@@ -103,8 +108,53 @@ def is_api_path(path: str) -> bool:
     return path == "/api" or path.startswith("/api/")
 
 
+def _send_route_result(handler: BaseHTTPRequestHandler, fn, *args,
+                       missing_status: int = 404) -> None:
+    """P3.20：把路由函数结果统一映射为 HTTP 响应（复用错误/成功码决策）。"""
+    try:
+        result = fn(*args)
+    except Exception as e:  # noqa: BLE001 - 接口层不向客户端泄漏栈
+        send_error(handler, 500, f"爬取任务接口异常: {e}")
+        return
+    send_json(handler, 200 if result.get("success") else missing_status, result)
+
+
+def dispatch_crawl_api(handler: BaseHTTPRequestHandler, method: str,
+                       raw_path: str, body: Dict[str, Any]) -> bool:
+    """P3.20：处理爬取任务 API；返回 True 表示已响应。
+
+    ``crawls`` 同时是通用 CRUD 集合名，因此本函数必须在
+    ``/api/{collection}/{pk}`` 之前调用，否则 "run" / "tasks" 会被当成
+    crawl_history 的主键。鉴权仍由 ``dispatch_api`` 开头的 ``check_auth`` 统一负责。
+    """
+    parts = [part for part in raw_path.split("/") if part]
+    if len(parts) < 3 or parts[:2] != ["api", "crawls"]:
+        return False
+
+    if len(parts) == 3 and parts[2] == "run":
+        if method != "POST":
+            send_error(handler, 405, "Method Not Allowed")
+            return True
+        _send_route_result(handler, routes.route_crawl_run, body, missing_status=400)
+        return True
+
+    if parts[2] == "tasks" and len(parts) in (4, 5):
+        task_id = unquote(parts[3])
+        if len(parts) == 4 and method == "GET":
+            _send_route_result(handler, routes.route_crawl_task_status, task_id)
+            return True
+        if len(parts) == 5 and parts[4] == "cancel" and method == "POST":
+            _send_route_result(handler, routes.route_crawl_task_cancel, task_id)
+            return True
+        send_error(handler, 405, "Method Not Allowed")
+        return True
+    return False
+
+
 def dispatch_api(handler: BaseHTTPRequestHandler) -> None:
     """在任意 BaseHTTPRequestHandler 上分发 /api/* 请求（含密钥校验）。"""
+    if not guard_request_source(handler):
+        return
     if not check_auth(handler):
         send_error(handler, 401, "拒绝访问：密钥无效或未提供")
         return
@@ -151,6 +201,33 @@ def dispatch_api(handler: BaseHTTPRequestHandler) -> None:
             send_error(handler, 405, "Method Not Allowed")
         return
 
+    # P6.17：书库页笔记/标注导出（JSON / Markdown）与导入，走 dispatch_api 既有密钥与来源防护
+    if raw_path == "/api/portal/annotations/export":
+        if method != "GET":
+            send_error(handler, 405, "Method Not Allowed")
+            return
+        result = routes.route_portal_annotations_export()
+        fmt = (query.get("format") or ["json"])[0]
+        if fmt in ("markdown", "md"):
+            from src.utils.browser_reader_server_manager import render_portal_annotations_markdown
+            payload = render_portal_annotations_markdown(result).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/markdown; charset=utf-8")
+            handler.send_header("Content-Disposition", 'attachment; filename="newreader_notes.md"')
+            handler.send_header("Content-Length", str(len(payload)))
+            apply_cors_headers(handler)
+            handler.end_headers()
+            handler.wfile.write(payload)
+        else:
+            send_json(handler, 200, result)
+        return
+    if raw_path == "/api/portal/annotations/import":
+        if method == "POST":
+            send_json(handler, 200, routes.route_portal_annotations_import(body))
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+
     if raw_path == "/api/books/index":
         if method == "GET":
             send_json(handler, 200, routes.route_book_index())
@@ -161,6 +238,10 @@ def dispatch_api(handler: BaseHTTPRequestHandler) -> None:
     parts = [p for p in raw_path.split("/") if p]
     if len(parts) >= 2 and parts[0] == "api":
         seg = parts[1]
+
+        # P3.20：爬取任务 API 优先于通用集合路由
+        if dispatch_crawl_api(handler, method, raw_path, body):
+            return
 
         if seg in COLLECTIONS:
             collection = seg
@@ -281,8 +362,10 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def do_OPTIONS(self):
+        if not guard_request_source(self):
+            return
         self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
+        apply_cors_headers(self)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Book-ID, X-API-Key")
         self.end_headers()

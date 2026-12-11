@@ -56,6 +56,22 @@ DEFAULT_CONFIG = {
         "recycle_bin_auto_clear_days": 10,  # 回收站自动清空周期（天），0 表示永不自动清空
         "crawl_format_enabled": True,  # 爬取书籍格式化重排总开关；与各书籍网站开关同时开启才生效
     },
+
+    # 书库目录监听 / 自动导入（N5 / P5.16）
+    "library": {
+        "watch_folders": [],          # 监听目录列表；为空时不启动监听
+        "watch_enabled": False,       # 总开关，避免误监听
+        "watch_poll_interval": 5.0,  # watchdog 不可用时的轮询间隔（秒）
+    },
+
+    # 爬取任务并发设置（N3 / P3.8）
+    "crawler": {
+        "global_concurrency": 4,  # 全局同时执行的爬取任务上限（TaskService.global_limit）
+        "proxy_test_url": "https://www.baidu.com",  # 代理连通性探测地址（P3.11，后台 worker 使用）
+        "retry_base_seconds": 300,  # 指数退避基数（秒）：第 n 次失败等待 base * 2^(n-1)
+        "retry_max_attempts": 3,  # 连续失败上限，达到后不再自动重试（force=True 可绕过）
+        "retry_cap_seconds": 86400,  # 单次退避上限（秒）
+    },
     
     # 翻译设置
     "translation": {
@@ -114,6 +130,14 @@ DEFAULT_CONFIG = {
         "auto_dedup_cooldown_days": 5,  # 自动去重冷却期（天）：上次完成后 X 天内不重复执行，0=不限制
     },
 
+    # 去重检测阈值（P4.19：默认值与 V3 外置前硬编码值逐值一致，改配置才改变行为）
+    "dedup": {
+        "hash_threshold": 0.32,  # 指纹哈希切片匹配的基础判定阈值（原 _check_subset_relation_enhanced 的 0.32）
+        "simhash_max_distance": 3,  # SimHash 允许的最大汉明距离（原 SIMHASH_THRESHOLD=3）
+        "deep_similarity_threshold": 0.55,  # 深度内容规则A最低相似度（原 MIN_CONTENT_SIMILARITY=0.55）
+        "title_similarity_threshold": 0.50,  # 文件名/标题兜底最低证据分（原 Level 3 的 0.50）
+    },
+
     # 快捷键设置
     "keybindings": {
         # 阅读操作
@@ -168,6 +192,9 @@ DEFAULT_CONFIG = {
         "api_base_url": "",  # 浏览器阅读器连接的后端接口地址，留空则使用本机统一服务地址（port）
         "api_secret": "",  # 后端数据接口密钥：浏览器阅读器须使用相同密钥才能通信，留空则为开放模式
         "lan_enabled": False,  # 局域网访问：开启后服务绑定 0.0.0.0，手机/平板可通过局域网 IP 打开书库与阅读页
+        "trusted_origins": [],  # P6.1：可信 Origin 白名单（完整 http(s)://host[:port]），空列表表示仅本机/回环/LAN
+        "allow_file_origin": True,  # P6.1：允许 file:// 阅读页（Origin: null）继续访问本地服务
+        "enforce_host_whitelist": True,  # P6.1：校验 Host 头，拒绝非白名单主机
     },
 
     # HTML 手机模拟器设置（以移动端 UA 代理浏览网页）

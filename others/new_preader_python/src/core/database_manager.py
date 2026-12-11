@@ -9,12 +9,23 @@ import socket
 
 import json
 import time
-from typing import Dict, List, Optional, Any
+from typing import Any, Dict, List, Optional, Tuple
 from pathlib import Path
 from datetime import datetime
 
-from src.core.book import Book
+from src.core.book import (
+    Book,
+    normalize_reading_status,
+    normalize_series_index,
+)
 from src.config.config_manager import ConfigManager
+from src.utils.error_codes import (
+    CrawlErrorClassifier,
+    DEFAULT_CRAWL_ERROR_CLASSIFIER,
+    DEFAULT_RETRY_POLICY,
+    RetryPolicy,
+    retry_policy_from_config,
+)
 from src.utils.file_utils import FileUtils
 from src.utils.logger import get_logger
 from src.utils.string_utils import (
@@ -23,8 +34,217 @@ from src.utils.string_utils import (
     register_sqlite_text_norm,
     to_simplified_text,
 )
+from src.utils.sql_builders import (
+    ColumnSpec,
+    CrawlHistoryQuery,
+    LatestReadingProgressQuery,
+    ReadingHistoryFilter,
+    TableSchema,
+)
 
 logger = get_logger(__name__)
+
+
+def serial_mode_update_fields(enabled: bool, *, now: str) -> Dict[str, Any]:
+    """P3.17：连载状态覆盖的字段字典（纯函数，DB 写入与 UI 快照共用）。"""
+    return {
+        "book_type": "连载" if enabled else "短篇",
+        "serial_mode": 1 if enabled else 0,
+        "last_update_time": now,
+    }
+
+
+def serial_mode_from_row(row: Any) -> bool:
+    """P3.17：``serial_mode_update_fields`` 的读取侧，从查询结果行判定连载。
+
+    ``check_novel_exists`` 直接返回 ``sqlite3.Row``，而 UI/历史数据源返回 dict；
+    两者没有统一的 ``get`` 方法，故此处按列名访问并统一处理列缺失或 NULL，
+    避免旧库快照被误判为需要全量重爬。
+    """
+    if row is None:
+        return False
+    try:
+        if "serial_mode" not in row.keys():
+            return False
+        return bool(row["serial_mode"] or 0)
+    except (AttributeError, KeyError, IndexError, TypeError):
+        return False
+
+
+def load_retry_policy() -> RetryPolicy:
+    """P3.14：从配置构造重试策略；配置不可用时回退默认值（单一真源）。"""
+    try:
+        return retry_policy_from_config(ConfigManager.get_instance().get_config())
+    except Exception as exc:
+        logger.warning(f"读取爬取重试配置失败，使用默认策略: {exc}")
+        return DEFAULT_RETRY_POLICY
+
+
+# N2 统一底座的表结构声明：建表、索引、旧库补列共用同一份定义（P2.1–P2.3）
+TASK_JOBS_SCHEMA = TableSchema(
+    name="task_jobs",
+    columns=(
+        ColumnSpec("id", "TEXT PRIMARY KEY"),
+        ColumnSpec("kind", "TEXT"),
+        ColumnSpec("status", "TEXT"),
+        ColumnSpec("payload", "TEXT"),
+        ColumnSpec("progress", "REAL"),
+        ColumnSpec("total", "INTEGER"),
+        ColumnSpec("message", "TEXT"),
+        ColumnSpec("error", "TEXT"),
+        ColumnSpec("created_at", "TEXT"),
+        ColumnSpec("updated_at", "TEXT"),
+        ColumnSpec("started_at", "TEXT"),
+        ColumnSpec("finished_at", "TEXT"),
+        ColumnSpec("retry_count", "INTEGER DEFAULT 0"),
+        ColumnSpec("concurrency_key", "TEXT"),
+    ),
+    indexes=(
+        ("idx_task_jobs_status", "status"),
+        ("idx_task_jobs_created", "created_at"),
+    ),
+)
+
+OPERATION_LOG_SCHEMA = TableSchema(
+    name="operation_log",
+    columns=(
+        ColumnSpec("operation_id", "TEXT PRIMARY KEY"),
+        ColumnSpec("operation_type", "TEXT"),
+        ColumnSpec("status", "TEXT"),
+        ColumnSpec("target_count", "INTEGER"),
+        ColumnSpec("success_count", "INTEGER"),
+        ColumnSpec("fail_count", "INTEGER"),
+        ColumnSpec("extra", "TEXT"),
+        ColumnSpec("created_at", "TEXT"),
+        ColumnSpec("finished_at", "TEXT"),
+        ColumnSpec("undone_at", "TEXT"),
+    ),
+)
+
+# N5 / P5.13：丛书与阅读状态字段，旧库补列与新库 CREATE TABLE 共用同一定义
+BOOKS_N5_COLUMNS: Tuple[ColumnSpec, ...] = (
+    ColumnSpec("series", "TEXT DEFAULT ''"),
+    ColumnSpec("series_index", "REAL DEFAULT 0"),
+    ColumnSpec("reading_status", "TEXT DEFAULT '未读'"),
+)
+
+# books 表写入列的单一真源：INSERT / UPDATE 的 SQL 与参数顺序都由此生成，
+# 新增字段只需在此追加一列，避免四条写入语句各维护一份列清单。
+BOOK_WRITE_COLUMNS: Tuple[str, ...] = (
+    "path", "title", "pinyin", "author", "format", "add_date", "tags",
+    "metadata", "file_size", "search_text", "categories",
+    "series", "series_index", "reading_status",
+)
+
+
+def books_insert_sql(columns: Tuple[str, ...] = BOOK_WRITE_COLUMNS) -> str:
+    """生成 books 表的 INSERT OR REPLACE 语句（纯函数）。"""
+    return (
+        f"INSERT OR REPLACE INTO books ({', '.join(columns)}) "
+        f"VALUES ({', '.join('?' for _ in columns)})"
+    )
+
+
+# 更新时不改写 add_date（与既有 UPDATE 语句语义一致）
+BOOK_UPDATE_COLUMNS: Tuple[str, ...] = tuple(
+    name for name in BOOK_WRITE_COLUMNS if name != "add_date"
+)
+
+
+def books_update_sql(columns: Tuple[str, ...] = BOOK_UPDATE_COLUMNS) -> str:
+    """生成按旧 path 定位的 UPDATE 语句；path 本身也允许被改写（纯函数）。"""
+    assignments = ", ".join(f"{name} = ?" for name in columns)
+    return f"UPDATE books SET {assignments} WHERE path = ?"
+
+
+def book_write_params(values: Dict[str, Any],
+                      columns: Tuple[str, ...] = BOOK_WRITE_COLUMNS) -> Tuple[Any, ...]:
+    """按列顺序取出 INSERT 参数（纯函数）。"""
+    return tuple(values.get(name) for name in columns)
+
+
+def book_update_params(values: Dict[str, Any], where_path: str,
+                       columns: Tuple[str, ...] = BOOK_UPDATE_COLUMNS) -> Tuple[Any, ...]:
+    """按 UPDATE 的 SET 顺序取出参数，末尾补 WHERE path（纯函数）。"""
+    return tuple(values.get(name) for name in columns) + (where_path,)
+
+
+CRAWL_HISTORY_NEW_COLUMNS: Tuple[ColumnSpec, ...] = (
+    ColumnSpec("file_size", "INTEGER DEFAULT 0"),
+    ColumnSpec("error_code", "TEXT DEFAULT ''"),
+    ColumnSpec("attempt", "INTEGER DEFAULT 0"),
+    ColumnSpec("next_retry_at", "TEXT"),
+)
+
+# N5 / P5.11 智能书单：与 N2 表一样用声明式结构，建表/索引/旧库补列共用一个真源
+SMART_BOOKLISTS_SCHEMA = TableSchema(
+    name="smart_booklists",
+    columns=(
+        ColumnSpec("id", "INTEGER PRIMARY KEY AUTOINCREMENT"),
+        ColumnSpec("name", "TEXT NOT NULL"),
+        ColumnSpec("filter_json", "TEXT NOT NULL"),
+        ColumnSpec("created_at", "TEXT NOT NULL"),
+        ColumnSpec("updated_at", "TEXT NOT NULL"),
+    ),
+    indexes=(
+        ("idx_smart_booklists_name", "name"),
+        ("idx_smart_booklists_updated", "updated_at"),
+    ),
+)
+
+
+def smart_booklist_filter_text(filters: Any) -> str:
+    """把 ``FilterBar.get_filters()`` 结构规整成可持久化的 JSON 字符串（纯函数）。
+
+    只保留非空条件并按键排序，保证「同样的筛选条件」得到同样的字符串，
+    也允许直接传入已序列化好的 JSON 文本；非法输入一律退化为空条件 ``{}``。
+    """
+    if isinstance(filters, str):
+        try:
+            filters = json.loads(filters or "{}")
+        except (ValueError, TypeError):
+            return "{}"
+    if not isinstance(filters, dict):
+        return "{}"
+    normalized = {
+        str(key): str(value) for key, value in filters.items()
+        if value is not None and str(value) != ""
+    }
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+
+
+def smart_booklist_filters(text: Any) -> Dict[str, str]:
+    """从持久化的条件文本还原筛选字典；非法/缺失一律返回空条件（纯函数）。"""
+    if isinstance(text, dict):
+        parsed: Any = text
+    else:
+        try:
+            parsed = json.loads(text or "{}")
+        except (ValueError, TypeError):
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {
+        str(key): str(value) for key, value in parsed.items()
+        if value is not None and str(value) != ""
+    }
+
+
+def smart_booklist_from_row(row: Any) -> Dict[str, Any]:
+    """把查询结果行统一成书单字典，附带已解析的 ``filters``（纯函数）。
+
+    ``sqlite3.Row``、dict、tuple 三种形态都支持，避免每个 CRUD 方法各写一遍列映射；
+    列顺序以 ``SMART_BOOKLISTS_SCHEMA.column_names`` 为准。
+    """
+    if isinstance(row, dict):
+        values = [row.get(name) for name in SMART_BOOKLISTS_SCHEMA.column_names]
+    elif hasattr(row, "keys"):
+        values = [row[name] for name in SMART_BOOKLISTS_SCHEMA.column_names]
+    else:
+        values = list(row)
+    result = dict(zip(SMART_BOOKLISTS_SCHEMA.column_names, values))
+    result["filters"] = smart_booklist_filters(result.get("filter_json"))
+    return result
 
 # 拼音转换工具
 try:
@@ -82,6 +302,10 @@ class DatabaseManager:
         # 确保数据库目录存在（如果是内存数据库则跳过）
         if self.db_path != ':memory:':
             os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        # P3.13：失败错误码分类器可注入，缺省与爬取管理器共用全局默认实例
+        self._error_classifier: CrawlErrorClassifier = DEFAULT_CRAWL_ERROR_CLASSIFIER
+        # P3.14：重试策略懒加载，缺省从配置构造；爬取管理器复用同一实例
+        self._retry_policy: Optional[RetryPolicy] = None
         self._init_database()
     
     def get_db_path(self) -> str:
@@ -113,6 +337,141 @@ class DatabaseManager:
                 alter_sql += f" DEFAULT {default_value}"
             cursor.execute(alter_sql)
             logger.info(f"已为{table_name}表添加{column_name}列")
+
+    def _apply_column_migrations(
+        self,
+        cursor: sqlite3.Cursor,
+        table_name: str,
+        columns: Tuple[ColumnSpec, ...],
+    ) -> None:
+        """按声明为旧库补齐缺失列，复用已有的 ``_add_column_if_not_exists``。"""
+        for column in columns:
+            self._add_column_if_not_exists(
+                cursor, table_name, column.name, column.definition
+            )
+
+    def _migrate_backfill_failed_error_codes(self, cursor: sqlite3.Cursor) -> int:
+        """P3.13 一次性迁移：把旧库遗留的空 ``error_code`` 失败记录按错误信息补齐。
+
+        复用 ``_run_migrations`` 的标记机制，避免每次构造 DB 都全表扫描。
+        """
+        cursor.execute(
+            "SELECT id, error_message FROM crawl_history "
+            "WHERE status = 'failed' AND (error_code IS NULL OR error_code = '')"
+        )
+        rows = cursor.fetchall()
+        for row_id, message in rows:
+            cursor.execute(
+                "UPDATE crawl_history SET error_code = ? WHERE id = ?",
+                (self.resolve_crawl_error_code(error_message=message or ""), row_id),
+            )
+        if rows:
+            logger.info(f"已补齐 {len(rows)} 条失败爬取历史的错误码")
+        return len(rows)
+
+    def _apply_schema(self, cursor: sqlite3.Cursor, schema: TableSchema) -> None:
+        """统一执行声明式表结构：建表、建索引、旧库补列。
+
+        表结构以 ``TableSchema`` 为单一数据源，后续 P2.4+ 的读写逻辑
+        直接复用 ``schema.column_names``，避免 SQL 字符串里重复列清单。
+        """
+        cursor.execute(schema.create_table_sql())
+        for index_sql in schema.create_index_sqls():
+            cursor.execute(index_sql)
+        if schema.legacy_columns:
+            self._apply_column_migrations(cursor, schema.name, schema.legacy_columns)
+
+    # ---- N5 / P5.11 智能书单 CRUD（表结构与纯函数见模块顶部声明） ----
+
+    def add_smart_booklist(self, name: str, filters: Any = None) -> Optional[int]:
+        """新增书单，返回新 id；名称为空或写入失败返回 ``None``。"""
+        cleaned = str(name or "").strip()
+        if not cleaned:
+            logger.warning("智能书单名称不能为空")
+            return None
+        now = datetime.now().isoformat()
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "INSERT INTO smart_booklists (name, filter_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (cleaned, smart_booklist_filter_text(filters), now, now),
+                )
+                conn.commit()
+                return int(cursor.lastrowid or 0) or None
+        except sqlite3.Error as e:
+            logger.error(f"新增智能书单失败: {e}")
+            return None
+
+    def get_smart_booklists(self) -> List[Dict[str, Any]]:
+        """按最近更新倒序列出全部书单，每行附带已解析的 ``filters``。"""
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    "SELECT * FROM smart_booklists ORDER BY updated_at DESC, id DESC"
+                ).fetchall()
+                return [smart_booklist_from_row(row) for row in rows]
+        except sqlite3.Error as e:
+            logger.error(f"读取智能书单失败: {e}")
+            return []
+
+    def get_smart_booklist(self, booklist_id: int) -> Optional[Dict[str, Any]]:
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    "SELECT * FROM smart_booklists WHERE id = ?", (booklist_id,)
+                ).fetchone()
+                return smart_booklist_from_row(row) if row is not None else None
+        except sqlite3.Error as e:
+            logger.error(f"读取智能书单 {booklist_id} 失败: {e}")
+            return None
+
+    def update_smart_booklist(self, booklist_id: int, *, name: Optional[str] = None,
+                              filters: Any = None) -> bool:
+        """只更新传入的字段并刷新 ``updated_at``；无变更或 id 不存在返回 ``False``。"""
+        assignments: List[str] = []
+        params: List[Any] = []
+        if name is not None:
+            cleaned = str(name).strip()
+            if not cleaned:
+                logger.warning("智能书单名称不能为空")
+                return False
+            assignments.append("name = ?")
+            params.append(cleaned)
+        if filters is not None:
+            assignments.append("filter_json = ?")
+            params.append(smart_booklist_filter_text(filters))
+        if not assignments:
+            return False
+        assignments.append("updated_at = ?")
+        params.append(datetime.now().isoformat())
+        params.append(booklist_id)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"UPDATE smart_booklists SET {', '.join(assignments)} WHERE id = ?",
+                    params,
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"更新智能书单 {booklist_id} 失败: {e}")
+            return False
+
+    def delete_smart_booklist(self, booklist_id: int) -> bool:
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM smart_booklists WHERE id = ?", (booklist_id,))
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"删除智能书单 {booklist_id} 失败: {e}")
+            return False
 
     @staticmethod
     def _build_search_text(title: Any, author: Any, pinyin: Any, tags: Any,
@@ -164,7 +523,10 @@ class DatabaseManager:
                     metadata TEXT,
                     file_size INTEGER DEFAULT 0,  -- 新增文件大小字段，单位为字节
                     search_text TEXT DEFAULT '',  -- 预归一化的检索文本，避免搜索时逐行调用 UDF
-                    categories TEXT DEFAULT ''    -- 题材分类，逗号分隔
+                    categories TEXT DEFAULT '',   -- 题材分类，逗号分隔
+                    series TEXT DEFAULT '',       -- P5.13 丛书名
+                    series_index REAL DEFAULT 0,  -- P5.13 丛书内序号
+                    reading_status TEXT DEFAULT '未读'  -- P5.13 阅读状态（未读/在读/已读/搁置）
                 )
             """)
             # 兼容已有数据库：补建题材分类列
@@ -400,6 +762,9 @@ class DatabaseManager:
             # 检查并添加预归一化检索列（如果不存在）
             self._add_column_if_not_exists(cursor, "books", "search_text", "TEXT DEFAULT ''")
 
+            # P5.13：丛书与阅读状态字段（新库建表已含，旧库在此补列并取默认值）
+            self._apply_column_migrations(cursor, "books", BOOKS_N5_COLUMNS)
+
             # 旧库迁移：为存量书籍补填检索文本。只在首次升级时执行，
             # 之后新书/更新由 add_book、update_book 等写入路径维护。
             cursor.execute(
@@ -586,6 +951,13 @@ class DatabaseManager:
             
             # 创建备注表索引
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_novel_site_notes_site_id ON novel_site_notes(site_id)")
+
+            # N2 统一底座（P2.1–P2.3）：任务表、操作日志表与爬取历史扩展列
+            self._apply_schema(cursor, TASK_JOBS_SCHEMA)
+            self._apply_schema(cursor, OPERATION_LOG_SCHEMA)
+            # N5 / P5.11：智能书单表（保存书架当前筛选条件，重启后仍在）
+            self._apply_schema(cursor, SMART_BOOKLISTS_SCHEMA)
+            self._apply_column_migrations(cursor, "crawl_history", CRAWL_HISTORY_NEW_COLUMNS)
             
             # 检查并添加novel_sites表的tags列（如果不存在）
             self._add_column_if_not_exists(cursor, "novel_sites", "tags", "TEXT", "''")
@@ -671,6 +1043,7 @@ class DatabaseManager:
         migrations = (
             ('backfill_crawled_novel_ids_2026', self._migrate_backfill_crawled_novel_ids),
             ('rename_daily_crawl_to_one_click_2026', self._migrate_daily_crawl_to_one_click),
+            ('backfill_failed_error_codes_2026', self._migrate_backfill_failed_error_codes),
         )
         for name, func in migrations:
             if self._has_migration(cursor, name):
@@ -886,7 +1259,16 @@ class DatabaseManager:
         
         # 如果所有重试都失败，抛出最后一个错误
         raise last_error if last_error else sqlite3.OperationalError("无法连接到数据库")
-    
+
+    def _get_connection(self) -> sqlite3.Connection:
+        """统一连接入口（带重试 + busy_timeout），供依赖注入的仓储复用。
+
+        ``TagManager`` / ``PermissionManager`` 等以 ``with db._get_connection()``
+        使用本方法；此前只有 ``_get_connection_with_retry`` 这个名字，导致用真实
+        ``DatabaseManager`` 实例化这些仓储时抛 ``AttributeError``。
+        """
+        return self._get_connection_with_retry()
+
     def _build_minimal_metadata(self, book: Book) -> str:
         """
         构建精简的metadata JSON字符串
@@ -940,12 +1322,6 @@ class DatabaseManager:
             bool: 添加是否成功
         """
         try:
-            # 生成书名拼音
-            pinyin_text = convert_to_pinyin(book.title) if book.title else ""
-            
-            # 构建精简的metadata
-            metadata_json = self._build_minimal_metadata(book)
-            
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 tags_text = book.tags if book.tags else ""
@@ -965,23 +1341,8 @@ class DatabaseManager:
                             categories_text = ",".join(detected)
                     except Exception as exc:
                         logger.debug(f"入库时自动分类失败: {book.path}, 错误: {exc}")
-                cursor.execute("""
-                    INSERT OR REPLACE INTO books 
-                    (path, title, pinyin, author, format, add_date, tags, metadata, file_size, search_text, categories)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    book.path,
-                    book.title,
-                    pinyin_text,
-                    book.author,
-                    book.format,
-                    book.add_date,
-                    tags_text,  # 直接使用字符串
-                    metadata_json,
-                    book.file_size,
-                    self._build_search_text(book.title, book.author, pinyin_text, tags_text, categories_text),
-                    categories_text,
-                ))
+                values = self._build_book_write_values(book)
+                cursor.execute(books_insert_sql(), book_write_params(values))
                 
                 # 如果提供了用户ID，记录用户归属关系
                 if user_id is not None:
@@ -989,7 +1350,7 @@ class DatabaseManager:
                 
                 conn.commit()
                 
-                logger.info(f"书籍已添加到数据库: {book.title} (metadata大小: {len(metadata_json)} 字节)")
+                logger.info(f"书籍已添加到数据库: {book.title} (metadata大小: {len(values['metadata'] or '')} 字节)")
                 return True
         except sqlite3.Error as e:
             logger.error(f"添加书籍到数据库失败: {e}")
@@ -1068,6 +1429,9 @@ class DatabaseManager:
             "file_size": book.file_size,
             "search_text": self._build_search_text(book.title, book.author, pinyin_text, tags_text, categories_text),
             "categories": categories_text,
+            "series": str(getattr(book, "series", "") or "").strip(),
+            "series_index": normalize_series_index(getattr(book, "series_index", 0)),
+            "reading_status": normalize_reading_status(getattr(book, "reading_status", "")),
         }
 
     def save_books_batch(self, books_to_add: List[Book], books_to_update: List[Book],
@@ -1080,16 +1444,7 @@ class DatabaseManager:
                 cursor = conn.cursor()
                 for book in books_to_add:
                     values = self._build_book_write_values(book)
-                    cursor.execute(
-                        "INSERT OR REPLACE INTO books "
-                        "(path, title, pinyin, author, format, add_date, tags, metadata, file_size, search_text, categories) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            values["path"], values["title"], values["pinyin"], values["author"],
-                            values["format"], values["add_date"], values["tags"], values["metadata"],
-                            values["file_size"], values["search_text"], values["categories"],
-                        ),
-                    )
+                    cursor.execute(books_insert_sql(), book_write_params(values))
                     if user_id is not None:
                         cursor.execute(
                             "INSERT OR REPLACE INTO user_books (user_id, book_path) VALUES (?, ?)",
@@ -1097,15 +1452,7 @@ class DatabaseManager:
                         )
                 for book in books_to_update:
                     values = self._build_book_write_values(book)
-                    cursor.execute(
-                        "UPDATE books SET path = ?, title = ?, pinyin = ?, author = ?, format = ?, "
-                        "tags = ?, metadata = ?, file_size = ?, search_text = ?, categories = ? WHERE path = ?",
-                        (
-                            values["path"], values["title"], values["pinyin"], values["author"],
-                            values["format"], values["tags"], values["metadata"], values["file_size"],
-                            values["search_text"], values["categories"], book.path,
-                        ),
-                    )
+                    cursor.execute(books_update_sql(), book_update_params(values, book.path))
                 conn.commit()
             return True
         except sqlite3.Error as e:
@@ -1206,6 +1553,38 @@ class DatabaseManager:
             logger.error(f"搜索书籍失败: {e}")
             return []
 
+    def get_latest_reading_progress_rows(
+        self, user_id: Optional[int] = None
+    ) -> Dict[str, Dict[str, Any]]:
+        """返回每本书最新的一条阅读进度，按书籍路径索引。
+
+        ``user_id`` 为 ``None`` 时把所有用户视为同一视图，按 ``book_path``
+        取最新记录；指定用户时只取该用户记录并按 ``book_path + user_id``
+        分组。SQL 由 ``LatestReadingProgressQuery`` 统一构建，避免与其他
+        书架查询重复窗口函数逻辑。
+        """
+        query = LatestReadingProgressQuery(
+            user_id=user_id,
+            partition_by_user=user_id is not None,
+        )
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(query.latest_rows_sql(), query.params).fetchall()
+                return {
+                    str(row["book_path"]): {
+                        "book_path": str(row["book_path"]),
+                        "last_read_date": row["last_read_date"],
+                        "reading_progress": row["reading_progress"] or 0,
+                        "total_pages": row["total_pages"] or 0,
+                        "word_count": row["word_count"] or 0,
+                    }
+                    for row in rows
+                }
+        except sqlite3.Error as exc:
+            logger.error(f"获取最新阅读进度失败: {exc}")
+            return {}
+
     def get_all_books_with_reading_info(self, user_id: Optional[int] = None) -> List[tuple]:
         """
         批量获取所有书籍及其阅读信息（性能优化版本）
@@ -1221,58 +1600,45 @@ class DatabaseManager:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
 
+                progress_query = LatestReadingProgressQuery(
+                    user_id=user_id,
+                    partition_by_user=user_id is not None,
+                )
+                select_clause = """
+                    SELECT
+                        b.*,
+                        bm.metadata as reading_metadata,
+                        rh.last_read_date,
+                        rh.reading_progress,
+                        rh.total_pages,
+                        rh.word_count
+                """
                 if user_id is None:
                     # 非多用户模式或超级管理员：获取所有书籍及阅读信息
-                    query = """
-                        SELECT
-                            b.*,
-                            bm.metadata as reading_metadata,
-                            rh.last_read_date,
-                            rh.reading_progress,
-                            rh.total_pages,
-                            rh.word_count
+                    from_clause = """
                         FROM books b
-                        LEFT JOIN book_metadata bm ON b.path = bm.book_path AND bm.user_id = 0
-                        LEFT JOIN (
-                            SELECT
-                                book_path,
-                                MAX(read_date) as last_read_date,
-                                SUM(reading_progress) / COUNT(*) as reading_progress,
-                                MAX(total_pages) as total_pages,
-                                MAX(word_count) as word_count
-                            FROM reading_history
-                            GROUP BY book_path
-                        ) rh ON b.path = rh.book_path
-                        ORDER BY b.pinyin ASC
+                        LEFT JOIN book_metadata bm
+                            ON b.path = bm.book_path AND bm.user_id = 0
                     """
-                    cursor.execute(query)
+                    query_params: tuple = ()
                 else:
                     # 多用户模式：获取用户书籍及阅读信息
-                    query = """
-                        SELECT
-                            b.*,
-                            bm.metadata as reading_metadata,
-                            rh.last_read_date,
-                            rh.reading_progress,
-                            rh.total_pages,
-                            rh.word_count
+                    from_clause = """
                         FROM books b
-                        JOIN user_books ub ON ub.book_path = b.path AND ub.user_id = ?
-                        LEFT JOIN book_metadata bm ON b.path = bm.book_path AND bm.user_id = ?
-                        LEFT JOIN (
-                            SELECT
-                                book_path,
-                                MAX(read_date) as last_read_date,
-                                SUM(reading_progress) / COUNT(*) as reading_progress,
-                                MAX(total_pages) as total_pages,
-                                MAX(word_count) as word_count
-                            FROM reading_history
-                            WHERE user_id = ?
-                            GROUP BY book_path
-                        ) rh ON b.path = rh.book_path
-                        ORDER BY b.pinyin ASC
+                        JOIN user_books ub
+                            ON ub.book_path = b.path AND ub.user_id = ?
+                        LEFT JOIN book_metadata bm
+                            ON b.path = bm.book_path AND bm.user_id = ?
                     """
-                    cursor.execute(query, (user_id, user_id, user_id))
+                    query_params = (user_id, user_id)
+
+                query = f"""
+                    {select_clause}
+                    {from_clause}
+                    {progress_query.left_join_sql(alias="rh", book_column="b.path")}
+                    ORDER BY b.pinyin ASC
+                """
+                cursor.execute(query, query_params + progress_query.params)
 
                 rows = cursor.fetchall()
                 results = []
@@ -1337,48 +1703,57 @@ class DatabaseManager:
             bool: 更新是否成功
         """
         try:
-            # 生成书名拼音
-            pinyin_text = convert_to_pinyin(book.title) if book.title else ""
-            
-            # 构建精简的metadata
-            metadata_json = self._build_minimal_metadata(book)
-            
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
-                
+
                 # 如果提供了旧路径，使用旧路径作为WHERE条件（用于路径更新）
                 where_path = old_path if old_path is not None else book.path
-                
-                tags_text = book.tags if book.tags else ""
-                categories_text = ",".join(
-                    c.strip() for c in getattr(book, "categories", []) if str(c).strip()
-                )
-                cursor.execute("""
-                    UPDATE books 
-                    SET path = ?, title = ?, pinyin = ?, author = ?, format = ?, tags = ?, metadata = ?, file_size = ?, search_text = ?, categories = ?
-                    WHERE path = ?
-                """, (
-                    book.path,
-                    book.title,
-                    pinyin_text,
-                    book.author,
-                    book.format,
-                    tags_text,
-                    metadata_json,
-                    book.file_size,
-                    self._build_search_text(book.title, book.author, pinyin_text, tags_text, categories_text),
-                    categories_text,
-                    where_path
-                ))
+
+                values = self._build_book_write_values(book)
+                cursor.execute(books_update_sql(), book_update_params(values, where_path))
                 conn.commit()
                 
                 success = cursor.rowcount > 0
                 if success:
-                    logger.info(f"书籍信息已更新: {book.title} (metadata大小: {len(metadata_json)} 字节)")
+                    logger.info(f"书籍信息已更新: {book.title} (metadata大小: {len(values['metadata'] or '')} 字节)")
                 
                 return success
         except sqlite3.Error as e:
             logger.error(f"更新书籍信息失败: {e}")
+            return False
+
+    def update_book_series_status(self, book_path: str, *, series: Optional[str] = None,
+                                  series_index: Any = None,
+                                  reading_status: Optional[str] = None) -> bool:
+        """P5.13：只更新丛书 / 阅读状态三个字段，供批量改状态与丛书编辑复用。
+
+        与 ``update_book_categories`` 同属局部更新入口，不重算 metadata 与
+        search_text；未传入的字段保持原值，非法状态/序号由归一化纯函数兜底。
+        """
+        assignments: List[str] = []
+        params: List[Any] = []
+        if series is not None:
+            assignments.append("series = ?")
+            params.append(str(series).strip())
+        if series_index is not None:
+            assignments.append("series_index = ?")
+            params.append(normalize_series_index(series_index))
+        if reading_status is not None:
+            assignments.append("reading_status = ?")
+            params.append(normalize_reading_status(reading_status))
+        if not assignments:
+            return False
+        params.append(book_path)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"UPDATE books SET {', '.join(assignments)} WHERE path = ?", params
+                )
+                conn.commit()
+                return cursor.rowcount > 0
+        except sqlite3.Error as e:
+            logger.error(f"更新书籍丛书/阅读状态失败: {e}")
             return False
 
     def update_book_categories(self, book_path: str, categories: Any) -> bool:
@@ -1698,39 +2073,64 @@ class DatabaseManager:
         Returns:
             List[Dict[str, Any]]: 阅读历史记录列表
         """
+        # 历史查询沿用原有语义：仅当 user_id > 0 时按用户过滤。
+        # 删除历史则允许显式传入 user_id=0，由调用方决定。
+        history_filter = ReadingHistoryFilter(
+            book_path=book_path,
+            user_id=user_id if user_id is not None and user_id > 0 else None,
+        )
         try:
             with sqlite3.connect(self.db_path) as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
-                
-                query = "SELECT * FROM reading_history"
-                params = []
-                
-                # 构建查询条件
-                conditions = []
-                
-                if book_path:
-                    conditions.append("book_path = ?")
-                    params.append(book_path)
-                
-                if user_id is not None and user_id > 0:
-                    conditions.append("user_id = ?")
-                    params.append(user_id)
-                
-                if conditions:
-                    query += " WHERE " + " AND ".join(conditions)
-                
-                query += " ORDER BY read_date DESC"
+
+                query = (
+                    "SELECT * FROM reading_history"
+                    f"{history_filter.where_clause()} ORDER BY read_date DESC"
+                )
+                params = list(history_filter.params)
                 if limit is not None:
                     query += " LIMIT ?"
                     params.append(limit)
-                
+
                 cursor.execute(query, params)
                 rows = cursor.fetchall()
                 return [dict(row) for row in rows if row]
         except sqlite3.Error as e:
             logger.error(f"获取阅读历史记录失败: {e}")
             return []
+
+    def delete_reading_history(
+        self,
+        book_path: Optional[str] = None,
+        user_id: Optional[int] = None,
+    ) -> int:
+        """按书籍和用户删除阅读历史，返回受影响行数。
+
+        ``book_path`` 为 ``None`` 时删除全部匹配用户的历史；``user_id``
+        为 ``None`` 时不按用户过滤。筛选条件由公共的
+        ``ReadingHistoryFilter`` 构建，避免查询/删除各自拼 SQL。
+        """
+        normalized_path = (
+            os.path.abspath(os.path.expanduser(book_path)) if book_path else None
+        )
+        history_filter = ReadingHistoryFilter(
+            book_path=normalized_path,
+            user_id=user_id,
+        )
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    f"DELETE FROM reading_history{history_filter.where_clause()}",
+                    history_filter.params,
+                )
+                deleted = cursor.rowcount
+                conn.commit()
+                return max(deleted, 0)
+        except sqlite3.Error as e:
+            logger.error(f"删除阅读历史记录失败: {e}")
+            return 0
 
     def get_latest_reading_record(self, book_path: str, user_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """
@@ -1823,6 +2223,16 @@ class DatabaseManager:
             book.categories = [
                 c.strip() for c in (row['categories'] or '').split(',') if c.strip()
             ]
+
+        # P5.13：丛书与阅读状态（旧库缺列时由 Book 默认值兜底）
+        book.series = str(row['series'] or "") if 'series' in columns else ""
+        book.series_index = (
+            normalize_series_index(row['series_index']) if 'series_index' in columns else 0.0
+        )
+        book.reading_status = (
+            normalize_reading_status(row['reading_status'])
+            if 'reading_status' in columns else "未读"
+        )
         
         # 只有在独立字段缺失或需要补充数据时，才使用metadata字段
         if row['metadata']:
@@ -2941,6 +3351,67 @@ class DatabaseManager:
             return None
 
     # 爬取历史记录相关方法
+    def set_error_classifier(self, classifier: CrawlErrorClassifier) -> None:
+        """注入失败错误码分类器（P3.13，便于测试与规则替换）。"""
+        self._error_classifier = classifier
+
+    def set_crawl_serial_mode(
+        self, history_id: int, enabled: bool, *, now: Optional[str] = None
+    ) -> bool:
+        """P3.17：手动覆盖爬取历史的连载状态（单一写入出口）。
+
+        同时同步 ``book_type``，避免 UI 两处各写一遍字段；不改动章节游标，
+        由 ``_incremental_crawl`` 依 ``last_chapter_url`` 决定全量或增量。
+        """
+        return self.update_crawl_history_full(
+            history_id,
+            **serial_mode_update_fields(
+                bool(enabled), now=now or datetime.now().isoformat()
+            ),
+        )
+
+    def resolve_crawl_error_code(self, error_code: Any = None, **kwargs: Any) -> str:
+        """失败记录 ``error_code`` 的单一决策出口，保证返回非空值。"""
+        return self._error_classifier.resolve(error_code, **kwargs)
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        """重试策略（懒加载，可被 ``set_retry_policy`` 注入替换）。"""
+        if self._retry_policy is None:
+            self._retry_policy = load_retry_policy()
+        return self._retry_policy
+
+    def set_retry_policy(self, policy: RetryPolicy) -> None:
+        """注入重试策略（P3.14，便于测试与自定义退避）。"""
+        self._retry_policy = policy
+
+    def get_crawl_retry_state(self, site_id: int, novel_id: str) -> Dict[str, Any]:
+        """P3.14：读取 ``(site_id, novel_id)`` 最近一条历史的重试状态。
+
+        以持久化的 ``attempt`` / ``next_retry_at`` 列为单一真源：成功或无历史
+        时归零；旧库该两列为空时同样视为尚未失败，首次重试后自动纳入退避。
+        """
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT status, attempt, next_retry_at FROM crawl_history
+                    WHERE site_id = ? AND novel_id = ?
+                    ORDER BY crawl_time DESC, id DESC
+                    LIMIT 1
+                """, (site_id, novel_id))
+                row = cursor.fetchone()
+            if row is None or row["status"] != "failed":
+                return {"attempt": 0, "next_retry_at": None}
+            return {
+                "attempt": int(row["attempt"] or 0),
+                "next_retry_at": row["next_retry_at"],
+            }
+        except (sqlite3.Error, TypeError, ValueError) as exc:
+            logger.error(f"获取爬取重试状态失败: {exc}")
+            return {"attempt": 0, "next_retry_at": None}
+
     def add_crawl_history(self, site_id: int, novel_id: str, novel_title: str,
                          status: str, file_path: Optional[str] = None,
                          error_message: Optional[str] = None,
@@ -2950,7 +3421,11 @@ class DatabaseManager:
                          last_chapter_title: str = '',
                          last_chapter_url: str = '',
                          content_hash: str = '',
-                         serial_mode: bool = False) -> bool:
+                         serial_mode: bool = False,
+                         file_size: Optional[int] = None,
+                         error_code: Optional[str] = None,
+                         attempt: Optional[int] = None,
+                         next_retry_at: Optional[str] = None) -> bool:
         """
         添加爬取历史记录（支持增量爬取字段）
 
@@ -2968,6 +3443,10 @@ class DatabaseManager:
             last_chapter_url: 最后章节URL
             content_hash: 内容哈希
             serial_mode: 是否连载模式
+            file_size: 文件大小（字节）；缺省时成功记录自动从文件读取（P3.3）
+            error_code: 失败错误码；缺省时由公共分类器按错误信息推断（P3.13）
+            attempt: 连续失败次数；缺省时按最近一条历史自动递增（P3.14）
+            next_retry_at: 下次可重试时间；缺省时按指数退避策略计算（P3.14）
 
         Returns:
             bool: 添加是否成功
@@ -2976,16 +3455,43 @@ class DatabaseManager:
             # 生成书名拼音
             pinyin_text = convert_to_pinyin(novel_title) if novel_title else ""
 
+            resolved_size = int(file_size or 0)
+            if resolved_size <= 0 and status == 'success' and file_path:
+                try:
+                    resolved_size = os.path.getsize(os.path.expanduser(file_path))
+                except OSError:
+                    resolved_size = 0
+
+            now = datetime.now()
+            # P3.13：失败记录的错误码由单一出口兜底，调用方即使不传也不会留空
+            resolved_error_code = ''
+            # P3.14：失败时按 attempt 计算指数退避时间；成功时把重试状态归零
+            resolved_attempt = 0
+            resolved_next_retry_at: Optional[str] = None
+            if status == 'failed':
+                resolved_error_code = self.resolve_crawl_error_code(
+                    error_code, error_message=error_message or ""
+                )
+                resolved_attempt = (
+                    int(attempt) if attempt is not None
+                    else self.get_crawl_retry_state(site_id, novel_id)["attempt"] + 1
+                )
+                resolved_next_retry_at = (
+                    next_retry_at if next_retry_at is not None
+                    else self.retry_policy.next_retry_at(resolved_attempt, now=now)
+                )
+
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
-                crawl_time = datetime.now().isoformat()
+                crawl_time = now.isoformat()
 
                 cursor.execute("""
                     INSERT INTO crawl_history
                     (site_id, novel_id, novel_title, crawl_time, status, file_path, error_message,
                      book_type, chapter_count, last_chapter_index, last_chapter_title, last_chapter_url,
-                     content_hash, serial_mode, first_crawl_time, last_update_time, pinyin)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     content_hash, serial_mode, first_crawl_time, last_update_time, pinyin, file_size,
+                     error_code, attempt, next_retry_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     site_id,
                     novel_id,
@@ -3003,7 +3509,11 @@ class DatabaseManager:
                     1 if serial_mode else 0,
                     crawl_time if status == 'success' else None,
                     crawl_time if status == 'success' else None,
-                    pinyin_text
+                    pinyin_text,
+                    resolved_size,
+                    resolved_error_code,
+                    resolved_attempt,
+                    resolved_next_retry_at
                 ))
                 conn.commit()
 
@@ -3325,6 +3835,60 @@ class DatabaseManager:
             logger.error(f"获取爬取历史记录失败: {e}")
             return []
 
+    def get_crawl_history_count(
+        self,
+        site_id: int,
+        filters: Optional[Dict[str, Any]] = None,
+        sort: str = "",
+    ) -> int:
+        """按与分页查询完全相同的条件统计总数（N3 / P3.1）。"""
+        query = CrawlHistoryQuery(site_id, dict(filters or {}), sort)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(query.count_sql(), query.params).fetchone()
+                return int(row[0]) if row else 0
+        except sqlite3.Error as e:
+            logger.error(f"统计爬取历史记录失败: {e}")
+            return 0
+
+    def get_crawl_history_paged(
+        self,
+        site_id: int,
+        offset: int,
+        limit: int,
+        filters: Optional[Dict[str, Any]] = None,
+        sort: str = "",
+    ) -> List[Dict[str, Any]]:
+        """服务端分页读取爬取历史（N3 / P3.2）；稳定排序保证翻页无重复无遗漏。"""
+        query = CrawlHistoryQuery(site_id, dict(filters or {}), sort)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    query.paged_sql(), query.paged_params(limit, offset)
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except sqlite3.Error as e:
+            logger.error(f"分页读取爬取历史记录失败: {e}")
+            return []
+
+    def get_crawl_history_by_ids(self, ids: List[str]) -> List[Dict[str, Any]]:
+        """按 ID 批量回查爬取历史（N3 / P3.4 跨页选中兜底）。"""
+        clean = [str(value) for value in ids if str(value).isdigit()]
+        if not clean:
+            return []
+        placeholders = ", ".join("?" for _ in clean)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                rows = conn.execute(
+                    f"SELECT * FROM crawl_history WHERE id IN ({placeholders})", clean
+                ).fetchall()
+                return [dict(row) for row in rows]
+        except sqlite3.Error as e:
+            logger.error(f"按ID批量回查爬取历史失败: {e}")
+            return []
+
     def get_crawl_history_by_site_and_date_range(
         self,
         site_id: int,
@@ -3473,8 +4037,7 @@ class DatabaseManager:
                     # 如果文件存在且检查连载模式
                     if file_exists and check_serial_mode:
                         # 如果是连载模式，返回False允许增量更新
-                        serial_mode = bool(row.get("serial_mode", 0))
-                        if serial_mode:
+                        if serial_mode_from_row(row):
                             logger.info(f"小说 {novel_id} 是连载模式，允许增量更新")
                             return False
                     
@@ -4294,6 +4857,13 @@ class DatabaseManager:
                 if error_message is not None:
                     update_fields.append("error_message = ?")
                     update_values.append(error_message)
+
+                # P3.13：状态改为 failed 时同步写入非空错误码
+                if status == 'failed':
+                    update_fields.append("error_code = ?")
+                    update_values.append(
+                        self.resolve_crawl_error_code(error_message=error_message or "")
+                    )
                 
                 # 添加更新时间
                 update_fields.append("crawl_time = ?")
@@ -4343,11 +4913,18 @@ class DatabaseManager:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
                 
+                # P3.13：该方法把记录改成 failed，必须同时写入非空错误码
+                resolved_error_code = self.resolve_crawl_error_code(
+                    error_message=error_message or ""
+                )
                 cursor.execute("""
                     UPDATE crawl_history 
-                    SET error_message = ?, status = 'failed', crawl_time = ?
+                    SET error_message = ?, status = 'failed', error_code = ?, crawl_time = ?
                     WHERE site_id = ? AND novel_id = ?
-                """, (error_message, datetime.now().isoformat(), site_id, novel_id))
+                """, (
+                    error_message, resolved_error_code,
+                    datetime.now().isoformat(), site_id, novel_id,
+                ))
                 
                 conn.commit()
                 logger.info(f"更新爬取历史记录错误信息: 网站ID={site_id}, 小说ID={novel_id}")

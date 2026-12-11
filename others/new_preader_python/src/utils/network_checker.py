@@ -6,8 +6,11 @@
 import time
 import socket
 import urllib.request
-from typing import Optional
+from dataclasses import dataclass
+from typing import Any, Dict, Optional
 from urllib.error import URLError, HTTPError
+
+import requests
 
 from src.utils.logger import get_logger
 
@@ -118,3 +121,116 @@ class NetworkChecker:
         # 快速检测失败，启动等待恢复流程
         logger.warning("网络检测失败，开始递增退避等待...")
         NetworkChecker.wait_for_network_forever()
+
+
+# ---------------------------------------------------------------------------
+# N3 / P3.11：代理探测公共服务（UI 与后台爬取的唯一网络出口）
+# ---------------------------------------------------------------------------
+# 单次请求预算：连接 1.5s + 读取 2.5s = 4s，保证断网 5 秒内返回失败。
+DEFAULT_PROXY_TEST_URL = "https://www.baidu.com"
+PROXY_TEST_CONNECT_TIMEOUT = 1.5
+PROXY_TEST_READ_TIMEOUT = 2.5
+PROXY_TEST_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'Connection': 'keep-alive',
+}
+
+
+def build_proxy_url(proxy_data: Optional[Dict[str, Any]]) -> str:
+    """从代理配置字典构造 URL（纯函数）；已有 ``proxy_url`` 时直接复用。"""
+    data = proxy_data or {}
+    raw = str(data.get("proxy_url") or "").strip()
+    if raw:
+        return raw
+    proxy_type = str(data.get("type") or "http").strip().lower() or "http"
+    host = str(data.get("host") or "").strip()
+    port = str(data.get("port") or "").strip()
+    if not host or not port:
+        return ""
+    username = str(data.get("username") or "").strip()
+    password = str(data.get("password") or "").strip()
+    auth = f"{username}:{password}@" if username and password else ""
+    return f"{proxy_type}://{auth}{host}:{port}"
+
+
+def resolve_proxy_test_url(config: Optional[Dict[str, Any]],
+                           default: str = DEFAULT_PROXY_TEST_URL) -> str:
+    """从配置读取 ``crawler.proxy_test_url``（纯函数）；缺项/非法回退默认值。"""
+    crawler = (config or {}).get("crawler") or {}
+    raw = str(crawler.get("proxy_test_url") or "").strip()
+    return raw if raw.lower().startswith(("http://", "https://")) else default
+
+
+@dataclass
+class ProxyCheckResult:
+    """代理探测结果快照（纯数据）。"""
+
+    ok: bool
+    message: str = ""
+    elapsed: float = 0.0
+    test_url: str = ""
+
+
+def check_proxy(proxy_config: Optional[Dict[str, Any]], *,
+                test_url: Optional[str] = None,
+                config: Optional[Dict[str, Any]] = None,
+                getter: Optional[Any] = None) -> ProxyCheckResult:
+    """同步探测代理连通性；设计上只在 worker 线程调用（总预算 ≤ 4s）。
+
+    ``getter`` 可注入以便测试；``test_url`` 未显式给出时从配置解析，配置读取
+    失败也能回退到默认探测地址，不会把异常抛给 UI。
+    """
+    cfg = dict(proxy_config or {})
+    proxy_url = str(cfg.get("proxy_url") or "").strip()
+    url = test_url or resolve_proxy_test_url(config)
+    if not proxy_url:
+        return ProxyCheckResult(False, "代理地址为空", 0.0, url)
+    if not cfg.get("enabled", False):
+        return ProxyCheckResult(False, "代理未启用", 0.0, url)
+
+    request = getter or requests.get
+    started = time.time()
+    try:
+        response = request(
+            url,
+            proxies={"http": proxy_url, "https": proxy_url},
+            timeout=(PROXY_TEST_CONNECT_TIMEOUT, PROXY_TEST_READ_TIMEOUT),
+            stream=True,
+            headers=PROXY_TEST_HEADERS,
+        )
+        raw = getattr(response, "raw", None)
+        if raw is not None and callable(getattr(raw, "read", None)):
+            raw.read(1024)
+        status = getattr(response, "status_code", 0)
+        elapsed = time.time() - started
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+        if status == 200:
+            return ProxyCheckResult(True, "代理可用", elapsed, url)
+        return ProxyCheckResult(False, f"探测返回状态码 {status}", elapsed, url)
+    except Exception as e:
+        return ProxyCheckResult(False, f"{type(e).__name__}: {e}",
+                                time.time() - started, url)
+
+
+class ProxyCheckWorker:
+    """``TaskWorker`` 协议实现：把阻塞探测放进 TaskService 线程，结果留在实例上。"""
+
+    def __init__(self, proxy_config: Optional[Dict[str, Any]], *,
+                 test_url: Optional[str] = None,
+                 config: Optional[Dict[str, Any]] = None,
+                 getter: Optional[Any] = None):
+        self._proxy_config = dict(proxy_config or {})
+        self._test_url = test_url
+        self._config = config
+        self._getter = getter
+        self.result: Optional[ProxyCheckResult] = None
+
+    def __call__(self, context: Any) -> None:
+        self.result = check_proxy(
+            self._proxy_config, test_url=self._test_url,
+            config=self._config, getter=self._getter,
+        )

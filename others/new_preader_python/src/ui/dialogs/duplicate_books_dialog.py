@@ -25,6 +25,44 @@ from src.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+def group_snapshot_key(group: DuplicateGroup) -> frozenset:
+    """重复组的稳定标识（纯函数）：组内书籍路径集合，与列表位置无关。"""
+    return frozenset(getattr(book, "path", "") for book in getattr(group, "books", ()))
+
+
+def append_unique_groups(pending: List[DuplicateGroup],
+                         displayed: List[DuplicateGroup],
+                         new_groups: List[DuplicateGroup]) -> int:
+    """把后台新批次去重后缓冲到 ``pending``，绝不修改展示快照。
+
+    Returns:
+        实际新增的组数（与当前展示结果或已缓冲批次重复的组会被跳过）。
+    """
+    seen = {group_snapshot_key(group) for group in displayed}
+    seen.update(group_snapshot_key(group) for group in pending)
+    added = 0
+    for group in new_groups:
+        key = group_snapshot_key(group)
+        if key in seen:
+            continue
+        seen.add(key)
+        pending.append(group)
+        added += 1
+    return added
+
+
+def resolve_group_anchor(groups: List[DuplicateGroup], anchor_key: Optional[frozenset],
+                         previous_index: int) -> int:
+    """按稳定组 key 找回用户原本停留的组；找不到时退回原索引并夹紧。"""
+    if not groups:
+        return 0
+    if anchor_key is not None:
+        for index, group in enumerate(groups):
+            if group_snapshot_key(group) == anchor_key:
+                return index
+    return max(0, min(previous_index, len(groups) - 1))
+
+
 class ClickSelectDataTable(DataTable):
     """单击任意单元格即发出 CellSelected 的 DataTable。
 
@@ -132,6 +170,11 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         self.total_batches = total_batches  # 总批次数
         self.processing_remaining = processing_remaining  # 是否还有剩余批次需要处理
         self.elapsed_seconds: float = elapsed_seconds  # 对比耗时（秒）
+
+        # P4.17：检测期间把「展示快照」与「后台新批次」分离，避免后台回调覆盖人工操作
+        self._detection_active = bool(processing_remaining)
+        self._pending_batch_groups: List[DuplicateGroup] = []
+        self._replace_prompt_open = False
         
         # 【新增】实例级取消标志 - 用于通知后台线程停止
         self._is_cancelled = False
@@ -259,6 +302,9 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         
         # 延迟初始化数据表，确保DOM完全构建
         self.set_timer(0.5, self._initialize_table)
+
+        # P4.17：检测期间先冻结删除/合并按钮，避免基于半成品快照执行写操作
+        self._sync_detection_controls()
 
         t = get_global_i18n().t
         # 相似模式由书库页统一提示「已恢复上次分组」，这里不重复弹去重暂存文案
@@ -497,14 +543,19 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
 
     def _replace_groups(self, new_groups: List[DuplicateGroup],
                         threshold: float) -> None:
-        """整体替换分组结果，清空所有与旧组相关的选择状态。"""
+        """整体替换分组结果（相似模式重算）：保留人工勾选与当前停留组。
+
+        P4.17：后台重算回调不再清空 ``selected_books`` / ``skipped_groups`` /
+        ``_viewed_groups``，也不再强制跳回第 1 组。
+        """
+        anchor = self._current_anchor()
+        previous_index = self.current_group_index
         self.duplicate_groups = new_groups
         self.current_threshold = threshold
-        self.selected_books = set()
         self.recommended_selected_books = set()
-        self.skipped_groups = set()
-        self._viewed_groups = set()
-        self.current_group_index = 0
+        self.current_group_index = resolve_group_anchor(
+            new_groups, anchor, previous_index
+        )
         try:
             self.query_one("#duplicate-books-table", DataTable).clear()
         except Exception:
@@ -521,7 +572,7 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
         for group in new_groups:
             for book in group.recommended_to_delete:
                 self.recommended_selected_books.add(book.path)
-        self._display_duplicate_group(0)
+        self._display_duplicate_group(self.current_group_index, preserve_cursor=False)
         self._refresh_description()
         self._update_status()
         # 阈值变了，旧进度不再适用，立即用新分组写一份干净快照
@@ -764,8 +815,38 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
     
     @staticmethod
     def _group_key(group) -> frozenset:
-        """生成组的稳定标识：组内所有书籍路径的集合（不依赖列表位置，列表重排也不会失效）"""
-        return frozenset(book.path for book in group.books)
+        """生成组的稳定标识（复用模块级纯函数）"""
+        return group_snapshot_key(group)
+
+    @property
+    def detection_in_progress(self) -> bool:
+        """检测未结束或替换确认弹窗未回答时，展示快照保持冻结。"""
+        return bool(self._detection_active) or bool(self._replace_prompt_open)
+
+    def _current_anchor(self) -> Optional[frozenset]:
+        """当前停留组的稳定标识，用于结果变化后重新锚定、不自动跳组。"""
+        if 0 <= self.current_group_index < len(self.duplicate_groups):
+            return group_snapshot_key(self.duplicate_groups[self.current_group_index])
+        return None
+
+    def _sync_detection_controls(self) -> None:
+        """按检测状态启用/禁用写操作按钮（按钮尚未挂载时静默跳过）。"""
+        locked = self.detection_in_progress
+        for selector in ("#delete-btn", "#merge-selected-btn"):
+            try:
+                self.query_one(selector, Button).disabled = locked
+            except Exception:
+                pass
+
+    def _block_detection_write(self) -> bool:
+        """删除/合并统一前置校验；返回 True 表示已阻止并提示。"""
+        if not self.detection_in_progress:
+            return False
+        self.notify(
+            get_global_i18n().t("duplicate_books.detection_in_progress"),
+            severity="warning",
+        )
+        return True
 
     def _is_path_skipped(self, path: str) -> bool:
         """判断某书籍路径是否属于任一被跳过的组"""
@@ -1302,6 +1383,8 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
 
     def action_merge_selected(self) -> None:
         """c 键 - 合并选中的重复书籍（可调整顺序、智能识别书名/章节、选择书籍网站）"""
+        if self._block_detection_write():
+            return
         t = get_global_i18n().t
         if not self.duplicate_groups or self.current_group_index < 0 \
                 or self.current_group_index >= len(self.duplicate_groups):
@@ -1437,6 +1520,8 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
     @on(Button.Pressed, "#delete-btn")
     def on_delete_pressed(self) -> None:
         """删除按钮按下时的回调"""
+        if self._block_detection_write():
+            return
         if not self.selected_books:
             self.notify(get_global_i18n().t("duplicate_books.no_books_selected"), severity="warning")
             return
@@ -1510,6 +1595,8 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
 
     def _delete_selected_books(self) -> None:
         """删除选中的书籍（整批进回收站，可一键撤销）"""
+        if self._block_detection_write():
+            return
         try:
             deleted_count = 0
             failed_count = 0
@@ -1792,74 +1879,93 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             message.processing_remaining
         )
     
-    def update_duplicate_groups(self, new_groups: List[DuplicateGroup], batch_index: int, 
-                          total_batches: int, processing_remaining: bool) -> None:
-        """动态更新重复书籍组（用于分批处理）
-        
+    def update_duplicate_groups(self, new_groups: List[DuplicateGroup], batch_index: int,
+                                total_batches: int, processing_remaining: bool) -> None:
+        """接收后台批次结果：检测期间冻结展示快照，完成后询问是否替换。
+
         Args:
-            new_groups: 新增的重复组
+            new_groups: 本批新增的重复组
             batch_index: 批次索引
             total_batches: 总批次数
             processing_remaining: 是否还有剩余批次需要处理
         """
         try:
-            # 更新状态变量
+            t = get_global_i18n().t
             self.current_batch = batch_index + 1
             self.total_batches = total_batches
             self.processing_remaining = processing_remaining
-            
-            # 添加新组到现有列表
-            self.duplicate_groups.extend(new_groups)
-            
-            # 显示通知
+            self._detection_active = bool(processing_remaining)
+
+            # 只缓冲新批次，不 mutate 展示快照，也不改人工勾选 / 当前组
+            added = append_unique_groups(
+                self._pending_batch_groups, self.duplicate_groups, new_groups
+            )
+
             if processing_remaining:
-                self.notify(
-                    get_global_i18n().t("duplicate_books.new_batch_added", 
-                                        batch=batch_index+1, count=len(new_groups)),
-                    severity="information"
-                )
-            else:
-                # 所有批次已完成 - 显示完整完成提示
-                total_groups = len(self.duplicate_groups)
-                self.notify(
-                    get_global_i18n().t("duplicate_books.all_batches_completed") +
-                    f"！共找到 {total_groups} 组重复书籍",
-                    severity="information"
-                )
-            
-            # 如果有新组，直接显示新添加的第一组
-            if new_groups and len(self.duplicate_groups) > 0:
-                # 显示新添加的第一组
-                new_group_index = len(self.duplicate_groups) - len(new_groups)
-                
-                # 显示新组
-                self._display_duplicate_group(new_group_index)
-            else:
-                # 没有新组，刷新当前显示
-                self._display_duplicate_group(self.current_group_index)
-            
-            # 显示通知
-            if processing_remaining:
-                self.notify(
-                    get_global_i18n().t("duplicate_books.new_batch_added", 
-                                        batch=batch_index+1, count=len(new_groups)),
-                    severity="information"
-                )
-            else:
-                # 所有批次已完成 - 显示完整完成提示（第二次，移除重复通知）
-                # 注释：上面的代码已经显示了完成提示，这里不需要重复
-                pass
-            
-            # 如果还有剩余批次，显示处理状态
-            if processing_remaining:
-                # 更新标题显示处理状态
+                self._sync_detection_controls()
+                if added:
+                    self.notify(t("duplicate_books.pending_batches",
+                                  count=len(self._pending_batch_groups)),
+                                severity="information")
                 try:
-                    title_label = self.query_one("#duplicate-books-status", Label)
-                    title_label.update(
-                        f"{get_global_i18n().t('duplicate_books.processing_remaining', batch=self.current_batch, total=self.total_batches)}"
+                    self.query_one("#duplicate-books-status", Label).update(
+                        t("duplicate_books.processing_remaining",
+                          batch=self.current_batch, total=self.total_batches)
                     )
-                except:
+                except Exception:
                     pass
-                    
+                return
+
+            self.notify(t("duplicate_books.all_batches_completed"), severity="information")
+            if self._pending_batch_groups and not self._replace_prompt_open:
+                self._prompt_replace_results()
+            else:
+                self._sync_detection_controls()
         except Exception as e:
             logger.error(f"更新重复组失败: {e}")
+
+    def _prompt_replace_results(self) -> None:
+        """新批次结果齐备后询问是否替换当前冻结快照（不自动替换、不自动跳组）。"""
+        t = get_global_i18n().t
+        self._replace_prompt_open = True
+        self._sync_detection_controls()
+
+        def on_confirm(confirmed: Optional[bool]) -> None:
+            self._replace_prompt_open = False
+            if confirmed:
+                self._apply_pending_results()
+            else:
+                self._pending_batch_groups.clear()
+                self.notify(t("duplicate_books.replace_results_kept"),
+                            severity="information")
+            self._sync_detection_controls()
+
+        self.app.push_screen(
+            ConfirmDialog(
+                self.theme_manager,
+                t("duplicate_books.replace_results_confirm"),
+                t("duplicate_books.replace_results_message",
+                  count=len(self._pending_batch_groups)),
+            ),
+            on_confirm,
+        )
+
+    def _apply_pending_results(self) -> None:
+        """把缓冲批次并入展示快照；按稳定组 key 锚定当前组，人工勾选保持不变。"""
+        if not self._pending_batch_groups:
+            return
+        anchor = self._current_anchor()
+        previous_index = self.current_group_index
+        merged = list(self.duplicate_groups) + list(self._pending_batch_groups)
+        self._pending_batch_groups.clear()
+        self.duplicate_groups = merged
+        for group in merged:
+            for book in group.recommended_to_delete:
+                self.recommended_selected_books.add(book.path)
+        self.current_group_index = resolve_group_anchor(merged, anchor, previous_index)
+        try:
+            self._display_duplicate_group(self.current_group_index, preserve_cursor=False)
+            self._refresh_description()
+            self._update_status()
+        except Exception as e:
+            logger.debug(f"替换结果后刷新界面失败（可忽略）: {e}")

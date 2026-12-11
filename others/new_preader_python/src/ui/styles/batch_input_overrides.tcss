@@ -96,3 +96,124 @@
     height: 3;
     align: center middle;
 }
+
+/* P4.20：模式单选与标签输入共存，复用同一尺寸 */
+.batchinput-component #batch-input-mode {
+    width: 60;
+    height: 3;
+    align: center middle;
+}
+
+/* P4.21：通用批量表单（多输入框 + 字段勾选 + 文件选择）复用本命名空间，放宽高度 */
+.batchinput-component #batch-input-dialog-container.batch-form-container {
+    width: 70%;
+    min-width: 60;
+    height: auto;
+    max-height: 38;
+    background: $panel;
+}
+
+.batchinput-component #batch-input-dialog.batch-form {
+    max-height: 34;
+    height: auto;
+    border: round $primary;
+    padding: 1 2;
+    align: left top;
+    content-align: left top;
+    text-align: left;
+}
+
+.batchinput-component #batch-input-dialog.batch-form > Label {
+    padding: 0 0;
+    text-align: left;
+    width: 100%;
+    height: 1;
+}
+
+.batchinput-component #batch-input-dialog.batch-form > Input {
+    width: 100%;
+    height: 3;
+    margin: 0 0;
+}
+
+.batchinput-component #batch-input-dialog.batch-form > Checkbox {
+    width: 100%;
+    height: 2;
+}
+
+/* HOTFIX-UI04：按钮行必须显式定高。原先没有 height 的 Horizontal 在
+   Vertical 布局里被分到全部剩余 1fr，align: center middle 把按钮顶到
+   大片空白的正中央；同时补对话框边框，避免内容散落在整块浅色背景上。 */
+.batchinput-component #batch-input-dialog #batch-input-buttons {
+    height: 3;
+}
+
+/* 文件选择行：浏览按钮 + 只读路径显示（打开系统文件浏览器） */
+.batchinput-component .batch-form-file-row {
+    width: 100%;
+    height: 3;
+    align: left middle;
+}
+
+.batchinput-component .batch-form-file-row Button {
+    width: auto;
+    min-width: 10;
+    height: 3;
+    margin: 0 1 0 0;
+}
+
+.batchinput-component .batch-form-file-row Static {
+    width: 1fr;
+    height: 3;
+    border: round $primary;
+    padding: 0 1;
+    color: $text-muted;
+}
+
+/* CSV 格式示例（与导出格式同源） */
+.batchinput-component #batch-input-example-title {
+    color: $text-muted;
+    text-style: italic;
+}
+
+.batchinput-component #batch-input-example {
+    width: 100%;
+    height: auto;
+    border: round $surface-lighten-1;
+    padding: 0 1;
+    color: $text;
+}
+
+/* HOTFIX-UI05：可选居中布局，供正则批量改名等纯输入表单启用。
+   默认仍是左对齐，避免 CSV 示例 / 文件选择行这类长文本被强行居中。 */
+.batchinput-component #batch-input-dialog.batch-form.batch-form-centered {
+    align: center top;
+    content-align: center top;
+    text-align: center;
+}
+
+.batchinput-component #batch-input-dialog.batch-form.batch-form-centered > Label {
+    text-align: center;
+}
+
+/* 通用 #batch-input-title 规则带两个 id，需同等 id 数才能覆盖其左对齐 */
+.batchinput-component #batch-input-dialog.batch-form.batch-form-centered #batch-input-title {
+    text-align: center;
+}
+
+/* Vertical 布局的 align 只整体平移子元素包围盒，不会逐个水平居中；
+   Textual 的 margin 也不接受百分比，因此把输入框包进水平居中行。 */
+.batchinput-component #batch-input-dialog.batch-form.batch-form-centered .batch-form-centered-row {
+    width: 100%;
+    height: 3;
+    align: center middle;
+}
+
+.batchinput-component #batch-input-dialog.batch-form.batch-form-centered .batch-form-centered-row > Input {
+    width: 80%;
+    min-width: 40;
+}
+
+.batchinput-component #batch-input-dialog.batch-form.batch-form-centered #batch-input-buttons {
+    align: center middle;
+}

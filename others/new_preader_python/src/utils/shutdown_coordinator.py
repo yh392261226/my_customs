@@ -75,6 +75,8 @@ _TERMINAL_RESTORE_SEQUENCE = (
 )
 
 # 默认需要通知取消的后台任务类（延迟导入，避免循环依赖）
+# P4.18：只有 V3 是生产检测入口；后两项的 find_duplicates 已弃用，
+# 保留反射目标仅为兼容外部历史调用，避免其遗留线程池在退出时无法回收。
 _DEFAULT_CANCEL_TARGETS = (
     ("src.utils.book_duplicate_detector_v2", "SmartDuplicateDetectorV3"),
     ("src.utils.book_duplicate_detector_ultra", "UltraBookDuplicateDetector"),

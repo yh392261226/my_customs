@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+import weakref
 from typing import Optional
 
 from src.config.default_config import DEFAULT_CONFIG
@@ -435,7 +436,9 @@ class IdleAutoDedupManager:
                 owner = self
 
                 class _IdleDedupDetector(SmartDuplicateDetectorV3):
-                    _cancelled = False
+                    # P4.15：与手动去重完全隔离的实例注册表（父级按 type(self) 取用）
+                    _active_detectors = weakref.WeakSet()
+                    _cancel_registry_lock = threading.Lock()
                     _active_executors = []
                     _executors_lock = threading.Lock()
                     _hash_cache = {}
@@ -449,8 +452,7 @@ class IdleAutoDedupManager:
                     USER_ACTIVE_WINDOW = 2.0
                     USER_ACTIVE_SLEEP = 0.15
 
-                    @classmethod
-                    def is_cancelled(cls) -> bool:
+                    def is_cancelled(self) -> bool:
                         # 合并等重操作优先：在检查点原地挂起，恢复后从当前进度继续，
                         # 不丢弃已完成的检测结果。
                         try:
@@ -470,8 +472,8 @@ class IdleAutoDedupManager:
                             if browser_busy:
                                 # 浏览器正在解析书籍：更长时间让出 CPU/磁盘
                                 time.sleep(0.5)
-                            elif idle < cls.USER_ACTIVE_WINDOW:
-                                time.sleep(cls.USER_ACTIVE_SLEEP)
+                            elif idle < type(self).USER_ACTIVE_WINDOW:
+                                time.sleep(type(self).USER_ACTIVE_SLEEP)
                         except Exception:
                             pass
                         return super().is_cancelled()

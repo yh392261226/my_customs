@@ -213,7 +213,7 @@ class NewReaderApp(App[None]):
     
     # 预置 $panel 为百分比，满足 hatch 语义（方向 + 百分比）
     CSS = "$panel: 40%;"
-    CSS_PATH = "styles/common.tcss"
+    CSS_PATH = ["styles/common.tcss", "styles/filter_bar.tcss"]
     # 仅前置 $panel 定义，保持父类 DEFAULT_CSS 原样
     DEFAULT_CSS = (getattr(App, "DEFAULT_CSS", "") or "").replace("hatch: right $panel;", "hatch: right #2f2f2f 40%;")
 
@@ -230,6 +230,7 @@ class NewReaderApp(App[None]):
         Binding("V", "toggle_view", "表格⇄看板"),
         Binding("H", "open_recycle_bin", get_global_i18n().t('recycle_bin.open')),
         Binding("L", "view_logs", get_global_i18n().t('common.view_log')),
+        Binding("O", "show_operation_history", get_global_i18n().t('operation_history.open')),
     ]
     
     def __init__(self, config_manager: ConfigManager, book_file: Optional[str] = None, cli_password: Optional[str] = None):
@@ -350,6 +351,20 @@ class NewReaderApp(App[None]):
         # 安装用户管理屏幕
         from src.ui.screens.users_management_screen import UsersManagementScreen
         self.install_screen(UsersManagementScreen(self.theme_manager, self.db_manager), name="users_management")
+
+        # P4.13：操作历史（任意批次撤销 / 重做 / 详情），O 键全局唤起
+        from src.ui.screens.operation_history_screen import OperationHistoryScreen
+        self.install_screen(
+            OperationHistoryScreen(self.theme_manager, bookshelf=self.bookshelf),
+            name="operation_history",
+        )
+
+        # P5.15：书库健康面板（统计在 core/library_health.py，屏幕只做展示与跳转）
+        from src.ui.screens.library_health_screen import LibraryHealthScreen
+        self.install_screen(
+            LibraryHealthScreen(self.bookshelf, self.db_manager),
+            name="library_health",
+        )
         
         logger.info(get_global_i18n().t("common.all_screens_installed"))
     
@@ -778,6 +793,10 @@ class NewReaderApp(App[None]):
         self.push_screen(
             RecycleBinDialog(self.theme_manager, self.bookshelf), on_close
         )
+
+    def action_show_operation_history(self) -> None:
+        """O 键 - 全局打开操作历史，可撤销 / 重做任意批次。"""
+        self.push_screen("operation_history")
 
     def action_view_logs(self) -> None:
         """L 键 - 全局打开日志查看器，任何界面均可唤起。"""

@@ -304,8 +304,15 @@ class BookmarkManager:
 
             # 更新总阅读时间
             metadata['reading_time'] = previous_reading_time + estimated_duration
-            metadata['last_read_date'] = datetime.now().isoformat()
-            metadata['last_updated'] = datetime.now().isoformat()
+            now_iso = datetime.now().isoformat()
+            metadata['last_read_date'] = now_iso
+            metadata['last_updated'] = now_iso
+            # P6.16：显式记录更新时间与本次保存设备，供书库卡片展示跨设备进度
+            metadata['updated_at'] = now_iso
+            from src.core.reading_progress_service import current_device_name
+            device_name = current_device_name()
+            if device_name:
+                metadata['device_name'] = device_name
 
             logger.info(f"更新后的元数据: {metadata}")
 
@@ -379,7 +386,10 @@ class BookmarkManager:
                         'current_page': metadata.get('current_page', 0),
                         'total_pages': metadata.get('total_pages', 0),
                         'current_position': metadata.get('current_position', 0),
-                        'last_updated': metadata.get('last_updated', '')
+                        'last_updated': metadata.get('last_updated', ''),
+                        # P6.16：进度数据带设备名与更新时间
+                        'device_name': metadata.get('device_name', ''),
+                        'updated_at': metadata.get('updated_at') or metadata.get('last_updated', '')
                     }
                 except json.JSONDecodeError:
                     pass
