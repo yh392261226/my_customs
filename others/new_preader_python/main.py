@@ -47,6 +47,7 @@ def main():
     parser.add_argument("--host", default="localhost", help="Web 服务绑定地址，默认 localhost")
     parser.add_argument("--port", type=int, default=8000, help="Web 服务端口，默认 8000，若被占用将自动顺延")
     parser.add_argument("--classify-books", action="store_true", help="为已有书籍回填题材分类后退出")
+    parser.add_argument("--migrate-book-tags", action="store_true", help="把历史 books.tags 迁移到 tags + book_tags 后退出")
     parser.add_argument("book_file", nargs="?", help="直接打开指定的小说文件")
     args = parser.parse_args()
 
@@ -55,6 +56,15 @@ def main():
         from src.core.book_categories import backfill_library_categories
         count = backfill_library_categories()
         print(f"已为 {count} 本书籍更新题材分类")
+        return
+
+    # 一次性标签迁移：只处理 books.tags 非空但尚无 book_tags 关联的书，幂等可重跑
+    if args.migrate_book_tags:
+        from src.core.database_manager import DatabaseManager
+        from src.core.tag_manager import TagManager
+
+        count = TagManager(DatabaseManager()).migrate_legacy_book_tags()
+        print(f"已迁移 {count} 本书的旧标签")
         return
     
     # 如果指定了小说文件，验证文件是否存在
