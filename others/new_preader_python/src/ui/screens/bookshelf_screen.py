@@ -256,8 +256,7 @@ class BookshelfScreen(Screen[None]):
                         Button(get_global_i18n().t("recycle_bin.open"), id="recycle-bin-btn", classes="btn"),
                         Button(get_global_i18n().t("common.get_books"), id="get-books-btn", classes="btn"),
                         Button(get_global_i18n().t("common.refresh"), id="refresh-btn", classes="btn"),
-                        # P5.12：智能书单的两个入口（保存当前筛选 / 打开书单列表）
-                        Button(get_global_i18n().t("smart_booklist.save_entry"), id="save-smart-booklist-btn", classes="btn"),
+                        # P5.12：智能书单单一入口；保存当前筛选在弹窗内完成
                         Button(get_global_i18n().t("smart_booklist.list_entry"), id="smart-booklist-btn", classes="btn"),
                         # P5.15：书库健康面板入口
                         Button(get_global_i18n().t("bookshelf.health_entry"), id="library-health-btn", classes="btn"),
@@ -1272,10 +1271,9 @@ class BookshelfScreen(Screen[None]):
             self._show_library_filter()
         elif event.button.id == "similar-books-btn":
             self._show_similar_books()
-        elif event.button.id in ("save-smart-booklist-btn", "smart-booklist-btn"):
+        elif event.button.id == "smart-booklist-btn":
             if getattr(self.app, "has_permission", lambda k: True)("bookshelf.read"):
-                focus = "save" if event.button.id == "save-smart-booklist-btn" else "list"
-                self._show_smart_booklist_dialog(focus)
+                self._show_smart_booklist_dialog()
             else:
                 self.notify(get_global_i18n().t("bookshelf.np_search"), severity="warning")
         elif event.button.id == "library-health-btn":
@@ -2441,7 +2439,7 @@ class BookshelfScreen(Screen[None]):
         )
 
     def _show_smart_booklist_dialog(self, focus: str = "list") -> None:
-        """P5.12：保存当前筛选 / 打开智能书单列表，DB 读写统一交给对话框。"""
+        """P5.12：打开智能书单列表；保存当前筛选在弹窗内完成。"""
         from src.ui.dialogs.smart_booklist_dialog import SmartBooklistDialog
 
         db_manager = getattr(self.bookshelf, "db_manager", None)

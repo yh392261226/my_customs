@@ -1711,15 +1711,35 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
             # ── 智能预检：过滤已爬取成功的ID，直接复用 ──
             cached_ids, uncached_ids = self._precheck_existing_crawls(novel_ids)
 
+            # 账本 + 合并溯源兜底：合并会删除源文件和源历史，
+            # 仅靠历史/文件判断会把已合并的来源书重新抓回。
+            skipped_ids: List[str] = []
+            if self.db_manager:
+                try:
+                    skipped_ids = self.db_manager.filter_recrawl_novel_ids(site_id, uncached_ids)
+                except Exception as e:
+                    logger.error(f"查询已爬取书籍ID失败: {e}")
+            if skipped_ids:
+                skipped_set = set(skipped_ids)
+                for cid in skipped_ids:
+                    self.app.call_later(self._remove_id_from_input, cid)
+                uncached_ids = [nid for nid in uncached_ids if nid not in skipped_set]
+                self.notify(
+                    self.i18n.t('fill_missing.cached_skip_hint').format(count=len(skipped_ids)),
+                    severity="information",
+                    timeout=2,
+                )
+
             # 从输入框移除已缓存的ID（避免重复处理）
             for cid in cached_ids:
                 self.app.call_later(self._remove_id_from_input, cid)
 
             if not uncached_ids:
-                # 全部已有记录，直接进入合并阶段
-                if cached_ids:
+                # 全部已有记录/已合并，直接进入合并阶段或结束等待
+                ready_count = len(cached_ids) + len(skipped_ids)
+                if ready_count:
                     self._update_status_text(
-                        self.i18n.t('fill_missing.all_already_crawled').format(count=len(cached_ids))
+                        self.i18n.t('fill_missing.all_already_crawled').format(count=ready_count)
                     )
                     self._switch_to_merge_stage()
                 else:

@@ -1,4 +1,38 @@
 {
+  "task_center": {
+    "title": "任务中心",
+    "description": "统一查看后台任务；选中一行即可暂停、恢复、重试或取消。",
+    "open": "任务中心",
+    "col_id": "任务 ID",
+    "col_kind": "类型",
+    "col_status": "状态",
+    "col_progress": "进度",
+    "col_message": "消息",
+    "col_created_at": "创建时间",
+    "col_retry_count": "重试次数",
+    "refresh": "刷新",
+    "pause": "暂停",
+    "resume": "恢复",
+    "retry": "重试",
+    "cancel": "取消",
+    "back": "返回",
+    "no_selection": "请先选中一条任务",
+    "empty": "暂无任务",
+    "cancel_done": "已取消选中任务",
+    "pause_done": "已暂停选中任务",
+    "resume_done": "已恢复选中任务",
+    "retry_done": "已重新提交选中任务",
+    "action_failed": "操作失败：{error}",
+    "retry_not_allowed": "该任务不可重试",
+    "status": {
+      "pending": "等待中",
+      "running": "进行中",
+      "paused": "已暂停",
+      "succeeded": "已完成",
+      "failed": "失败",
+      "cancelled": "已取消"
+    }
+  },
   "operation_history": {
     "title": "操作历史",
     "description": "按批次查看写操作；选中任意一行即可撤销或重做，不限于最近一次。",

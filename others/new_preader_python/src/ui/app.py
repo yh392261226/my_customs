@@ -231,6 +231,7 @@ class NewReaderApp(App[None]):
         Binding("H", "open_recycle_bin", get_global_i18n().t('recycle_bin.open')),
         Binding("L", "view_logs", get_global_i18n().t('common.view_log')),
         Binding("O", "show_operation_history", get_global_i18n().t('operation_history.open')),
+        Binding("J", "show_task_center", get_global_i18n().t('task_center.open')),
     ]
     
     def __init__(self, config_manager: ConfigManager, book_file: Optional[str] = None, cli_password: Optional[str] = None):
@@ -364,6 +365,13 @@ class NewReaderApp(App[None]):
         self.install_screen(
             LibraryHealthScreen(self.bookshelf, self.db_manager),
             name="library_health",
+        )
+
+        # P8.3：任务中心（BaseTaskScreen 的首个生产子类，J 键全局唤起）
+        from src.ui.screens.task_center_screen import TaskCenterScreen
+        self.install_screen(
+            TaskCenterScreen(self.theme_manager),
+            name="task_center",
         )
         
         logger.info(get_global_i18n().t("common.all_screens_installed"))
@@ -797,6 +805,10 @@ class NewReaderApp(App[None]):
     def action_show_operation_history(self) -> None:
         """O 键 - 全局打开操作历史，可撤销 / 重做任意批次。"""
         self.push_screen("operation_history")
+
+    def action_show_task_center(self) -> None:
+        """J 键 - 全局打开任务中心，统一查看 / 操作所有后台任务。"""
+        self.push_screen("task_center")
 
     def action_view_logs(self) -> None:
         """L 键 - 全局打开日志查看器，任何界面均可唤起。"""

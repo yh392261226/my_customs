@@ -1955,12 +1955,12 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             info = source_map.get(os.path.abspath(path)) or {}
             site_id = info.get('site_id')
             novel_id = str(info.get('novel_id') or '').strip()
-            # 合并占位ID不是真实书籍ID，不登记
-            if not site_id or not novel_id or novel_id.startswith('merged_'):
+            if not site_id or (not novel_id and not path):
                 continue
             grouped.setdefault(int(site_id), []).append({
                 'novel_id': novel_id,
                 'novel_title': os.path.splitext(os.path.basename(path))[0],
+                'file_path': path,
             })
         return grouped
 

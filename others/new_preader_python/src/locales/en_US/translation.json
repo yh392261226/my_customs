@@ -1,4 +1,38 @@
 {
+  "task_center": {
+    "title": "Task Center",
+    "description": "Browse all background tasks; select a row to pause, resume, retry, or cancel it.",
+    "open": "Task Center",
+    "col_id": "Task ID",
+    "col_kind": "Type",
+    "col_status": "Status",
+    "col_progress": "Progress",
+    "col_message": "Message",
+    "col_created_at": "Created At",
+    "col_retry_count": "Retries",
+    "refresh": "Refresh",
+    "pause": "Pause",
+    "resume": "Resume",
+    "retry": "Retry",
+    "cancel": "Cancel",
+    "back": "Back",
+    "no_selection": "Select a task first",
+    "empty": "No tasks yet",
+    "cancel_done": "Selected task cancelled",
+    "pause_done": "Selected task paused",
+    "resume_done": "Selected task resumed",
+    "retry_done": "Selected task resubmitted",
+    "action_failed": "Action failed: {error}",
+    "retry_not_allowed": "This task cannot be retried",
+    "status": {
+      "pending": "Pending",
+      "running": "Running",
+      "paused": "Paused",
+      "succeeded": "Completed",
+      "failed": "Failed",
+      "cancelled": "Cancelled"
+    }
+  },
   "operation_history": {
     "title": "Operation History",
     "description": "Browse write operations by batch; select any row to undo or redo, not just the latest one.",

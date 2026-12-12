@@ -1087,6 +1087,61 @@ class DatabaseManager:
             cursor.execute("UPDATE novel_sites SET one_click_crawl_enabled = daily_crawl_enabled")
             logger.info(f"一键爬取开关已从旧列迁移，共 {cursor.rowcount} 个网站")
 
+    def _expand_merge_sources(self, cursor: sqlite3.Cursor, site_id: int,
+                              sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """把合并来源展开为真实书籍ID。
+
+        合并来源可能是上一次合并的产物（novel_id 为 merged_xxx 占位符），也可能
+        只有文件路径没有 novel_id。两种情况都要展开/反查成原始ID，否则再次合并
+        时原始书籍ID会永久丢失，自动爬取会把它们当成新书重新抓回。
+        """
+        expanded: List[Dict[str, Any]] = []
+        seen = set()
+        for src in sources:
+            novel_id = str(src.get('novel_id') or '').strip()
+            file_path = str(src.get('file_path') or '').strip()
+            candidates: List[Dict[str, Any]] = []
+
+            if novel_id and not novel_id.startswith('merged_'):
+                candidates.append({
+                    'novel_id': novel_id,
+                    'novel_title': str(src.get('novel_title') or '').strip(),
+                })
+            elif file_path:
+                norm_path = os.path.abspath(file_path)
+                # 先查合并溯源表：把上一次合并登记过的原始ID继承到新产物
+                cursor.execute(
+                    "SELECT novel_id, novel_title FROM merged_book_sources "
+                    "WHERE site_id = ? AND merged_file_path = ?",
+                    (site_id, norm_path)
+                )
+                candidates.extend(
+                    {'novel_id': row[0], 'novel_title': row[1] or ''}
+                    for row in cursor.fetchall()
+                )
+                # 再按路径反查爬取历史，覆盖本地导入/未登记溯源的来源
+                if not candidates:
+                    cursor.execute(
+                        "SELECT novel_id, novel_title FROM crawl_history "
+                        "WHERE site_id = ? AND file_path = ? ORDER BY crawl_time DESC",
+                        (site_id, norm_path)
+                    )
+                    candidates.extend(
+                        {'novel_id': row[0], 'novel_title': row[1] or ''}
+                        for row in cursor.fetchall()
+                    )
+
+            for item in candidates:
+                real_id = str(item.get('novel_id') or '').strip()
+                if not real_id or real_id.startswith('merged_') or real_id in seen:
+                    continue
+                seen.add(real_id)
+                expanded.append({
+                    'novel_id': real_id,
+                    'novel_title': str(item.get('novel_title') or src.get('novel_title') or '').strip(),
+                })
+        return expanded
+
     def register_merged_sources(self, site_id: int, merged_file_path: str,
                                 sources: List[Dict[str, Any]]) -> int:
         """
@@ -1112,12 +1167,9 @@ class DatabaseManager:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
-                for src in sources:
-                    novel_id = str(src.get('novel_id') or '').strip()
-                    # 合并生成的占位ID不是真实书籍ID，无需登记
-                    if not novel_id or novel_id.startswith('merged_'):
-                        continue
-                    novel_title = str(src.get('novel_title') or '').strip()
+                for src in self._expand_merge_sources(cursor, site_id, sources):
+                    novel_id = src['novel_id']
+                    novel_title = src['novel_title']
 
                     # 1) 账本
                     cursor.execute("""
@@ -1213,11 +1265,12 @@ class DatabaseManager:
             info = source_map.get(os.path.abspath(path)) or {}
             site_id = info.get('site_id')
             novel_id = str(info.get('novel_id') or '').strip()
-            if not site_id or not novel_id or novel_id.startswith('merged_'):
+            if not site_id or (not novel_id and not path):
                 continue
             grouped.setdefault(int(site_id), []).append({
                 'novel_id': novel_id,
                 'novel_title': os.path.splitext(os.path.basename(path))[0],
+                'file_path': path,
             })
 
         registered = 0
@@ -3548,10 +3601,8 @@ class DatabaseManager:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 cursor = conn.cursor()
-                for src in sources:
-                    novel_id = str(src.get('novel_id') or '').strip()
-                    if not novel_id or novel_id.startswith('merged_'):
-                        continue
+                for src in self._expand_merge_sources(cursor, site_id, sources):
+                    novel_id = src['novel_id']
                     cursor.execute("""
                         INSERT INTO crawled_novel_ids (site_id, novel_id, novel_title, first_crawl_time, last_crawl_time)
                         VALUES (?, ?, ?, ?, ?)
@@ -3678,6 +3729,26 @@ class DatabaseManager:
         except sqlite3.Error as e:
             logger.error(f"查询已爬取书籍ID失败: {e}")
             return []
+
+    def filter_recrawl_novel_ids(self, site_id: int, novel_ids: List[str]) -> List[str]:
+        """筛出应跳过重爬的ID：账本/合并溯源已记录，且不是需要增量更新的连载。
+
+        合并会删除源文件和源爬取历史，仅靠文件或历史判断会把已合并的书当成新书。
+        这里统一按账本 + 合并溯源判断，连载书仍放行以便增量更新。
+        """
+        crawled = self.filter_crawled_novel_ids(site_id, novel_ids)
+        if not crawled:
+            return []
+        crawled_set = set(crawled)
+        skipped: List[str] = []
+        for novel_id in novel_ids:
+            if novel_id not in crawled_set:
+                continue
+            last_successful = self.get_last_successful_crawl(site_id, novel_id)
+            if last_successful and last_successful.get('serial_mode'):
+                continue
+            skipped.append(novel_id)
+        return skipped
 
     def get_crawled_novel_id_count(self, site_id: int) -> int:
         """获取某站点账本中已记录的书籍ID数量"""

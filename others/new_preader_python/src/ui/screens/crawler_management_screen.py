@@ -673,8 +673,12 @@ class CrawlerManagementScreen(Screen[None]):
             return
 
         sources = [
-            {'novel_id': item.get('novel_id'), 'novel_title': item.get('novel_title', '')}
-            for item in items if item.get('novel_id')
+            {
+                'novel_id': item.get('novel_id'),
+                'novel_title': item.get('novel_title', ''),
+                'file_path': item.get('file_path') or '',
+            }
+            for item in items if item.get('novel_id') or item.get('file_path')
         ]
         try:
             registered = self.db_manager.record_crawled_novel_ids(site_id, sources)
@@ -2945,8 +2949,13 @@ class CrawlerManagementScreen(Screen[None]):
             # 保证合并后的书依然能被增量判断识别为「已爬取」。
             try:
                 sources = [
-                    {'novel_id': item.get('novel_id'), 'novel_title': item.get('novel_title', '')}
-                    for item in selected_items if item.get('novel_id')
+                    {
+                        'novel_id': item.get('novel_id'),
+                        'novel_title': item.get('novel_title', ''),
+                        'file_path': item.get('file_path') or item.get('path') or '',
+                    }
+                    for item in selected_items
+                    if item.get('novel_id') or item.get('file_path') or item.get('path')
                 ]
                 registered = self.db_manager.register_merged_sources(
                     site_id, merged_file_path, sources
@@ -4242,9 +4251,11 @@ class CrawlerManagementScreen(Screen[None]):
             self._update_status(f"{get_global_i18n().t('crawler.invalid_novel_id')}: {', '.join(invalid_ids)}")
             return
         
-        # 检查是否已经下载过且文件存在
+        # 检查是否已经下载过且文件存在；合并会删除源文件和源历史，
+        # 因此还要用账本 + 合并溯源兜底，避免浏览器监听填入已合并书籍后再次爬取。
         site_id = self.novel_site.get('id')
-        existing_novels = []
+        existing_novels = []      # 文件已存在的短篇
+        ledger_skipped = []       # 账本/合并溯源已记录的短篇或已合并书
         serial_novels = []
         if site_id:
             for novel_id in novel_ids:
@@ -4259,23 +4270,39 @@ class CrawlerManagementScreen(Screen[None]):
                     else:
                         # 短篇书籍，跳过
                         existing_novels.append(novel_id)
-        
-        if existing_novels:
-            # 自动跳过并清理已存在的短篇ID
+
+            try:
+                for _nid in self.db_manager.filter_recrawl_novel_ids(site_id, novel_ids):
+                    if (_nid in existing_novels or _nid in serial_novels
+                            or _nid in ledger_skipped):
+                        continue
+                    ledger_skipped.append(_nid)
+            except Exception as e:
+                logger.error(f"查询已爬取书籍ID失败: {e}")
+
+        skipped_novels = existing_novels + ledger_skipped
+        if skipped_novels:
+            # 自动跳过并清理已存在/已合并的ID
             try:
                 for _eid in existing_novels:
-                    # 清理输入框中的已存在ID
                     self.app.call_later(self._remove_id_from_input, _eid)
-                    # 单独提示每个被跳过的ID
-                    try:
-                        self.app.call_later(self._update_status, f"{get_global_i18n().t('crawler.skipped')} (短篇): {_eid}", "information")
-                    except Exception:
-                        pass
+                    self.app.call_later(
+                        self._update_status,
+                        f"{get_global_i18n().t('crawler.skipped')} (短篇): {_eid}",
+                        "information",
+                    )
+                for _eid in ledger_skipped:
+                    self.app.call_later(self._remove_id_from_input, _eid)
+                    self.app.call_later(
+                        self._update_status,
+                        f"{get_global_i18n().t('crawler.skipped')} (已爬取/已合并): {_eid}",
+                        "information",
+                    )
             except Exception:
                 pass
-            # 过滤掉已存在的短篇ID，保留连载ID
-            novel_ids = [nid for nid in novel_ids if nid not in existing_novels]
-        
+            # 过滤掉需要跳过的ID，保留连载ID和未爬取ID
+            novel_ids = [nid for nid in novel_ids if nid not in skipped_novels]
+
         # 如果有连载书籍，提示将进行增量更新
         if serial_novels:
             try:
@@ -4283,24 +4310,30 @@ class CrawlerManagementScreen(Screen[None]):
                     self.app.call_later(self._update_status, f"连载模式，将增量更新: {_sid}", "information")
             except Exception:
                 pass
-        
-        if not novel_ids and not existing_novels and not serial_novels:
+
+        if not novel_ids and not skipped_novels and not serial_novels:
             # 没有有效的ID
             self._update_status(get_global_i18n().t('crawler.no_valid_novels'))
             # 重置爬取状态和按钮状态
             self.is_crawling = False
             self._update_crawl_button_state()
             return
-        elif not novel_ids and existing_novels:
-            # 所有ID都是已存在的短篇书籍
-            self._update_status(f"{get_global_i18n().t('crawler.novel_already_exists')} (短篇): {', '.join(existing_novels)}")
+        elif not novel_ids and skipped_novels:
+            # 所有ID都已存在/已合并
+            self._update_status(
+                f"{get_global_i18n().t('crawler.novel_already_exists')}: {', '.join(skipped_novels)}"
+            )
             # 重置爬取状态和按钮状态
             self.is_crawling = False
             self._update_crawl_button_state()
             return
-        elif existing_novels:
-            # 有部分ID已存在（短篇），提示并继续爬取剩余ID
-            self._update_status(f"{get_global_i18n().t('crawler.novel_already_exists')} (短篇): {', '.join(existing_novels)}，{get_global_i18n().t('crawler.skip')}", "information")
+        elif skipped_novels:
+            # 有部分ID已存在/已合并，提示并继续爬取剩余ID
+            self._update_status(
+                f"{get_global_i18n().t('crawler.novel_already_exists')}: {', '.join(skipped_novels)}，"
+                f"{get_global_i18n().t('crawler.skip')}",
+                "information",
+            )
         
         # 检查代理要求
         proxy_check_result = self._check_proxy_requirements_sync()

@@ -230,6 +230,57 @@ LibraryHealthScreen #health-actions Button {
     margin: 0 1 0 0;
 }
 
+/* HOTFIX-UI09：通用操作预览弹窗布局（补足缺失章节「执行合并」确认弹窗）。
+   与 HOTFIX-UI08 同源：App 层裸规则盖过 ModalScreen 的 DEFAULT_CSS，
+   DataTable 吃掉 70% 容器的全部高度，#preview-buttons 被压成 1 行，
+   两个按钮带 margin:1 需 5 行而被裁（实测「确认」「取消」不在 SVG 中）。
+   这里在 App 层用 ID 规则给标题 / 摘要 / 按钮行定高，表格取剩余 1fr；
+   不改动弹窗自身生效的 70% 容器与居中规则。 */
+OperationPreviewDialog #preview-title,
+OperationPreviewDialog #preview-summary {
+    height: 1;
+}
+OperationPreviewDialog #preview-table {
+    height: 1fr;
+    min-height: 5;
+}
+OperationPreviewDialog #preview-buttons {
+    height: 3;
+}
+OperationPreviewDialog #preview-buttons Button {
+    height: 3;
+    margin: 0 1 0 0;
+}
+
+/* HOTFIX-UI10：智能书单弹窗的「保存」按钮被裁。
+   App 层裸 Input { width: 100%; margin: 1 } 的优先级高于弹窗 DEFAULT_CSS，
+   输入框占满整行后把 #smart-booklist-save 挤出窗口右边界（实测窗口右边 x=84，
+   按钮 x=82..90），截图里只剩输入框。这里在 App 层用组件级规则把输入框收回
+   1fr、归零上下边距，并给按钮行定高，确保保存 / 应用 / 删除 / 取消都可见。 */
+SmartBooklistDialog .smart-booklist-row {
+    width: 100%;
+    height: 3;
+}
+SmartBooklistDialog #smart-booklist-name {
+    width: 1fr;
+    height: 3;
+    margin: 0 1 0 0;
+}
+SmartBooklistDialog #smart-booklist-save {
+    width: auto;
+    min-width: 8;
+    height: 3;
+    margin: 0;
+}
+SmartBooklistDialog #smart-booklist-actions {
+    width: 100%;
+    height: 3;
+}
+SmartBooklistDialog #smart-booklist-actions Button {
+    height: 3;
+    margin: 0 1 0 0;
+}
+
 Dialog {
     width: auto;
     height: auto;
