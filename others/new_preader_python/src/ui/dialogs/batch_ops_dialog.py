@@ -3781,6 +3781,9 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
                             status="success",
                             file_path=new_book.path,
                             error_message="",
+                            # 合并产物必为多章节书籍（ID 为 merged_ 前缀），
+                            # 不传会被 add_crawl_history 默认成「短篇」。
+                            book_type="多章节",
                         )
                     except Exception as e:
                         logger.error(f"写入合并爬取历史失败 [{title}]: {e}")
@@ -3894,9 +3897,15 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
         """查找重复书籍（使用智能V2引擎）"""
         # 只有真正走到这里才算启动了一次去重检测
         self._dedup_detection_active = True
+        # 【关键】在主线程捕获 App 强引用，供后台检测线程的回调使用。
+        # 原因：后台线程里 `self.app` 依赖 active_app ContextVar / 控件父链，
+        # 一旦本弹窗被 dismiss（离页 / 关窗），父链断开且线程无 app 上下文，
+        # 访问 self.app 会抛 NoActiveAppError，导致结果回调丢失。
+        # 捕获的局部 app 与页面生命周期无关，只要 App 运行就有效。
+        app = self.app
         try:
             from src.core.idle_auto_dedup_manager import mark_dialog_dedup_running
-            mark_dialog_dedup_running(self.app, True)
+            mark_dialog_dedup_running(app, True)
             # 获取所有书籍
             all_books = self.bookshelf.get_all_books()
             
@@ -3947,18 +3956,19 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
                     _elapsed = _time.time() - _t0
                     
                     # 所有批次完成后，通知UI（忽略应用已退出的情况）
+                    # 用主线程捕获的 app，不用 self.app（后台线程里弹窗可能已 dismiss）
                     try:
-                        self.app.call_from_thread(self._on_all_batches_completed, result, _elapsed)
-                    except Exception:
-                        pass  # 应用可能已退出，静默忽略
+                        app.call_from_thread(self._on_all_batches_completed, result, _elapsed)
+                    except BaseException as e:
+                        logger.debug(f"批次完成回调排队失败（应用可能已退出）: {type(e).__name__}: {e}")
                     return result
-                    
+
                 except Exception as e:
                     # 处理错误（忽略应用已退出的情况）
                     try:
-                        self.app.call_from_thread(self._on_duplicate_search_error, e)
-                    except Exception:
-                        pass  # 应用可能已退出，静默忽略
+                        app.call_from_thread(self._on_duplicate_search_error, e)
+                    except BaseException as cb_err:
+                        logger.debug(f"搜索错误回调排队失败（应用可能已退出）: {type(cb_err).__name__}: {cb_err}")
                     return None
             
             # 【已注释】V2批次回调函数（Ultra引擎不需要此回调）
@@ -3972,20 +3982,27 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
                 """处理批次完成（兼容旧格式）"""
                 logger.info(f"批回调被调用: 批次 {batch_index+1 if batch_index >= 0 else '初始'}, 找到 {len(batch_groups)} 组重复")
                 
-                # 使用 app.call_from_thread 确保线程安全（忽略应用已退出的情况）
+                # 用主线程捕获的 app 排队回调（后台线程里 self.app 会因弹窗
+                # 已 dismiss / 无 active_app 上下文而抛 NoActiveAppError）。
                 logger.info(f"准备显示重复结果: 批次 {batch_index+1 if batch_index >= 0 else '初始'}, 组数 {len(batch_groups)}")
                 try:
-                    self.app.call_from_thread(
+                    app.call_from_thread(
                         self._show_duplicate_results,
                         batch_groups,
                         batch_index,
                         total_batches,
                         processing_remaining
                     )
-                except Exception as e:
-                    # 诊断：排队结果回调失败时留痕，以区分「回调入队失败」与
-                    # 「已入队但主线程被其它同步任务占住、迟迟不消费」。
-                    logger.error(f"排队显示重复结果回调失败（应用可能已退出）: {e}")
+                except BaseException as e:
+                    # 诊断：排队结果回调失败时留痕，区分「回调入队失败 / 应用退出」
+                    # 与「已入队但主线程被同步任务占住」。CancelledError 的 str 为空，
+                    # 必须打印类型与堆栈才能识别（call_from_thread 内部 future.result()
+                    # 在 loop 关闭 / 主线程不消费时抛 CancelledError）。
+                    import traceback as _tb
+                    logger.error(
+                        f"排队显示重复结果回调失败: {type(e).__name__}: {e}\n"
+                        f"{_tb.format_exc()}"
+                    )
             
             # 用于存储已显示的重复组
             self._shown_duplicate_groups = []
@@ -4024,10 +4041,15 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
                 _last_progress_emit[0] = emit_at
                 # 确保进度百分比正确，限制在0-100之间
                 progress_percent = min(int((current / total) * 100) if total > 0 else 0, 100)
-                self.call_after_refresh(
-                    self._show_duplicate_progress,
-                    current, total, progress_percent
-                )
+                # 用主线程捕获的 app 排队；_show_duplicate_progress 内部有
+                # is_mounted 保护，弹窗已关时安全跳过。
+                try:
+                    app.call_from_thread(
+                        self._show_duplicate_progress,
+                        current, total, progress_percent
+                    )
+                except BaseException:
+                    pass
             
             # 在后台线程中启动重复检测，不阻塞主线程
             import threading
@@ -4200,6 +4222,10 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             total: 总进度值
             progress_percent: 进度百分比
         """
+        # 后台检测在用户离页后仍继续；此时批量弹窗已 dismiss，控件不在树中，
+        # 刷新进度会 query_one 失败。直接跳过，检测本身不受影响。
+        if not self.is_mounted:
+            return
         # 重复检测使用3阶段算法，total是原始书籍数量的3倍
         # 需要将进度值转换为实际的书籍进度
         if total > 0:

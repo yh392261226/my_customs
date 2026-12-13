@@ -2311,13 +2311,20 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
                 logger.warning(f"清理临时记录失败: {e}")
 
     def _update_target_book_title(self, new_title: str) -> None:
-        """统一更新目标书名：书库表、爬取历史表以及书库界面缓存。"""
+        """统一更新目标书名：书库表、爬取历史表以及书库界面缓存。
+
+        仅在补缺章节合并成功后调用；补缺产物必为多章节书籍，因此同步把
+        爬取历史的 book_type 置为「多章节」（ Book / books 表无该字段，
+        book_type 只在 crawl_history.book_type 存储）。
+        """
         if not self.db_manager or not new_title: return
         try:
             target_file = self.target_book.get('file_path', '')
             record_id = self.target_book.get('id')
             if record_id:
-                self.db_manager.update_crawl_history_full(record_id, novel_title=new_title)
+                self.db_manager.update_crawl_history_full(
+                    record_id, novel_title=new_title, book_type="多章节"
+                )
             # 兜底：历史记录缺失或两表路径不一致时，直接按文件路径同步
             self.db_manager.sync_book_title(target_file, new_title, history_id=record_id)
 

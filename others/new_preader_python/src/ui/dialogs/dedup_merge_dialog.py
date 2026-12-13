@@ -696,6 +696,9 @@ class DedupMergeDialog(ModalScreen[Dict[str, Any]]):
                             status="success",
                             file_path=new_book.path,
                             error_message="",
+                            # 合并产物必为多章节书籍（ID 为 merged_ 前缀），
+                            # 不传会被 add_crawl_history 默认成「短篇」。
+                            book_type="多章节",
                         )
                     except Exception as e:
                         logger.error(f"写入合并爬取历史失败 [{title}]: {e}")

@@ -2912,7 +2912,10 @@ class CrawlerManagementScreen(Screen[None]):
                 novel_title=new_title,
                 status="success",
                 file_path=merged_file_path,
-                error_message=""
+                error_message="",
+                # 合并产物必为多章节书籍（ID 为 merged_ 前缀），
+                # 不传会被 add_crawl_history 默认成「短篇」。
+                book_type="多章节"
             )
             
             # 将合并后的书籍添加到书库

@@ -716,6 +716,8 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
             self._staging_key = f"site_{site_id}"
         # 全站排查任务的取消标记
         self._scan_cancelled = False
+        # 按日期分组任务的取消标记（与全站排查独立，避免互相误取消）
+        self._date_grouping_cancelled = False
         # 合并暂存存在提示（仅提示一次）
         self._staging_hinted = False
         # 当前爬取使用的解析器（来自主界面用户选择，None 时由站点默认决定）
@@ -1113,23 +1115,76 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
         ]
 
     def _do_grouping(self, start_date: str, end_date: str) -> None:
-        """根据日期范围重新分组并刷新显示（用 crawl_time 精确比较）"""
+        """根据日期范围重新分组并刷新显示（后台线程，避免阻塞 UI）
+
+        10GB 库逐条 LIKE 查询耗时可达 80s+，主线程同步执行会冻结事件循环，
+        导致按键无响应、其它 call_from_thread 回调（如去重结果）无法被消费。
+        这里改为后台 worker，与全站排查同构；结果回主线程应用。
+        """
         self._start_date = start_date
         self._end_date = end_date
+        app = self.app
+        self._date_grouping_cancelled = False
 
-        # 诊断：按日期分组走主线程同步路径，10GB 库逐条 LIKE 查询可能阻塞
-        # 事件循环（表现为页面卡住、其它 call_from_thread 回调无法被消费）。
-        _t0 = time.monotonic()
-        logger.info(
-            f"[诊断] 按日期分组开始（主线程同步）: {start_date}~{end_date}, "
-            f"all_history={len(self.all_history)}"
-        )
-        groups = self._build_groups(start_date, end_date)
-        logger.info(
-            f"[诊断] 按日期分组结束: 耗时 {time.monotonic() - _t0:.3f}s, "
-            f"groups={len(groups) if groups else 0}"
-        )
+        # 诊断 + 用户反馈：提示正在分组，避免看起来像卡住
+        try:
+            self.query_one("#merge-mode-summary", Label).update(
+                self.i18n.t('merge_mode.scanning_range', start=start_date, end=end_date)
+            )
+        except Exception as e:
+            logger.debug(f"更新按日期分组提示失败（可忽略）: {e}")
 
+        def _progress(done: int, total: int) -> None:
+            try:
+                app.call_from_thread(
+                    self._update_scan_status,
+                    self.i18n.t('merge_mode.grouping_progress', done=done, total=total),
+                )
+            except Exception:
+                pass
+
+        def _group_worker() -> None:
+            _t0 = time.monotonic()
+            logger.info(
+                f"[诊断] 按日期分组开始（后台线程）: {start_date}~{end_date}, "
+                f"all_history={len(self.all_history)}"
+            )
+            try:
+                groups = self._build_groups(
+                    start_date, end_date,
+                    progress_cb=_progress,
+                    cancel_check=lambda: self._date_grouping_cancelled,
+                )
+            except Exception as e:
+                logger.error(f"按日期分组失败: {e}")
+                logger.debug(traceback.format_exc())
+                groups = None
+                if not self._date_grouping_cancelled:
+                    app.call_from_thread(
+                        self.notify,
+                        self.i18n.t('merge_mode.grouping_failed', error=str(e)),
+                        severity="error",
+                    )
+            logger.info(
+                f"[诊断] 按日期分组结束: 耗时 {time.monotonic() - _t0:.3f}s, "
+                f"groups={len(groups) if groups else 0}, "
+                f"cancelled={self._date_grouping_cancelled}"
+            )
+            if self._date_grouping_cancelled:
+                return
+            app.call_from_thread(self._apply_date_groups_result, groups, start_date, end_date)
+
+        self.run_worker(_group_worker, name="date-grouping", thread=True)
+
+    def _apply_date_groups_result(
+        self,
+        groups: Optional[List[BookGroup]],
+        start_date: str,
+        end_date: str,
+    ) -> None:
+        """按日期分组完成后在主线程应用结果（复用原同步路径的展示逻辑）"""
+        if not self.is_attached:
+            return
         if groups is None:
             self.groups = []
             self._selected_group_ids = set()
@@ -1598,6 +1653,8 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
         """取消"""
         # 全站排查尚未结束时，标记取消避免后台线程继续回调 UI
         self._scan_cancelled = True
+        # 按日期分组同样取消，避免后台 worker 完成后回调已 dismiss 的弹窗
+        self._date_grouping_cancelled = True
         self.dismiss({
             "success": False,
             "action": "merge_mode",
