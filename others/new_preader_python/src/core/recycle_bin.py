@@ -21,6 +21,11 @@
 ``crawl_history``（按 ``file_path`` 关联；删除书籍时一并移入回收站，恢复时还原，
 因此回收站里的书不会出现在爬取管理列表中，且恢复后爬取记录随之回来）。
 表或列不存在时自动跳过，兼容旧版本数据库。
+
+防重复凭证（``crawled_novel_ids`` 账本 / ``merged_book_sources`` 溯源）例外：
+删除合并产物或已爬取书籍时**不再清除**，快照仍采集供撤销 / 恢复。删除合并产物
+若擦掉凭证，其源 ID 下次会被自动爬取当成新书抓回。显式重爬走
+``DatabaseManager.unregister_crawled_novel_ids``（爬取管理「清除已爬取 ID」）。
 """
 from __future__ import annotations
 
@@ -376,6 +381,7 @@ class RecycleBin:
                    operation: str = OP_DELETE, reason: str = "",
                    batch_id: Optional[str] = None,
                    cleanup_associated: bool = True,
+                   clear_crawl_credentials: bool = False,
                    rename_in_place: bool = False) -> bool:
         """把一本书移入回收站（记录快照 + 删除数据库数据 + 保护文件）。
 
@@ -389,7 +395,13 @@ class RecycleBin:
             operation: 操作类型（delete/deduplicate/merge/...）。
             reason: 附加说明，如「重复组推荐删除」。
             batch_id: 所属操作批次；为空时自动创建单书批次。
-            cleanup_associated: 是否清理关联表（快照始终会采集）。
+            cleanup_associated: 是否清理关联表（快照始终会采集）。防重复凭证
+                （``crawled_novel_ids`` / ``merged_book_sources``）始终保留，
+                不受此开关影响。
+            clear_crawl_credentials: 是否连防重复凭证一起清除。默认 False：
+                普通删除不得擦掉已爬取凭证，否则合并产物的源 ID 会被自动爬取
+                重新抓回。只有底层维护等确实需要「忘记已爬取」时才传 True；
+                用户主动重爬请走爬取管理「清除已爬取 ID」。
             rename_in_place: 是否在原目录内改名以保护文件（导入替换场景）。
 
         Returns:
@@ -414,6 +426,11 @@ class RecycleBin:
             try:
                 if cleanup_associated:
                     for table, column in RELATED_TABLES:
+                        # merged_book_sources 是防重复凭证（合并产物的源 ID 溯源）。
+                        # 删除产物时若删掉它，配合账本被清，源 ID 会被自动爬取重新抓回。
+                        # 默认保留；仅显式 clear_crawl_credentials 时才清除。
+                        if table == "merged_book_sources" and not clear_crawl_credentials:
+                            continue
                         if column not in _table_columns(conn, table):
                             continue
                         try:
@@ -423,14 +440,18 @@ class RecycleBin:
                             )
                         except sqlite3.Error as e:
                             logger.debug(f"回收站清理 {table} 失败: {e}")
-                    for crawled in related.get("crawled_novel_ids") or []:
-                        try:
-                            cur.execute(
-                                "DELETE FROM crawled_novel_ids WHERE site_id = ? AND novel_id = ?",
-                                (crawled.get("site_id"), crawled.get("novel_id")),
-                            )
-                        except sqlite3.Error as e:
-                            logger.debug(f"回收站清理 crawled_novel_ids 失败: {e}")
+                    # crawled_novel_ids 账本同样属于防重复凭证：默认保留，让删除
+                    # 合并产物 / 已爬取书不再擦掉「已爬取」标记。快照仍在 related
+                    # 中供撤销 / 恢复使用；真正需要重爬时走爬取管理「清除已爬取 ID」。
+                    if clear_crawl_credentials:
+                        for crawled in related.get("crawled_novel_ids") or []:
+                            try:
+                                cur.execute(
+                                    "DELETE FROM crawled_novel_ids WHERE site_id = ? AND novel_id = ?",
+                                    (crawled.get("site_id"), crawled.get("novel_id")),
+                                )
+                            except sqlite3.Error as e:
+                                logger.debug(f"回收站清理 crawled_novel_ids 失败: {e}")
                     # 全文索引：删掉登记与倒排记录，恢复后由后台任务重新补建
                     for sql in (
                         "DELETE FROM search_content WHERE book_id = ?",

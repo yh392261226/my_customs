@@ -1708,35 +1708,20 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
             if not site_id:
                 self.notify(self.i18n.t('common.cannot_get_site_id'), severity="warning", timeout=2); return
 
-            # ── 智能预检：过滤已爬取成功的ID，直接复用 ──
+            # ── 智能预检：只有「爬取历史存在 AND 本地文件存在」才复用，否则重抓 ──
+            # 手动路径（浏览器监听 / 人工输入 ID）允许抓取已抓取过的书来补足章节。
+            # 因此这里不再用 crawler 账本 / 合并溯源 filter_recrawl_novel_ids 拦截：
+            # 账本只代表「爬过」，不代表「本地还有可用文件」；旧版删除曾擦掉账本，
+            # 也有账本在而文件已不存在的情况，二者都不该阻止重新抓取。
             cached_ids, uncached_ids = self._precheck_existing_crawls(novel_ids)
-
-            # 账本 + 合并溯源兜底：合并会删除源文件和源历史，
-            # 仅靠历史/文件判断会把已合并的来源书重新抓回。
-            skipped_ids: List[str] = []
-            if self.db_manager:
-                try:
-                    skipped_ids = self.db_manager.filter_recrawl_novel_ids(site_id, uncached_ids)
-                except Exception as e:
-                    logger.error(f"查询已爬取书籍ID失败: {e}")
-            if skipped_ids:
-                skipped_set = set(skipped_ids)
-                for cid in skipped_ids:
-                    self.app.call_later(self._remove_id_from_input, cid)
-                uncached_ids = [nid for nid in uncached_ids if nid not in skipped_set]
-                self.notify(
-                    self.i18n.t('fill_missing.cached_skip_hint').format(count=len(skipped_ids)),
-                    severity="information",
-                    timeout=2,
-                )
 
             # 从输入框移除已缓存的ID（避免重复处理）
             for cid in cached_ids:
                 self.app.call_later(self._remove_id_from_input, cid)
 
             if not uncached_ids:
-                # 全部已有记录/已合并，直接进入合并阶段或结束等待
-                ready_count = len(cached_ids) + len(skipped_ids)
+                # 全部已有可用本地文件，直接进入合并阶段或结束等待
+                ready_count = len(cached_ids)
                 if ready_count:
                     self._update_status_text(
                         self.i18n.t('fill_missing.all_already_crawled').format(count=ready_count)

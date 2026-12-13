@@ -210,20 +210,40 @@ class OneClickCrawlManager:
         return config, ""
 
     def _filter_new_ids(self, site_id: int, book_ids: List[str]) -> List[str]:
-        """剔除已爬取过的短篇书籍；连载书籍保留以便增量更新。"""
+        """一键爬取 / 静置自动共用的增量去重：剔除已抓取过的书籍。
+
+        自动入口不得重抓已抓取过的书，这是与手动「浏览器自动获取 / 人工输入 ID」
+        路径的核心区别。两道判断叠加，宁可少抓也不重抓：
+
+        1. :meth:`DatabaseManager.filter_recrawl_novel_ids` 单一真源：按
+           ``crawled_novel_ids`` 账本 + ``merged_book_sources`` 溯源判断；
+        2. 爬取历史 ``crawl_history`` 兜底：旧版删除曾擦掉账本 / 溯源，账本查不到
+           但历史有成功记录的书同样视为已抓取，不再当新书抓回。
+
+        连载书在两道判断中都放行，以便增量更新新章节。查询异常时 fail-closed
+        （返回空）而非 fail-open（全量重抓）。
+        """
         if not book_ids:
             return []
         try:
-            crawled = self.db.filter_crawled_novel_ids(site_id, book_ids) or []
-            serial_ids = [
-                nid for nid in crawled
-                if (self.db.get_last_successful_crawl(site_id, nid) or {}).get("serial_mode")
-            ]
-            skip = set(crawled) - set(serial_ids)
-            return [nid for nid in book_ids if nid not in skip]
+            skipped = set(self.db.filter_recrawl_novel_ids(site_id, book_ids) or [])
+            fresh: List[str] = []
+            for nid in book_ids:
+                if nid in skipped:
+                    continue
+                # 历史兜底：账本/溯源没记录，但历史里有成功爬取即视为已抓取。
+                last = self.db.get_last_successful_crawl(site_id, nid)
+                if last and last.get('serial_mode'):
+                    # 连载放行增量更新
+                    fresh.append(nid)
+                    continue
+                if last:
+                    continue
+                fresh.append(nid)
+            return fresh
         except Exception as e:
-            logger.error(f"查询已爬取书籍ID失败，改为全量处理: {e}")
-            return book_ids
+            logger.error(f"查询已爬取书籍ID失败，跳过本轮以避免重复抓取: {e}")
+            return []
 
     # ------------------------------------------------------------------
     # 主线程：启动异步爬取任务 / 收尾
