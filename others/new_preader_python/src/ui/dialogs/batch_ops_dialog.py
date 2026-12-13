@@ -3982,8 +3982,10 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
                         total_batches,
                         processing_remaining
                     )
-                except Exception:
-                    pass  # 应用可能已退出，静默忽略
+                except Exception as e:
+                    # 诊断：排队结果回调失败时留痕，以区分「回调入队失败」与
+                    # 「已入队但主线程被其它同步任务占住、迟迟不消费」。
+                    logger.error(f"排队显示重复结果回调失败（应用可能已退出）: {e}")
             
             # 用于存储已显示的重复组
             self._shown_duplicate_groups = []

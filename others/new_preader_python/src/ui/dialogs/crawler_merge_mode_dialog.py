@@ -8,6 +8,7 @@
 """
 
 import re
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Dict, Any, List, Optional, Set, Tuple, Callable
@@ -966,6 +967,8 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
         )
 
         for core_index, core in enumerate(core_list, 1):
+            # 诊断：逐条计时，定位 10GB 库上是否某条 LIKE 查询异常慢（阻塞主线程）
+            _core_t0 = time.monotonic()
             # 全站排查时可被取消
             if cancel_check is not None and cancel_check():
                 logger.debug("分组计算被取消")
@@ -1032,7 +1035,8 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
                     books=deduped,
                 ))
                 logger.debug(
-                    f"  '{core}' → DB搜到{len(books)}条，去重后{len(deduped)}条"
+                    f"  '{core}' → DB搜到{len(books)}条，去重后{len(deduped)}条, "
+                    f"耗时 {time.monotonic() - _core_t0:.3f}s"
                 )
 
         logger.debug(
@@ -1113,7 +1117,18 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
         self._start_date = start_date
         self._end_date = end_date
 
+        # 诊断：按日期分组走主线程同步路径，10GB 库逐条 LIKE 查询可能阻塞
+        # 事件循环（表现为页面卡住、其它 call_from_thread 回调无法被消费）。
+        _t0 = time.monotonic()
+        logger.info(
+            f"[诊断] 按日期分组开始（主线程同步）: {start_date}~{end_date}, "
+            f"all_history={len(self.all_history)}"
+        )
         groups = self._build_groups(start_date, end_date)
+        logger.info(
+            f"[诊断] 按日期分组结束: 耗时 {time.monotonic() - _t0:.3f}s, "
+            f"groups={len(groups) if groups else 0}"
+        )
 
         if groups is None:
             self.groups = []
