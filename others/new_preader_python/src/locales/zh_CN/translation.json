@@ -1455,6 +1455,7 @@
     "already_first_group": "已经是第一组了",
     "already_last_group": "已经是最后一组了",
     "batch_found": "第 {batch} 批找到 {count} 组重复书籍",
+    "auto_popup_pending": "检测到 {count} 组重复书籍，5 秒后自动打出去重结果窗口",
     "batch_no_duplicate_processing_next": "第 {batch} 批未找到重复项，继续处理下一批",
     "books_deleted": "成功删除 {count} 本重复书籍",
     "books_deleted_continue_processing": "成功删除 {count} 本重复书籍，后台仍在处理",

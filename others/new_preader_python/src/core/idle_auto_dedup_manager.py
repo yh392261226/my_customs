@@ -649,6 +649,36 @@ def get_idle_auto_dedup_manager(app) -> IdleAutoDedupManager:
     return manager
 
 
+# ── 对话框模式去重检测的 App 级运行状态 ────────────────────────────────────
+# 背景：对话框模式检测此前把「是否正在检测」记在 BatchOpsDialog 实例上；
+# 用户离开批量页（实例销毁）再回来点「打开去重窗口」时拿到的是新实例，
+# 标志回到 False，于是对正在后台跑的同一轮检测重复发起一次。
+# 这里把状态提升到 App，作为单一真源；静默与弹窗两种入口都通过
+# batch_ops_dialog._is_dedup_busy() 组合查询，互相视为「忙」但不切换形式。
+_DIALOG_DEDUP_FLAG = "_dedup_dialog_detection_active"
+
+
+def mark_dialog_dedup_running(app, active: bool) -> None:
+    """登记 / 清除「对话框模式去重检测」的 App 级运行状态。"""
+    if app is None:
+        return
+    try:
+        setattr(app, _DIALOG_DEDUP_FLAG, bool(active))
+    except Exception as e:
+        logger.debug(f"登记对话框去重状态失败（可忽略）: {e}")
+
+
+def is_dialog_dedup_running(app=None) -> bool:
+    """是否有对话框模式的去重检测正在后台执行（跨页面实例）。"""
+    if app is None:
+        # 无 app 上下文时遍历存活管理器，尽力而为
+        with _ACTIVE_MANAGERS_LOCK:
+            managers = tuple(_ACTIVE_MANAGERS)
+        return any(bool(getattr(getattr(m, "app", None), _DIALOG_DEDUP_FLAG, False))
+                   for m in managers)
+    return bool(getattr(app, _DIALOG_DEDUP_FLAG, False))
+
+
 def notify_browser_reader_activity(active: bool = True) -> None:
     """浏览器阅读器打开书籍开始/结束时通知后台去重让出 CPU/磁盘。
 

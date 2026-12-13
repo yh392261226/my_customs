@@ -57,6 +57,92 @@ from src.ui.dialogs.log_viewer_popup import LogViewerPopup  # noqa: F401 兼容�
 logger = get_logger(__name__)
 
 
+# 去重结果「先通知 + 5 秒倒数 + 自动弹框」的 App 级调度器（仅对话框模式使用）。
+# 关键约束：离开批量页 / 切到任意页面都不停止检测；检测跑完时若结果对话框未打开，
+# 先发全局通知，5 秒后再用 app.push_screen 弹框（App 级屏幕栈，与当前页面无关）。
+_AUTO_POPUP_DELAY = 5.0
+# run_key -> 该轮最新状态（factory/count/on_closed 会被后续批次刷新，确保弹框用最新完整结果）
+_auto_popup_pending: Dict[str, Dict[str, Any]] = {}
+_auto_popup_lock = __import__("threading").Lock()
+
+
+def _duplicate_dialog_is_open(app: Any) -> bool:
+    """屏幕栈中是否已有去重结果对话框（含任意页面弹出的实例）。"""
+    try:
+        return any(isinstance(s, DuplicateBooksDialog) for s in app.screen_stack)
+    except Exception:
+        return False
+
+
+def schedule_duplicate_result_popup(app: Any, dialog_factory: Callable[[], DuplicateBooksDialog],
+                                    group_count: int, dedup_key: str,
+                                    on_closed: Optional[Callable[[dict], None]] = None) -> None:
+    """结果对话框未打开时：通知 + 5 秒倒数 + 自动弹出去重对话框。
+
+    每批重复组结果回来都会调用一次；dialog 未打开时才调度，已打开则由调用方
+    直接走消息更新路径，不通知、不倒数。
+
+    Args:
+        app: Textual App 实例（App 级调度，不依赖批量页是否仍在屏幕栈）。
+        dialog_factory: 无参可调用，到点后构造 ``DuplicateBooksDialog``；
+            通过闭包携带去重结果组与主题，避免引用已 dismiss 的页面控件。
+        group_count: 用于通知文案的重复组数量。
+        dedup_key: 本轮去重标识，用于防止同一轮重复调度弹框。
+        on_closed: 可选的弹窗关闭回调（删除书籍后刷新书库等，需自行做 page 存活判断）。
+    """
+    if not app or not dialog_factory:
+        return
+    # 同轮重复调用：只刷新最新结果，不重复通知、不重复倒数弹框。
+    # 这样 5 秒倒数窗口内陆续回来的批次都能进入最终弹框，不丢组。
+    with _auto_popup_lock:
+        state = _auto_popup_pending.get(dedup_key)
+        if state is not None:
+            state.update(factory=dialog_factory, count=group_count, on_closed=on_closed)
+            return
+        state = {"factory": dialog_factory, "count": group_count, "on_closed": on_closed}
+        _auto_popup_pending[dedup_key] = state
+
+    def notify_pending() -> None:
+        try:
+            # 倒数期间若结果框已被打开，则不再通知（符合「已开不通知」）
+            if _duplicate_dialog_is_open(app):
+                return
+            with _auto_popup_lock:
+                count = state.get("count", group_count)
+            app.notify(
+                get_global_i18n().t("duplicate_books.auto_popup_pending", count=count),
+                severity="information", timeout=_AUTO_POPUP_DELAY,
+            )
+        except Exception as e:
+            logger.debug(f"推送去重自动弹框通知失败（可忽略）: {e}")
+
+    def open_later() -> None:
+        try:
+            # 倒数期间用户可能已自行打开结果对话框 → 不再重复弹
+            if _duplicate_dialog_is_open(app):
+                return
+            with _auto_popup_lock:
+                factory = state.get("factory", dialog_factory)
+                callback = state.get("on_closed", on_closed)
+            dialog = factory()
+            app.push_screen(dialog, callback=callback)
+        except Exception as e:
+            logger.error(f"自动打出去重结果对话框失败: {e}")
+        finally:
+            with _auto_popup_lock:
+                _auto_popup_pending.pop(dedup_key, None)
+
+    try:
+        # 通知走 App 级下一帧；弹框用 App.set_timer 做 5 秒倒数（App 级定时器，
+        # 离开批量页 / 切到任意页面都仍然有效，只有 App 退出才销毁）。
+        app.call_later(notify_pending)
+        app.set_timer(_AUTO_POPUP_DELAY, open_later)
+    except Exception as e:
+        with _auto_popup_lock:
+            _auto_popup_pending.pop(dedup_key, None)
+        logger.error(f"调度去重自动弹框失败: {e}")
+
+
 def batch_preview_items(action: str, targets: Sequence[str], *,
                         before: str = "", after: str = "",
                         risk: str = "low",
@@ -673,10 +759,21 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             self._continue_dedup_flow()
 
     def _is_dedup_busy(self) -> bool:
-        """是否已有后台去重任务在执行"""
+        """是否已有后台去重任务在执行（静默 / 对话框模式任一在跑都算忙）。
+
+        状态提升到 App 级：静默走 IdleAutoDedupManager，对话框模式走 App 上的
+        ``_dedup_dialog_detection_active`` 标志。两种入口共用本判断，互相视为忙，
+        因此离开页面再进来重复点「打开去重窗口」不会重启正在跑的检测；两种形式
+        也互不切换——忙就是提示已在执行，不改成另一种形式。
+        """
         try:
-            from src.core.idle_auto_dedup_manager import is_idle_auto_dedup_running
-            return bool(is_idle_auto_dedup_running(self.app))
+            from src.core.idle_auto_dedup_manager import (
+                is_idle_auto_dedup_running, is_dialog_dedup_running,
+            )
+            return bool(
+                is_idle_auto_dedup_running(self.app)
+                or is_dialog_dedup_running(self.app)
+            )
         except Exception as e:
             logger.debug(f"查询后台去重状态失败（可忽略）: {e}")
             return False
@@ -1015,40 +1112,16 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             
         #     event.stop()
         if event.key == "escape":
-            # ESC键返回 - 只在确实有去重检测在跑时才记录这条日志，
-            # 否则进入页面后直接按 ESC 也会产生“停止去重检测”的误导记录
+            # ESC 只关闭本弹窗，不停后台去重检测。
+            # 需求：批量去重（对话框模式 / 静默模式）在离开页面后仍继续执行，
+            # 只有关闭整个系统（App 退出）才停止；App.on_unmount 与检测器
+            # is_cancelled() 的 shutdown 判断共同保证“退出才停”。
+            # 切勿在此广播 SmartDuplicateDetectorV3.request_cancel() 或
+            # request_stop_idle_auto_dedup()——那会让“按 ESC 离开页面”误停任务。
             if getattr(self, '_dedup_detection_active', False):
-                logger.info("用户按ESC，强制停止后台去重检测...")
-            
-            try:
-                # 0. 同时停止静默去重使用的独立检测器子类
-                from src.core.idle_auto_dedup_manager import request_stop_idle_auto_dedup
-                request_stop_idle_auto_dedup(self.app)
+                logger.info("用户按ESC离开批量页，后台去重检测继续执行（不停任务）")
 
-                # 1. P4.18：V3 是唯一生产检测入口，取消广播到其活跃实例
-                from src.utils.book_duplicate_detector_v2 import SmartDuplicateDetectorV3
-                SmartDuplicateDetectorV3.request_cancel()
-                
-                # P4.18：Ultra 已弃用且无生产调用点，退出清理由 shutdown_coordinator 兼容处理
-                
-                if hasattr(self, '_duplicate_cancel_requested'):
-                    self._duplicate_cancel_requested = True
-                if hasattr(self, '_duplicate_dialog') and self._duplicate_dialog:
-                    if hasattr(self._duplicate_dialog, '_is_cancelled'):
-                        self._duplicate_dialog._is_cancelled = True
-                    try:
-                        DuplicateBooksDialog._cancel_requested = True
-                    except AttributeError:
-                        pass
-                
-                # 2. 清空回调函数（避免继续调用）
-                self._progress_callback = lambda c, t: None
-                self._batch_callback = lambda g, i, t, r: None
-                
-            except Exception as e:
-                logger.debug(f"设置取消标志时出错: {e}")
-            
-            # 3. 立即关闭对话框（不等待任何线程）
+            # 立即关闭对话框（不等待后台线程）
             self.dismiss({"refresh": self._needs_refresh, "cancelled": True})
             event.stop()
         # elif event.key == "d":
@@ -3822,11 +3895,15 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
         # 只有真正走到这里才算启动了一次去重检测
         self._dedup_detection_active = True
         try:
+            from src.core.idle_auto_dedup_manager import mark_dialog_dedup_running
+            mark_dialog_dedup_running(self.app, True)
             # 获取所有书籍
             all_books = self.bookshelf.get_all_books()
             
             if len(all_books) < 2:
                 self._dedup_detection_active = False
+                from src.core.idle_auto_dedup_manager import mark_dialog_dedup_running
+                mark_dialog_dedup_running(self.app, False)
                 self.notify(
                     get_global_i18n().t("duplicate_books.need_at_least_two"),
                     severity="warning"
@@ -3915,6 +3992,10 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             self._processing_remaining = False
             self._duplicate_dialog_created = False
             self._all_batches_completed = False  # 标记所有批次是否已完成
+            # 本轮检测唯一标识：用于「结果对话框未打开时，通知 + 5 秒倒数 + 自动弹框」
+            # 的防重复调度；对话框模式专属，静默去重不走此流程。
+            import uuid as _uuid
+            self._dedup_run_key = f"dedup-popup-{_uuid.uuid4().hex}"
             
             # 在后台线程中执行查找
             import asyncio
@@ -3961,6 +4042,10 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             return
             
         except Exception as e:
+            # 启动阶段异常：实例级与 App 级标志一并清除，避免永久卡在「忙」
+            self._dedup_detection_active = False
+            from src.core.idle_auto_dedup_manager import mark_dialog_dedup_running
+            mark_dialog_dedup_running(self.app, False)
             logger.error(f"查找重复书籍失败: {e}")
             self.notify(
                 get_global_i18n().t("duplicate_books.find_failed"),
@@ -4007,6 +4092,8 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             # 标记所有批次已完成
             self._all_batches_completed = True
             self._dedup_detection_active = False
+            from src.core.idle_auto_dedup_manager import mark_dialog_dedup_running
+            mark_dialog_dedup_running(self.app, False)
             
             # 【关键修复】合并所有阶段的结果（包括batch_callback中已添加的）
             all_results = list(self._shown_duplicate_groups) if hasattr(self, '_shown_duplicate_groups') else []
@@ -4047,48 +4134,56 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             
             # 如果没有打开对话框，创建一个显示所有结果的对话框
             # 这只在没有通过批回调创建对话框时才会发生
-            if not hasattr(self, '_duplicate_dialog_created') or not self._duplicate_dialog_created:
-                # 显示重复书籍对话框
-                def on_duplicate_dialog_closed(result: dict) -> None:
-                    """处理重复书籍对话框关闭事件"""
-                    if result.get("deleted", False):
-                        # 如果有书籍被删除，重新加载书籍列表
-                        deleted_count = result.get("count", 0)
-                        self.notify(
-                            get_global_i18n().t("duplicate_books.deleted_count", count=deleted_count),
-                            severity="information"
-                        )
-                        
-                        # 重新加载书籍列表
-                        self._load_books()
-                        self.selected_books.clear()
-                        self._update_status()
-                        
-                        # 标记数据已变更：停留在批量操作弹窗，最终关闭时再刷新书库
-                        self._mark_changed()
-                
-                # 显示重复书籍对话框（使用最终去重后的结果）
-                dialog = DuplicateBooksDialog(
-                    self.theme_manager, 
-                    final_groups,  # 【修复】使用最终结果，不是中间的 _shown_duplicate_groups
-                    0,  # 所有阶段完成
-                    len(final_groups),  # 总批次数 = 实际组数
-                    False,  # 不再有后续处理
-                    elapsed_seconds=elapsed  # 对比耗时
-                )
-                self.app.push_screen(dialog, callback=on_duplicate_dialog_closed)
+            # 同样按「对话框是否打开」判断：未打开 → 通知 + 5 秒倒数 + App 级自动弹；
+            # 已打开 → 只提示完成，不通知倒数、不重复弹（避免打断用户当前操作）。
+            dialog_is_open = _duplicate_dialog_is_open(self.app)
+            if dialog_is_open:
+                try:
+                    self.app.notify(
+                        get_global_i18n().t("duplicate_books.all_batches_completed"),
+                        severity="information"
+                    )
+                except Exception as e:
+                    logger.debug(f"推送完成通知失败（可忽略）: {e}")
             else:
-                # 如果对话框已打开，通知用户所有批次已完成
-                self.notify(
-                    get_global_i18n().t("duplicate_books.all_batches_completed"),
-                    severity="information"
+                groups_snapshot = list(final_groups)
+                theme_mgr = self.theme_manager
+
+                def make_dialog() -> DuplicateBooksDialog:
+                    return DuplicateBooksDialog(
+                        theme_mgr, groups_snapshot, 0, len(groups_snapshot), False,
+                        elapsed_seconds=elapsed
+                    )
+
+                def on_duplicate_dialog_closed(result: dict) -> None:
+                    try:
+                        if result.get("deleted", False):
+                            self.app.notify(
+                                get_global_i18n().t("duplicate_books.deleted_count", count=result.get("count", 0)),
+                                severity="information"
+                            )
+                            if getattr(self, "is_mounted", False):
+                                self._load_books()
+                                self.selected_books.clear()
+                                self._update_status()
+                                self._mark_changed()
+                    except Exception as e:
+                        logger.debug(f"处理自动弹窗关闭结果失败（可忽略）: {e}")
+
+                run_key = getattr(self, "_dedup_run_key", None) or "dedup-popup-default"
+                schedule_duplicate_result_popup(
+                    self.app, make_dialog, len(groups_snapshot), run_key,
+                    on_closed=on_duplicate_dialog_closed,
                 )
+                self._duplicate_dialog_created = True
         except Exception as e:
             logger.error(f"处理所有批次完成时出错: {e}")
     
     def _on_duplicate_search_error(self, error) -> None:
         """重复搜索出错时的回调"""
         self._dedup_detection_active = False
+        from src.core.idle_auto_dedup_manager import mark_dialog_dedup_running
+        mark_dialog_dedup_running(self.app, False)
         logger.error(f"查找重复书籍失败: {error}")
         self.notify(
             get_global_i18n().t("duplicate_books.find_failed"),
@@ -4206,102 +4301,68 @@ class BatchOpsDialog(AsyncWorkerMixin, ModalScreen[Dict[str, Any]]):
             self._shown_duplicate_groups.extend(new_unique_groups)
             batch_groups = new_unique_groups  # 更新batch_groups以只包含新组
             
-            # 如果是初始批次(-1)或第一批(0),或对话框还未创建，创建并显示重复书籍对话框
-            if batch_index == -1 or batch_index == 0 or (not hasattr(self, '_duplicate_dialog_created') or not self._duplicate_dialog_created):
-                if self._shown_duplicate_groups:
-                    # 显示重复书籍对话框
-                    def on_duplicate_dialog_closed(result: dict) -> None:
-                        """处理重复书籍对话框关闭事件"""
-                        if result.get("deleted", False):
-                            # 如果有书籍被删除，重新加载书籍列表
-                            deleted_count = result.get("count", 0)
-                            self.notify(
-                                get_global_i18n().t("duplicate_books.deleted_count", count=deleted_count),
-                                severity="information"
-                            )
-                            
-                            # 重新加载书籍列表
-                            self._load_books()
-                            self.selected_books.clear()
-                            self._update_status()
-                            
-                            # 标记数据已变更：停留在批量操作弹窗，最终关闭时再刷新书库
-                            self._mark_changed()
-                        
-                        # 检查是否还有未处理的批次
-                        if self._processing_remaining:
-                            self.notify(
-                                get_global_i18n().t("duplicate_books.processing_remaining_batches"),
-                                severity="information"
-                            )
+            # ── 每批结果回来都判断一次：结果对话框当前是否打开 ──
+            # 已打开：走消息更新它，不通知、不倒数、不重复弹；
+            # 未打开（如按 ESC / 切页把它关了）：App 级调度「通知 + 5 秒倒数 + 自动弹」。
+            # 静默去重不经过本方法，因此这套流程仅对话框模式才有。
+            dialog_is_open = _duplicate_dialog_is_open(self.app)
+            page_alive = bool(getattr(self, "is_mounted", False))
 
-                    dialog = DuplicateBooksDialog(
-                        self.theme_manager, 
-                        self._shown_duplicate_groups,
-                        batch_index + 1,
-                        total_batches,
-                        processing_remaining
-                    )
-                    self.app.push_screen(dialog, callback=on_duplicate_dialog_closed)
-                    
-                    # 标记对话框已创建
-                    self._duplicate_dialog_created = True
-            else:
-                # 后续批次，检查对话框是否仍在打开
-                # 检查对话框是否仍在屏幕栈中
-                screen_stack = self.app.screen_stack
-                dialog_is_open = False
-                
-                logger.info(f"检查对话框是否打开，当前屏幕堆栈中有 {len(screen_stack)} 个屏幕")
-                
-                for i, screen in enumerate(screen_stack):
-                    screen_type = type(screen).__name__
-                    logger.info(f"屏幕堆栈 {i}: {screen_type}")
-                    if isinstance(screen, DuplicateBooksDialog):
-                        dialog_is_open = True
-                        logger.info(f"找到打开的重复书籍对话框")
-                        break
-                
-                logger.info(f"对话框打开状态: {dialog_is_open}")
-                
-                if dialog_is_open:
-                    # 如果对话框仍打开，通过消息系统通知对话框更新
-                    self.post_message(UpdateDuplicateGroupsMessage(batch_groups, batch_index, total_batches, processing_remaining))
+            if dialog_is_open:
+                # 结果对话框已打开：无论批量页是否还在，都只更新它，
+                # 不通知、不倒数、不重复弹框（避免打断用户当前操作）。
+                if page_alive:
+                    self.post_message(UpdateDuplicateGroupsMessage(
+                        batch_groups, batch_index, total_batches, processing_remaining
+                    ))
                 else:
-                    # 如果对话框已关闭，重新打开一个新的对话框
-                    logger.info(f"对话框已关闭，重新打开以显示批次 {batch_index+1} 的结果")
-                    
-                    # 创建一个新的对话框显示结果
-                    def on_duplicate_dialog_closed(result: dict) -> None:
-                        """处理重复书籍对话框关闭事件"""
-                        if result.get("deleted", False):
-                            # 如果有书籍被删除，重新加载书籍列表
-                            deleted_count = result.get("count", 0)
-                            self.notify(
-                                get_global_i18n().t("duplicate_books.deleted_count", count=deleted_count),
-                                severity="information"
-                            )
-                            
-                            # 重新加载书籍列表
-                            self._load_books()
-                            self.selected_books.clear()
-                            self._update_status()
-                            
-                            # 标记数据已变更：停留在批量操作弹窗，最终关闭时再刷新书库
-                            self._mark_changed()
-                    
-                    # 显示重复书籍对话框
-                    dialog = DuplicateBooksDialog(
-                        self.theme_manager, 
-                        self._shown_duplicate_groups,
-                        self._current_batch,
-                        self._total_batches,
-                        self._processing_remaining
+                    # 批量页已关闭但对话框仍开着 → 直接对对话框实例更新
+                    try:
+                        for screen in self.app.screen_stack:
+                            if isinstance(screen, DuplicateBooksDialog):
+                                screen.update_duplicate_groups(
+                                    batch_groups, batch_index, total_batches, processing_remaining
+                                )
+                                break
+                    except Exception as e:
+                        logger.debug(f"更新已打开的去重对话框失败（可忽略）: {e}")
+            elif self._shown_duplicate_groups:
+                # 结果对话框未打开 → App 级调度「通知 + 5 秒倒数 + 自动弹框」。
+                # 用闭包快照携带结果组与主题，不依赖批量页控件；弹框走 App 级屏幕栈。
+                groups_snapshot = list(self._shown_duplicate_groups)
+                cur_batch = self._current_batch
+                tot_batches = self._total_batches
+                proc_remaining = self._processing_remaining
+                theme_mgr = self.theme_manager
+
+                def make_dialog() -> DuplicateBooksDialog:
+                    return DuplicateBooksDialog(
+                        theme_mgr, groups_snapshot, cur_batch, tot_batches, proc_remaining
                     )
-                    self.app.push_screen(dialog, callback=on_duplicate_dialog_closed)
-                    
-                    # 重新标记对话框已创建
-                    self._duplicate_dialog_created = True
+
+                def on_duplicate_dialog_closed(result: dict) -> None:
+                    """自动弹窗关闭回调：删除书籍后刷新；页面已关闭则只发全局通知。"""
+                    try:
+                        if result.get("deleted", False):
+                            deleted_count = result.get("count", 0)
+                            self.app.notify(
+                                get_global_i18n().t("duplicate_books.deleted_count", count=deleted_count),
+                                severity="information",
+                            )
+                            if getattr(self, "is_mounted", False):
+                                self._load_books()
+                                self.selected_books.clear()
+                                self._update_status()
+                                self._mark_changed()
+                    except Exception as e:
+                        logger.debug(f"处理自动弹窗关闭结果失败（可忽略）: {e}")
+
+                run_key = getattr(self, "_dedup_run_key", None) or "dedup-popup-default"
+                schedule_duplicate_result_popup(
+                    self.app, make_dialog, len(groups_snapshot), run_key,
+                    on_closed=on_duplicate_dialog_closed,
+                )
+                self._duplicate_dialog_created = True
             
             # 显示通知
             if batch_groups:

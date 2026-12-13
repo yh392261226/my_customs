@@ -1455,6 +1455,7 @@
     "already_first_group": "Already at the first group",
     "already_last_group": "Already at the last group",
     "batch_found": "Batch {batch} found {count} groups of duplicate books",
+    "auto_popup_pending": "Found {count} duplicate groups, opening the results window in 5 seconds",
     "batch_no_duplicate_processing_next": "Batch {batch} found no duplicates, processing next batch",
     "books_deleted": "Successfully deleted {count} duplicate books",
     "books_deleted_continue_processing": "Successfully deleted {count} duplicate books, still processing in background",
