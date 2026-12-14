@@ -627,33 +627,39 @@ class CrawlerManagementScreen(Screen[None]):
             self._update_status(proxy_check_result['message'], "error")
             return
 
-        try:
-            from src.core.crawler_manager import (
-                CRAWL_SOURCE_BATCH_RETRY, CrawlerManager,
-            )
-            task_id = CrawlerManager().start_crawl_task(
-                site_id=site_id,
-                novel_ids=novel_ids,
-                proxy_config=proxy_check_result['proxy_config'],
-                parser_override=self._resolve_parser_name(),
-                force=True,
-                source=CRAWL_SOURCE_BATCH_RETRY,
-            )
-        except Exception as exc:
-            logger.error(f"提交批量重试任务失败: {exc}")
-            self._update_status(
-                get_global_i18n().t('crawler.retry_selected_failed', error=str(exc)),
-                "error",
-            )
-            return
+        def _start(ids: List[str]) -> None:
+            try:
+                from src.core.crawler_manager import (
+                    CRAWL_SOURCE_BATCH_RETRY, CrawlerManager,
+                )
+                task_id = CrawlerManager().start_crawl_task(
+                    site_id=site_id,
+                    novel_ids=ids,
+                    proxy_config=proxy_check_result['proxy_config'],
+                    parser_override=self._resolve_parser_name(),
+                    force=True,
+                    source=CRAWL_SOURCE_BATCH_RETRY,
+                )
+            except Exception as exc:
+                logger.error(f"提交批量重试任务失败: {exc}")
+                self._update_status(
+                    get_global_i18n().t('crawler.retry_selected_failed', error=str(exc)),
+                    "error",
+                )
+                return
 
-        self.current_task_id = task_id
-        self._update_status(
-            get_global_i18n().t(
-                'crawler.retry_selected_done', count=len(novel_ids), task_id=task_id
-            ),
-            "information",
-        )
+            self.current_task_id = task_id
+            self._update_status(
+                get_global_i18n().t(
+                    'crawler.retry_selected_done', count=len(ids), task_id=task_id
+                ),
+                "information",
+            )
+
+        def _skipped(crawled_ids: List[str]) -> None:
+            self._skip_recrawled_ids(novel_ids, crawled_ids, _start)
+
+        self._confirm_recrawl_before_start(novel_ids, _start, _skipped)
 
     def _mark_selected_as_crawled(self) -> None:
         """把选中记录对应的书籍ID补录进「已爬取」账本
@@ -3603,33 +3609,35 @@ class CrawlerManagementScreen(Screen[None]):
                 self._update_status(proxy_check_result['message'], "error")
                 return
             
-            # 显示开始爬取提示
-            novel_count = len(serial_novels)
-            self._update_status(get_global_i18n().t('crawler.start_incremental_crawl', title=f"{novel_count}本书籍"), "information")
-            
-            # 设置爬取状态
-            self.is_crawling = True
-            self._update_crawl_button_state()
-            
-            # 使用后台爬取管理器启动任务
-            from src.core.crawler_manager import CrawlerManager
-            crawler_manager = CrawlerManager()
-            
             # 提取书籍ID列表
             novel_ids = [novel["novel_id"] for novel in serial_novels]
-            
-            # 启动批量爬取任务
-            task_id = crawler_manager.start_crawl_task(
-                site_id=site_id,
-                novel_ids=novel_ids,
-                proxy_config=proxy_check_result['proxy_config'],
-                parser_override=self._resolve_parser_name()
-            )
-            
-            # 保存当前任务ID
-            self.current_task_id = task_id
-            
-            logger.debug(f"已启动批量增量爬取任务，任务ID: {task_id}")
+
+            def _start(ids: List[str]) -> None:
+                self._update_status(
+                    get_global_i18n().t(
+                        'crawler.start_incremental_crawl', title=f"{len(ids)}本书籍"
+                    ),
+                    "information",
+                )
+                self.is_crawling = True
+                self._update_crawl_button_state()
+                from src.core.crawler_manager import CrawlerManager
+                task_id = CrawlerManager().start_crawl_task(
+                    site_id=site_id,
+                    novel_ids=ids,
+                    proxy_config=proxy_check_result['proxy_config'],
+                    parser_override=self._resolve_parser_name()
+                )
+                self.current_task_id = task_id
+                logger.debug(f"已启动批量增量爬取任务，任务ID: {task_id}")
+
+            def _skipped(crawled_ids: List[str]) -> None:
+                self._skip_recrawled_ids(novel_ids, crawled_ids, _start)
+                if not [nid for nid in novel_ids if nid not in crawled_ids]:
+                    self.is_crawling = False
+                    self._update_crawl_button_state()
+
+            self._confirm_recrawl_before_start(novel_ids, _start, _skipped)
             
         except Exception as e:
             logger.error(f"批量爬取最新失败: {e}")
@@ -3671,38 +3679,41 @@ class CrawlerManagementScreen(Screen[None]):
                 self._update_status(get_global_i18n().t('common.cannot_get_site_id'), "error")
                 return
             
-            # 显示开始爬取提示
-            self._update_status(get_global_i18n().t('crawler.start_incremental_crawl', title=novel_title), "information")
-            
-            # 设置爬取状态
-            self.is_crawling = True
-            self._update_crawl_button_state()
-            
-            # 使用后台爬取管理器启动任务
-            from src.core.crawler_manager import CrawlerManager
-            crawler_manager = CrawlerManager()
-            
             # 获取代理配置
             proxy_check_result = self._check_proxy_requirements_sync()
             if not proxy_check_result['can_proceed']:
                 self._update_status(proxy_check_result['message'], "error")
-                self.is_crawling = False
-                self._update_crawl_button_state()
                 return
-            
-            # 启动爬取任务
-            task_id = crawler_manager.start_crawl_task(
-                site_id=site_id,
-                novel_ids=[novel_id],
-                proxy_config=proxy_check_result['proxy_config'],
-                parser_override=self._resolve_parser_name()
-            )
-            
-            # 保存当前任务ID
-            self.current_task_id = task_id
-            self.current_crawling_id = novel_id
-            
-            logger.info(f"已启动增量爬取任务: {task_id}, 书籍ID: {novel_id}")
+
+            def _start(ids: List[str]) -> None:
+                self._update_status(
+                    get_global_i18n().t(
+                        'crawler.start_incremental_crawl', title=novel_title
+                    ),
+                    "information",
+                )
+                self.is_crawling = True
+                self._update_crawl_button_state()
+                from src.core.crawler_manager import CrawlerManager
+                task_id = CrawlerManager().start_crawl_task(
+                    site_id=site_id,
+                    novel_ids=ids,
+                    proxy_config=proxy_check_result['proxy_config'],
+                    parser_override=self._resolve_parser_name()
+                )
+                self.current_task_id = task_id
+                self.current_crawling_id = ids[0] if ids else novel_id
+                logger.info(f"已启动增量爬取任务: {task_id}, 书籍ID: {ids}")
+
+            def _skipped(crawled_ids: List[str]) -> None:
+                self._update_status(
+                    get_global_i18n().t(
+                        'crawler.recrawl_skipped', ids='、'.join(crawled_ids)
+                    ),
+                    "information",
+                )
+
+            self._confirm_recrawl_before_start([novel_id], _start, _skipped)
             
         except Exception as e:
             logger.error(f"爬取最新章节失败: {e}")
@@ -4191,6 +4202,113 @@ class CrawlerManagementScreen(Screen[None]):
             pass
         return (getattr(self, 'novel_site', None) or {}).get('parser')
 
+    def _collect_previously_crawled_ids(
+        self, site_id: Optional[int], novel_ids: List[str]
+    ) -> List[str]:
+        """收集需要完全重爬确认的 ID：本地文件 / 成功历史 / 账本与合并溯源并集。
+
+        连载书按既有语义走增量更新，不属于完全重爬，不纳入确认；
+        账本命中时同样排除连载，避免「批量 / 单本爬取最新章节」被误拦截。
+        """
+        if not site_id or not novel_ids:
+            return []
+
+        crawled: Set[str] = set()
+        serial_ids: Set[str] = set()
+        for novel_id in novel_ids:
+            try:
+                last_crawl = self.db_manager.get_last_successful_crawl(site_id, novel_id)
+                if last_crawl and last_crawl.get('serial_mode'):
+                    serial_ids.add(novel_id)
+                    continue
+                if (
+                    last_crawl
+                    or self.db_manager.check_novel_exists(
+                        site_id, novel_id, check_serial_mode=False
+                    )
+                ):
+                    crawled.add(novel_id)
+            except Exception as exc:
+                logger.debug(f"检查已爬取书籍失败 {novel_id}: {exc}")
+        try:
+            for _nid in self.db_manager.filter_crawled_novel_ids(site_id, novel_ids):
+                if _nid not in serial_ids:
+                    crawled.add(_nid)
+        except Exception as exc:
+            logger.error(f"查询已爬取账本失败: {exc}")
+        logger.debug(
+            f"手动爬取重复检测: input={len(novel_ids)} crawled={len(crawled)} "
+            f"serial_incremental={len(serial_ids)} ids={sorted(crawled)}"
+        )
+        return [nid for nid in novel_ids if nid in crawled]
+
+    def _confirm_recrawl_before_start(
+        self,
+        novel_ids: List[str],
+        start_action: Callable[[List[str]], None],
+        skipped_action: Optional[Callable[[List[str]], None]] = None,
+    ) -> bool:
+        """手动爬取前的重复 ID 确认；无重复时同步执行 ``start_action``。
+
+        Args:
+            novel_ids: 本次待爬取 ID
+            start_action: 继续爬取时调用，收到最终要爬取的 ID 列表
+            skipped_action: 取消时调用，收到被跳过的已爬取 ID 列表
+
+        Returns:
+            True 表示未弹窗、已同步启动；False 表示已弹窗或已跳过。
+        """
+        crawled_ids = self._collect_previously_crawled_ids(
+            self.novel_site.get('id'), novel_ids
+        )
+        if not crawled_ids:
+            start_action(novel_ids)
+            return True
+
+        if not self.is_mounted_flag:
+            logger.debug("页面已卸载，跳过重复爬取确认")
+            return False
+
+        from src.ui.dialogs.confirm_dialog import ConfirmDialog
+
+        def _handle(confirmed: Optional[bool]) -> None:
+            if confirmed:
+                start_action(novel_ids)
+            elif skipped_action:
+                skipped_action(crawled_ids)
+
+        self.app.push_screen(
+            ConfirmDialog(
+                self.theme_manager,
+                get_global_i18n().t('crawler.recrawl_confirm_title'),
+                get_global_i18n().t(
+                    'crawler.recrawl_confirm_message', ids='、'.join(crawled_ids)
+                ),
+            ),
+            _handle,
+        )
+        return False
+
+    def _skip_recrawled_ids(
+        self,
+        novel_ids: List[str],
+        crawled_ids: List[str],
+        start_action: Callable[[List[str]], None],
+        remove_from_input: bool = False,
+    ) -> None:
+        """取消重复爬取时：提示跳过，并把剩余新 ID 继续交给 start_action。"""
+        if remove_from_input:
+            for _eid in crawled_ids:
+                self.app.call_later(self._remove_id_from_input, _eid)
+        self.app.call_later(
+            self._update_status,
+            get_global_i18n().t('crawler.recrawl_skipped', ids='、'.join(crawled_ids)),
+            'information',
+        )
+        remaining = [nid for nid in novel_ids if nid not in crawled_ids]
+        if remaining:
+            start_action(remaining)
+
     def _start_crawl(self) -> None:
         """开始爬取小说"""
         # 权限校验：执行爬取任务需 crawler.run
@@ -4254,138 +4372,74 @@ class CrawlerManagementScreen(Screen[None]):
             self._update_status(f"{get_global_i18n().t('crawler.invalid_novel_id')}: {', '.join(invalid_ids)}")
             return
         
-        # 检查是否已经下载过且文件存在；合并会删除源文件和源历史，
-        # 因此还要用账本 + 合并溯源兜底，避免浏览器监听填入已合并书籍后再次爬取。
-        site_id = self.novel_site.get('id')
-        existing_novels = []      # 文件已存在的短篇
-        ledger_skipped = []       # 账本/合并溯源已记录的短篇或已合并书
-        serial_novels = []
-        if site_id:
-            for novel_id in novel_ids:
-                # 检查是否已存在（不检查连载模式，用于提示）
-                if self.db_manager.check_novel_exists(site_id, novel_id, check_serial_mode=False):
-                    # 检查是否是连载模式
-                    last_crawl = self.db_manager.get_last_successful_crawl(site_id, novel_id)
-                    if last_crawl and last_crawl.get('serial_mode'):
-                        serial_novels.append(novel_id)
-                        # 连载书籍允许增量更新，不跳过
-                        continue
-                    else:
-                        # 短篇书籍，跳过
-                        existing_novels.append(novel_id)
-
-            try:
-                for _nid in self.db_manager.filter_recrawl_novel_ids(site_id, novel_ids):
-                    if (_nid in existing_novels or _nid in serial_novels
-                            or _nid in ledger_skipped):
-                        continue
-                    ledger_skipped.append(_nid)
-            except Exception as e:
-                logger.error(f"查询已爬取书籍ID失败: {e}")
-
-        skipped_novels = existing_novels + ledger_skipped
-        if skipped_novels:
-            # 自动跳过并清理已存在/已合并的ID
-            try:
-                for _eid in existing_novels:
-                    self.app.call_later(self._remove_id_from_input, _eid)
-                    self.app.call_later(
-                        self._update_status,
-                        f"{get_global_i18n().t('crawler.skipped')} (短篇): {_eid}",
-                        "information",
-                    )
-                for _eid in ledger_skipped:
-                    self.app.call_later(self._remove_id_from_input, _eid)
-                    self.app.call_later(
-                        self._update_status,
-                        f"{get_global_i18n().t('crawler.skipped')} (已爬取/已合并): {_eid}",
-                        "information",
-                    )
-            except Exception:
-                pass
-            # 过滤掉需要跳过的ID，保留连载ID和未爬取ID
-            novel_ids = [nid for nid in novel_ids if nid not in skipped_novels]
-
-        # 如果有连载书籍，提示将进行增量更新
-        if serial_novels:
-            try:
-                for _sid in serial_novels:
-                    self.app.call_later(self._update_status, f"连载模式，将增量更新: {_sid}", "information")
-            except Exception:
-                pass
-
-        if not novel_ids and not skipped_novels and not serial_novels:
-            # 没有有效的ID
-            self._update_status(get_global_i18n().t('crawler.no_valid_novels'))
-            # 重置爬取状态和按钮状态
-            self.is_crawling = False
-            self._update_crawl_button_state()
-            return
-        elif not novel_ids and skipped_novels:
-            # 所有ID都已存在/已合并
-            self._update_status(
-                f"{get_global_i18n().t('crawler.novel_already_exists')}: {', '.join(skipped_novels)}"
-            )
-            # 重置爬取状态和按钮状态
-            self.is_crawling = False
-            self._update_crawl_button_state()
-            return
-        elif skipped_novels:
-            # 有部分ID已存在/已合并，提示并继续爬取剩余ID
-            self._update_status(
-                f"{get_global_i18n().t('crawler.novel_already_exists')}: {', '.join(skipped_novels)}，"
-                f"{get_global_i18n().t('crawler.skip')}",
-                "information",
-            )
-        
-        # 检查代理要求
-        proxy_check_result = self._check_proxy_requirements_sync()
-        if not proxy_check_result['can_proceed']:
-            self._update_status(proxy_check_result['message'], "error")
-            return
-        
-        proxy_config = proxy_check_result['proxy_config']
-        
-        # 清空之前的提示信息
-        self._update_status("")
-        
-        # 使用后台爬取管理器启动任务
+        # 手动爬取：已爬取过的 ID 先确认；一键 / 静默自动不经过本入口
         site_id = self.novel_site.get('id')
         if not site_id:
-            # 回滚爬取状态
             self.is_crawling = False
             self._update_crawl_button_state()
             self._update_status(get_global_i18n().t('common.cannot_get_site_id'), "error")
             return
-        
-        # 启动后台爬取任务（解析器统一取下拉框当前选择，与站点默认不一致时即临时覆盖本次爬取）
-        parser_override = self._resolve_parser_name()
 
+        def _start(ids: List[str]) -> None:
+            self._launch_manual_crawl(site_id, ids)
+
+        def _skipped(crawled_ids: List[str]) -> None:
+            def _resume(ids: List[str]) -> None:
+                self._launch_manual_crawl(site_id, ids)
+            self._skip_recrawled_ids(
+                novel_ids, crawled_ids, _resume, remove_from_input=True
+            )
+            if not [nid for nid in novel_ids if nid not in crawled_ids]:
+                self.is_crawling = False
+                self._waiting_for_id = False
+                self._update_crawl_button_state()
+
+        self._confirm_recrawl_before_start(novel_ids, _start, _skipped)
+
+    def _launch_manual_crawl(
+        self, site_id: Optional[int], novel_ids: List[str]
+    ) -> None:
+        """手动爬取公共启动段：代理检查 + 提交后台任务。"""
+        proxy_check_result = self._check_proxy_requirements_sync()
+        if not proxy_check_result['can_proceed']:
+            self._update_status(proxy_check_result['message'], "error")
+            self.is_crawling = False
+            self._update_crawl_button_state()
+            return
+
+        proxy_config = proxy_check_result['proxy_config']
+        self._update_status("")
+
+        if not site_id:
+            self.is_crawling = False
+            self._update_crawl_button_state()
+            self._update_status(get_global_i18n().t('common.cannot_get_site_id'), "error")
+            return
+
+        # 解析器统一取下拉框当前选择，与站点默认不一致时即临时覆盖本次爬取
+        parser_override = self._resolve_parser_name()
         try:
             task_id = self.crawler_manager.start_crawl_task(
                 site_id, novel_ids, proxy_config, parser_override=parser_override
             )
             if not task_id:
-                # 任务启动失败，回滚状态
                 self.is_crawling = False
                 self._update_crawl_button_state()
                 self._update_status(get_global_i18n().t('common.start_crawl_failed'), "error")
                 return
-            
+
             self.current_task_id = task_id
-            
-            # 显示启动状态
-            self._update_status(f"{get_global_i18n().t('crawler.starting_crawl')} ({len(novel_ids)} {get_global_i18n().t('crawler.books')})")
-            
+            self._update_status(
+                f"{get_global_i18n().t('crawler.starting_crawl')} "
+                f"({len(novel_ids)} {get_global_i18n().t('crawler.books')})"
+            )
         except Exception as e:
-            # 启动过程中发生异常，回滚状态
             self.is_crawling = False
             self._update_crawl_button_state()
             logger.error(f"启动爬取任务失败: {e}")
-            self._update_status(f"{get_global_i18n().t('common.start_crawl_failed')}: {str(e)}", "error")
-            return
-        
-        # 状态更新由回调函数处理，这里不需要手动设置
+            self._update_status(
+                f"{get_global_i18n().t('common.start_crawl_failed')}: {str(e)}", "error"
+            )
     
     def _check_proxy_requirements_sync(self) -> Dict[str, Any]:
         """
@@ -5233,31 +5287,43 @@ class CrawlerManagementScreen(Screen[None]):
                 self._update_status(get_global_i18n().t('common.cannot_get_site_id'), "error")
                 return
             
-            # 设置爬取状态（仅做即时 UI 反馈，真正的爬取在后台任务中执行）
-            self.is_crawling = True
-            self.current_crawling_id = novel_id
-            
-            # 更新按钮状态和显示加载动画
-            self._update_crawl_button_state()
-            self._show_loading_animation()
-            
-            # 显示重试状态
-            self._update_status(f"{get_global_i18n().t('crawler.retrying')} ID: {novel_id}")
-            
-            # 通过后台 CrawlerManager 启动异步任务：
-            # 1. 真正的异步/后台执行，不阻塞 UI 与系统正常使用；
-            # 2. 任务运行在 app 级单例管理器中，即使离开当前页面也会继续，
-            #    完成时通过已注册的回调刷新历史记录与书架（on_unmount 不会终止它）。
-            task_id = self.crawler_manager.start_crawl_task(
-                site_id, [novel_id], proxy_config, parser_override=parser_name, force=True
-            )
-            if not task_id:
-                self._update_status(get_global_i18n().t('common.start_crawl_failed'), "error")
-                self._reset_crawl_state()
-                return
-            
-            self.current_task_id = task_id
-            logger.info(f"已向后台 CrawlerManager 提交重试任务 task_id={task_id} novel_id={novel_id}")
+            def _start(ids: List[str]) -> None:
+                # 设置爬取状态（仅做即时 UI 反馈，真正的爬取在后台任务中执行）
+                self.is_crawling = True
+                self.current_crawling_id = ids[0] if ids else novel_id
+                self._update_crawl_button_state()
+                self._show_loading_animation()
+                self._update_status(
+                    f"{get_global_i18n().t('crawler.retrying')} ID: {novel_id}"
+                )
+
+                # 通过后台 CrawlerManager 启动异步任务：
+                # 1. 真正的异步/后台执行，不阻塞 UI 与系统正常使用；
+                # 2. 任务运行在 app 级单例管理器中，即使离开当前页面也会继续，
+                #    完成时通过已注册的回调刷新历史记录与书架（on_unmount 不会终止它）。
+                task_id = self.crawler_manager.start_crawl_task(
+                    site_id, ids, proxy_config, parser_override=parser_name, force=True
+                )
+                if not task_id:
+                    self._update_status(get_global_i18n().t('common.start_crawl_failed'), "error")
+                    self._reset_crawl_state()
+                    return
+
+                self.current_task_id = task_id
+                logger.info(
+                    f"已向后台 CrawlerManager 提交重试任务 "
+                    f"task_id={task_id} novel_id={ids}"
+                )
+
+            def _skipped(crawled_ids: List[str]) -> None:
+                self._update_status(
+                    get_global_i18n().t(
+                        'crawler.recrawl_skipped', ids='、'.join(crawled_ids)
+                    ),
+                    "information",
+                )
+
+            self._confirm_recrawl_before_start([novel_id], _start, _skipped)
             
         except Exception as e:
             logger.error(f"重试爬取失败: {e}")
@@ -5798,80 +5864,73 @@ class CrawlerManagementScreen(Screen[None]):
                 self._update_status(get_global_i18n().t('crawler.crawl_finished'))
                 return
             
-            # 过滤掉已存在的ID和连续失败3次以上的ID
+            # 连续失败 3 次以上的 ID 仍按既有语义静默跳过（不弹确认）
             site_id = self.novel_site.get('id')
+            skipped_novel_ids: List[str] = []
             if site_id:
                 valid_novel_ids = []
-                skipped_novel_ids = []
-                serial_novel_ids = []
                 for novel_id in novel_ids:
-                    # 检查是否已存在
-                    if self.db_manager.check_novel_exists(site_id, novel_id, check_serial_mode=False):
-                        # 检查是否是连载模式
-                        last_crawl = self.db_manager.get_last_successful_crawl(site_id, novel_id)
-                        if last_crawl and last_crawl.get('serial_mode'):
-                            # 连载书籍，允许增量更新
-                            serial_novel_ids.append(novel_id)
-                            valid_novel_ids.append(novel_id)
-                            continue
-                        else:
-                            # 短篇书籍，跳过
-                            continue
-                    
-                    # 检查连续失败次数
-                    consecutive_failures = self.db_manager.get_consecutive_failure_count(site_id, novel_id)
+                    consecutive_failures = self.db_manager.get_consecutive_failure_count(
+                        site_id, novel_id
+                    )
                     if consecutive_failures >= 3:
                         skipped_novel_ids.append(novel_id)
-                        logger.info(f"自动跳过小说 {novel_id}，连续失败次数已达 {consecutive_failures} 次")
+                        logger.info(
+                            f"自动跳过小说 {novel_id}，连续失败次数已达 {consecutive_failures} 次"
+                        )
                         continue
-                    
                     valid_novel_ids.append(novel_id)
-                
-                # 更新输入框内容，只保留有效的ID
+
                 novel_id_input.value = ', '.join(valid_novel_ids)
                 novel_ids = valid_novel_ids
-                
-                # 如果有被跳过的ID，显示信息
                 if skipped_novel_ids:
-                    self._update_status(f"已跳过 {len(skipped_novel_ids)} 个连续失败3次以上的小说", "warning")
-                
-                # 如果有连载书籍，显示信息
-                if serial_novel_ids:
-                    self._update_status(f"检测到 {len(serial_novel_ids)} 个连载书籍，将进行增量更新", "information")
-                
-                if not valid_novel_ids:
-                    # 没有有效的ID，停止爬取
-                    if skipped_novel_ids:
-                        self._update_status(get_global_i18n().t('crawler.no_valid_novels'), "warning")
-                    else:
-                        self._update_status(get_global_i18n().t('crawler.all_novels_exist'))
-                    novel_id_input.value = ""  # 清空输入框
-                    return
-            
-            # 检查代理要求
+                    self._update_status(
+                        f"已跳过 {len(skipped_novel_ids)} 个连续失败3次以上的小说", "warning"
+                    )
+
+            if not novel_ids:
+                if skipped_novel_ids:
+                    self._update_status(get_global_i18n().t('crawler.no_valid_novels'), "warning")
+                else:
+                    self._update_status(get_global_i18n().t('crawler.all_novels_exist'))
+                novel_id_input.value = ""
+                return
+
             proxy_check_result = self._check_proxy_requirements_sync()
             if not proxy_check_result['can_proceed']:
                 self._update_status(proxy_check_result['message'], "error")
                 return
-            
+
             proxy_config = proxy_check_result['proxy_config']
-            
-            # 设置爬取状态
-            self.is_crawling = True
-            self._update_crawl_button_state()
-            
-            # 使用后台爬取管理器启动任务
-            site_id = self.novel_site.get('id')
-            if not site_id:
-                self._update_status(get_global_i18n().t('common.cannot_get_site_id'), "error")
-                return
-            
-            # 启动后台爬取任务
-            task_id = self.crawler_manager.start_crawl_task(site_id, novel_ids, proxy_config, parser_override=self._resolve_parser_name())
-            self.current_task_id = task_id
-            
-            # 显示启动状态
-            self._update_status(f"{get_global_i18n().t('crawler.continuing_crawl')} ({len(novel_ids)} {get_global_i18n().t('crawler.books')})")
+
+            def _start(ids: List[str]) -> None:
+                if not self.is_attached:
+                    return
+                sid = self.novel_site.get('id')
+                if not sid:
+                    self.is_crawling = False
+                    self._update_crawl_button_state()
+                    self._update_status(
+                        get_global_i18n().t('common.cannot_get_site_id'), "error"
+                    )
+                    return
+                self.is_crawling = True
+                self._update_crawl_button_state()
+                task_id = self.crawler_manager.start_crawl_task(
+                    sid, ids, proxy_config, parser_override=self._resolve_parser_name()
+                )
+                self.current_task_id = task_id
+                self._update_status(
+                    f"{get_global_i18n().t('crawler.continuing_crawl')} "
+                    f"({len(ids)} {get_global_i18n().t('crawler.books')})"
+                )
+
+            def _skipped(crawled_ids: List[str]) -> None:
+                self._skip_recrawled_ids(
+                    novel_ids, crawled_ids, _start, remove_from_input=True
+                )
+
+            self._confirm_recrawl_before_start(novel_ids, _start, _skipped)
             
         except Exception as e:
             # 屏幕卸载后挂起的继续爬取检查可能访问已销毁节点，属正常现象，降级为 debug 避免刷屏
