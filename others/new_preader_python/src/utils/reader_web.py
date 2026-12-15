@@ -1249,6 +1249,28 @@ LABELS: Dict[str, Dict[str, str]] = {
         "portal_filter_any": "不限", "portal_filter_no": "无", "portal_filter_has": "有",
         "portal_filter_size": "文件大小（MB）", "portal_filter_min": "最小值", "portal_filter_max": "最大值", "portal_filter_added": "入库时间",
         "portal_filter_apply": "应用", "portal_filter_reset": "重置",
+        "portal_sort": "排序", "portal_group": "分组", "portal_smart_select": "选择书单",
+        "portal_smart_save": "保存书单", "portal_smart_apply": "应用书单", "portal_smart_delete": "删除书单",
+        "portal_smart_name": "书单名称", "portal_smart_saved": "已保存书单", "portal_smart_deleted": "已删除书单",
+        "portal_group_failed": "分组加载失败", "portal_ungrouped": "未分组",
+        "portal_unknown_author": "未知作者", "portal_no_tags": "无标签",
+        "portal_sort_default": "默认顺序", "portal_sort_title": "书名", "portal_sort_author": "作者",
+        "portal_sort_add_date": "入库时间", "portal_sort_file_size": "文件大小", "portal_sort_pinyin": "拼音",
+        "portal_sort_format": "格式", "portal_sort_recent": "最近阅读", "portal_sort_progress": "阅读进度",
+        "portal_group_none": "不分组", "portal_group_category": "按分类",
+        "portal_group_author": "按作者", "portal_group_tags": "按标签",
+        "portal_recent_title": "继续阅读", "portal_recent_view_all": "查看全部",
+        "portal_stats": "统计", "portal_stats_title": "书库统计与健康",
+        "portal_stats_total": "总藏书", "portal_stats_categories": "分类数", "portal_stats_authors": "作者数",
+        "portal_stats_size": "总大小（MB）", "portal_stats_progressing": "有进度的书",
+        "portal_stats_missing": "文件缺失", "portal_stats_duplicates": "疑似重复",
+        "portal_stats_missing_hint": "文件缺失：", "portal_stats_duplicate_hint": "疑似重复：",
+        "portal_stats_none": "未发现异常", "portal_stats_failed": "统计加载失败",
+        "portal_backup_export": "导出备份", "portal_backup_import": "恢复备份", "portal_undo_delete": "撤销删除",
+        "portal_backup_exported": "已导出备份", "portal_backup_imported": "已恢复备份",
+        "portal_backup_invalid": "备份文件无效", "portal_backup_failed": "备份失败",
+        "portal_undo_none": "没有可撤销的删除", "portal_undo_done": "已撤销删除",
+        "portal_undo_hint": "（可点“撤销删除”恢复）",
         "sync_to_backend": "同步到后端", "synced": "已同步", "history_empty": "暂无阅读历史", "local_empty": "本地书库暂无书籍",
         "upload_ok": "上传成功", "upload_failed": "上传失败", "offline_upload_text_only": "离线版目前仅支持上传 TXT/MD 文本文件",
         "binary_local_hint": "该格式暂不支持浏览器内直接阅读，请先同步到后端。",
@@ -1298,6 +1320,28 @@ LABELS: Dict[str, Dict[str, str]] = {
         "portal_filter_any": "Any", "portal_filter_no": "No", "portal_filter_has": "Has",
         "portal_filter_size": "File size (MB)", "portal_filter_min": "Min", "portal_filter_max": "Max", "portal_filter_added": "Added date",
         "portal_filter_apply": "Apply", "portal_filter_reset": "Reset",
+        "portal_sort": "Sort", "portal_group": "Group", "portal_smart_select": "Saved lists",
+        "portal_smart_save": "Save list", "portal_smart_apply": "Apply list", "portal_smart_delete": "Delete list",
+        "portal_smart_name": "List name", "portal_smart_saved": "List saved", "portal_smart_deleted": "List deleted",
+        "portal_group_failed": "Failed to load groups", "portal_ungrouped": "Ungrouped",
+        "portal_unknown_author": "Unknown author", "portal_no_tags": "No tags",
+        "portal_sort_default": "Default order", "portal_sort_title": "Title", "portal_sort_author": "Author",
+        "portal_sort_add_date": "Date added", "portal_sort_file_size": "File size", "portal_sort_pinyin": "Pinyin",
+        "portal_sort_format": "Format", "portal_sort_recent": "Recently read", "portal_sort_progress": "Reading progress",
+        "portal_group_none": "No grouping", "portal_group_category": "By category",
+        "portal_group_author": "By author", "portal_group_tags": "By tags",
+        "portal_recent_title": "Continue reading", "portal_recent_view_all": "View all",
+        "portal_stats": "Stats", "portal_stats_title": "Library stats & health",
+        "portal_stats_total": "Total books", "portal_stats_categories": "Categories", "portal_stats_authors": "Authors",
+        "portal_stats_size": "Total size (MB)", "portal_stats_progressing": "Books with progress",
+        "portal_stats_missing": "Missing files", "portal_stats_duplicates": "Possible duplicates",
+        "portal_stats_missing_hint": "Missing files: ", "portal_stats_duplicate_hint": "Possible duplicates: ",
+        "portal_stats_none": "No issues found", "portal_stats_failed": "Failed to load stats",
+        "portal_backup_export": "Export backup", "portal_backup_import": "Restore backup", "portal_undo_delete": "Undo delete",
+        "portal_backup_exported": "Backup exported", "portal_backup_imported": "Backup restored",
+        "portal_backup_invalid": "Invalid backup file", "portal_backup_failed": "Backup failed",
+        "portal_undo_none": "Nothing to undo", "portal_undo_done": "Delete undone",
+        "portal_undo_hint": " (click Undo delete to restore)",
         "sync_to_backend": "Sync to server", "synced": "Synced", "history_empty": "No reading history", "local_empty": "No local books",
         "upload_ok": "Uploaded", "upload_failed": "Upload failed", "offline_upload_text_only": "Offline mode supports TXT/MD text files only",
         "binary_local_hint": "This format cannot be read directly in the browser yet. Please sync it to the server first.",
@@ -1646,6 +1690,25 @@ html.br-dark{
 
 /* ---- 搜索 + 在线/离线分段控件 ---- */
 .br-portal-controls{ display:flex; align-items:center; gap:12px; margin-top:18px; flex-wrap:wrap; }
+/* 整理与分组工具条：排序 / 分组 / 智能书单，窄屏自动换行 */
+.br-organize-bar{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.br-organize-bar select, .br-organize-bar button{
+  min-height:34px; padding:0 8px; border-radius:8px; border:1px solid var(--br-nav-border,#ddd);
+  background:var(--br-card-bg,#fff); color:inherit; font-size:12px; cursor:pointer;
+}
+.br-group-head{ grid-column:1/-1; margin:12px 2px 2px; font-size:14px; font-weight:600; opacity:.75; }
+/* 继续阅读：横向快捷条，卡片沿用书库统一样式 */
+.br-recent-section{ margin-top:18px; }
+.br-recent-head{ display:flex; align-items:center; justify-content:space-between; gap:12px; }
+.br-recent-head h2{ margin:0; font-size:16px; }
+.br-recent-head button{
+  min-height:32px; padding:0 10px; border-radius:8px; border:1px solid var(--br-nav-border,#ddd);
+  background:var(--br-card-bg,#fff); color:inherit; font-size:12px; cursor:pointer;
+}
+.br-recent-strip{
+  display:flex; gap:12px; overflow-x:auto; padding:10px 2px 14px; scroll-snap-type:x mandatory;
+}
+.br-recent-strip .book-card{ flex:0 0 220px; scroll-snap-align:start; margin:0; }
 .br-search-wrap{ position:relative; flex:1 1 260px; min-width:0; }
 .br-search-icon{
   position:absolute; left:15px; top:50%; transform:translateY(-50%); width:17px; height:17px;
@@ -1685,7 +1748,7 @@ html.br-dark{
 .br-filter-head{ display:flex; align-items:center; justify-content:space-between; }
 .br-filter-head h3{ margin:0; font-size:17px; font-weight:700; }
 .br-filter-close{
-  width:32px; height:32px; border:0; border-radius:9px; background:transparent; color:inherit;
+  width:44px; height:44px; border:0; border-radius:11px; background:transparent; color:inherit;
   font-size:20px; line-height:1; cursor:pointer; opacity:.55;
 }
 .br-filter-close:hover{ opacity:1; background:var(--br-accent-soft); }
@@ -1699,6 +1762,10 @@ html.br-dark{
 .br-filter-modal select[multiple] option{ padding:5px 7px; border-radius:7px; }
 .br-filter-options{ display:flex; flex-wrap:wrap; gap:12px; }
 .br-filter-options label{ display:inline-flex; align-items:center; gap:5px; font-size:13px; cursor:pointer; }
+/* 书库统计与健康 */
+.br-stats-row{ display:flex; justify-content:space-between; gap:12px; padding:9px 2px; border-bottom:1px solid var(--br-nav-border); font-size:14px; }
+.br-stats-row strong{ font-variant-numeric:tabular-nums; }
+.br-stats-note{ margin:12px 0 0; font-size:12px; line-height:1.6; opacity:.72; word-break:break-all; }
 .br-filter-options input[type=radio]{ accent-color:var(--br-accent); }
 .br-filter-inputs{ display:flex; gap:10px; margin-top:5px; }
 .br-filter-inputs input{
@@ -1856,6 +1923,9 @@ html.br-dark .br-portal .book-card{ box-shadow:0 8px 24px rgba(0,0,0,.22); }
 
 @media (min-width:769px){
   .br-portal-icon-btn span{ display:inline; }
+  /* P9.2：新增图标只服务窄屏，宽屏保留原纯文字按钮，避免文字折行 */
+  #exportNotesBtn svg, #exportNotesMdBtn svg, #importNotesBtn svg,
+  #backupExportBtn svg, #backupImportBtn svg, #undoDeleteBtn svg, #libraryStatsBtn svg { display:none; }
   .br-portal-hero{ padding:26px 28px 20px; }
   .br-portal-brand h1{ font-size:26px; }
   /* 宽屏独立设置页沿用书库的圆角卡片与按钮语言 */
@@ -1881,11 +1951,16 @@ html.br-dark .br-portal .book-card{ box-shadow:0 8px 24px rgba(0,0,0,.22); }
   .br-portal-brand p{ font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .br-portal-hero-actions{ flex:0 0 auto; gap:6px; }
   .br-portal-hero .br-net-badge{ padding:6px 9px; font-size:11px; }
-  .br-portal-icon-btn{ height:34px; min-width:34px; padding:0 7px; }
+  .br-portal-icon-btn{ position:relative; height:34px; min-width:34px; padding:0 7px; }
+  /* 视觉保持紧凑，命中区扩到 44×44，避免窄屏误触 */
+  .br-portal-icon-btn::after{ content:''; position:absolute; left:50%; top:50%; width:44px; height:44px; transform:translate(-50%,-50%); }
+  .br-organize-bar select, .br-organize-bar button{ min-height:44px; }
   /* 手机端设置走底部导航的独立页面，Hero 里只保留刷新，避免按钮过挤 */
   .br-portal-hero .br-portal-settings-btn{ display:none; }
   .br-portal-hero-foot{ margin-top:14px; }
   .br-portal-controls{ margin-top:14px; gap:10px; }
+  .br-organize-bar{ width:100%; }
+  .br-organize-bar select, .br-organize-bar button{ flex:1 1 auto; min-width:72px; }
   .br-search-wrap{ flex-basis:100%; }
   .br-portal-tabs{ width:100%; }
   .br-portal-tab{ flex:1; padding:0 8px; }
@@ -1893,7 +1968,7 @@ html.br-dark .br-portal .book-card{ box-shadow:0 8px 24px rgba(0,0,0,.22); }
   .book-cover{ flex-basis:48px; width:48px; height:66px; font-size:23px; }
   .br-portal .book-card h3{ font-size:15px; }
   .br-portal-pager{ gap:5px; margin:18px 0 4px; }
-  .br-pager-btn,.br-pager-num{ min-width:34px; height:34px; border-radius:9px; padding:0 8px; }
+  .br-pager-btn,.br-pager-num{ min-width:44px; height:44px; border-radius:11px; padding:0 8px; }
   .br-pager-info{ width:100%; text-align:center; margin:8px 0 0; }
 }
 @media (prefers-reduced-motion:reduce){
@@ -1923,8 +1998,14 @@ SCROLL_NAV_CSS = r"""
 .br-scroll-btn:hover { opacity: 1; transform: scale(1.06); }
 .br-scroll-btn:active { transform: scale(.96); }
 .br-scroll-btn:focus-visible { outline: 2px solid var(--br-accent, #4f7cff); outline-offset: 2px; }
+@media (max-width: 768px) {
+  /* 窄屏移到固定底导航上方，避免压住「查看全部」与继续阅读卡 */
+  .br-scroll-nav { right: 8px; top: auto; bottom: calc(72px + env(safe-area-inset-bottom, 0px)); transform: none; gap: 6px; }
+  .br-scroll-btn { position:relative; width: 38px; height: 38px; font-size: 16px; }
+  .br-scroll-btn::after { content:''; position:absolute; left:50%; top:50%; width:44px; height:44px; transform:translate(-50%,-50%); }
+}
 @media (max-width: 640px) {
-  .br-scroll-nav { right: 8px; gap: 6px; }
+  .br-scroll-nav { right: 8px; }
   .br-scroll-btn { width: 34px; height: 34px; font-size: 16px; }
 }
 """
@@ -2082,10 +2163,15 @@ DATA_SOURCE_JS = r"""
         .then(function (d) { return !!(d && d.status === 'ok'); })
         .catch(function () { return false; });
     },
-    listBooks: function (page, pageSize, keyword, filters) {
+    listBooks: function (page, pageSize, keyword, filters, sort) {
       var url = rt.apiUrl('/api/portal/books') + '?page=' + encodeURIComponent(page) +
         '&page_size=' + encodeURIComponent(pageSize) +
         (keyword ? '&q=' + encodeURIComponent(keyword) : '');
+      /* 排序交给后端白名单列，避免只排当前页；recent/progress 由前端用全量索引处理。*/
+      if (sort && ['title', 'author', 'add_date', 'file_size', 'pinyin', 'format'].indexOf(sort) >= 0) {
+        url += '&sort=' + encodeURIComponent(sort) +
+          '&order=' + (sort === 'title' || sort === 'author' || sort === 'pinyin' ? 'asc' : 'desc');
+      }
       var f = filters || {};
       (f.categories || []).forEach(function (name) { url += '&categories=' + encodeURIComponent(name); });
       var flags = [
@@ -2132,17 +2218,24 @@ DATA_SOURCE_JS = r"""
     }
   };
 
+  /* books store 每条记录内嵌完整 html 正文与 blob，getAll() 会全部结构化克隆进内存。
+     本地书列表只读精简字段，却在每次切 tab 时重复全量读取，书库越大越卡。
+     这里缓存读取结果：同一会话内只在首次/写入后读一次，其余命中缓存。 */
+  var booksCache = null;
   var LocalDataSource = {
     openDB: openDB,
+    invalidateBooks: function () { booksCache = null; },
     listBooks: function () {
-      return openDB().then(function (db) {
+      if (booksCache) { return booksCache; }
+      booksCache = openDB().then(function (db) {
         return new Promise(function (resolve) {
           var tx = db.transaction(STORE, 'readonly');
           var req = tx.objectStore(STORE).getAll();
           req.onsuccess = function () { db.close(); resolve(req.result || []); };
           req.onerror = function () { db.close(); resolve([]); };
         });
-      }).catch(function () { return []; });
+      }).catch(function (e) { booksCache = null; return []; });
+      return booksCache;
     },
     getBook: function (key) {
       return openDB().then(function (db) {
@@ -2158,7 +2251,10 @@ DATA_SOURCE_JS = r"""
         var tx = db.transaction(STORE, 'readwrite');
         tx.objectStore(STORE).put(record);
         return txDone(tx).then(function (ok) { db.close(); return ok; });
-      }).catch(function () { return false; });
+      }).catch(function () { return false; }).then(function (ok) {
+        if (ok) { booksCache = null; }
+        return ok;
+      });
     },
     history: function () {
       try { return JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]'); } catch (e) { return []; }
@@ -3290,15 +3386,35 @@ __APP_SHELL_CSS__
         </button>
         <input type="file" id="uploadInput" accept=".txt,.md,.html,.htm,.epub,.pdf,.mobi,.azw,.azw3" multiple hidden>
         <button type="button" id="exportNotesBtn" class="br-portal-icon-btn" title="__PORTAL_EXPORT_NOTES__" aria-label="__PORTAL_EXPORT_NOTES__">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 19h16"/></svg>
           <span>__PORTAL_EXPORT_NOTES__</span>
         </button>
         <button type="button" id="exportNotesMdBtn" class="br-portal-icon-btn" title="__PORTAL_EXPORT_NOTES_MD__" aria-label="__PORTAL_EXPORT_NOTES_MD__">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z"/><path d="M9 12h7M9 16h5"/></svg>
           <span>__PORTAL_EXPORT_NOTES_MD__</span>
         </button>
         <button type="button" id="importNotesBtn" class="br-portal-icon-btn" title="__PORTAL_IMPORT_NOTES__" aria-label="__PORTAL_IMPORT_NOTES__">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4M6 10l6-6 6 6"/><path d="M4 19h16"/></svg>
           <span>__PORTAL_IMPORT_NOTES__</span>
         </button>
         <input type="file" id="importNotesInput" accept=".json,application/json" hidden>
+        <button type="button" id="backupExportBtn" class="br-portal-icon-btn" title="__PORTAL_BACKUP_EXPORT__" aria-label="__PORTAL_BACKUP_EXPORT__">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M12 14v6M9 17l3 3 3-3"/></svg>
+          <span>__PORTAL_BACKUP_EXPORT__</span>
+        </button>
+        <button type="button" id="backupImportBtn" class="br-portal-icon-btn" title="__PORTAL_BACKUP_IMPORT__" aria-label="__PORTAL_BACKUP_IMPORT__">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M12 20v-6M9 17l3-3 3 3"/></svg>
+          <span>__PORTAL_BACKUP_IMPORT__</span>
+        </button>
+        <input type="file" id="backupImportInput" accept=".json,application/json" hidden>
+        <button type="button" id="undoDeleteBtn" class="br-portal-icon-btn" title="__PORTAL_UNDO_DELETE__" aria-label="__PORTAL_UNDO_DELETE__">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>
+          <span>__PORTAL_UNDO_DELETE__</span>
+        </button>
+        <button type="button" id="libraryStatsBtn" class="br-portal-icon-btn" title="__PORTAL_STATS__" aria-label="__PORTAL_STATS__">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M2 20h20"/></svg>
+          <span>__PORTAL_STATS__</span>
+        </button>
         <button type="button" id="portalFilterBtn" class="br-portal-icon-btn" title="__PORTAL_FILTER__" aria-label="__PORTAL_FILTER__">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M7 12h10M10 18h4"/></svg>
           <span>__PORTAL_FILTER__</span>
@@ -3317,6 +3433,14 @@ __APP_SHELL_CSS__
   </header>
 
   <div class="br-portal-controls">
+    <div class="br-organize-bar" id="organizeBar">
+      <select id="portalSort" aria-label="__PORTAL_SORT__"></select>
+      <select id="portalGroup" aria-label="__PORTAL_GROUP__"></select>
+      <select id="portalSmartList" aria-label="__PORTAL_SMART_SELECT__"></select>
+      <button type="button" id="portalSmartSave" title="__PORTAL_SMART_SAVE__" aria-label="__PORTAL_SMART_SAVE__">__PORTAL_SMART_SAVE__</button>
+      <button type="button" id="portalSmartApply" title="__PORTAL_SMART_APPLY__" aria-label="__PORTAL_SMART_APPLY__">__PORTAL_SMART_APPLY__</button>
+      <button type="button" id="portalSmartDelete" title="__PORTAL_SMART_DELETE__" aria-label="__PORTAL_SMART_DELETE__">__PORTAL_SMART_DELETE__</button>
+    </div>
     <div class="br-search-wrap">
       <svg class="br-search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
       <input type="search" id="searchInput" placeholder="__PORTAL_SEARCH__">
@@ -3334,6 +3458,14 @@ __APP_SHELL_CSS__
       <button type="button" id="localManageExit">__PORTAL_CANCEL__</button>
     </div>
   </div>
+
+  <section class="br-recent-section" id="recentSection" style="display:none">
+    <div class="br-recent-head">
+      <h2>__PORTAL_RECENT_TITLE__</h2>
+      <button type="button" id="recentViewAll">__PORTAL_RECENT_VIEW_ALL__</button>
+    </div>
+    <div class="br-recent-strip" id="recentStrip"></div>
+  </section>
 
   <div class="book-grid" id="bookGrid"></div>
   <div class="br-portal-empty" id="empty" style="display:none"></div>
@@ -3587,6 +3719,16 @@ __APP_SHELL_CSS__
   <iframe id="appReaderFrame" title="阅读器"></iframe>
 </div>
 
+<div id="libraryStatsModal" class="br-filter-modal">
+  <div class="br-filter-panel">
+    <div class="br-filter-head">
+      <h3>__PORTAL_STATS_TITLE__</h3>
+      <button type="button" class="br-filter-close" id="libraryStatsClose" aria-label="__PORTAL_CANCEL__">×</button>
+    </div>
+    <div id="libraryStatsBody"></div>
+  </div>
+</div>
+
 <div id="portalFilterModal" class="br-filter-modal">
   <div class="br-filter-panel">
     <div class="br-filter-head">
@@ -3685,9 +3827,51 @@ _PORTAL_JS = r"""
     /* 本地书籍管理模式：manageMode=true 时点卡片切换选中而非打开书 */
     var manageMode = false, selectedBooks = Object.create(null);
     var portalFilter = null;
+    /* 书库组织状态只存本浏览器：离线也能用，刷新不丢（筛选 / 排序 / 分组 / 智能书单）。*/
+    var FILTER_STORE = 'br_portal_filter_v1', SORT_STORE = 'br_portal_sort_v1',
+        GROUP_STORE = 'br_portal_group_v1', SMART_STORE = 'br_portal_smartlists_v1';
+    var SORT_KEYS = ['default', 'title', 'author', 'add_date', 'file_size', 'pinyin', 'format', 'recent', 'progress'];
+    var GROUP_KEYS = ['none', 'category', 'author', 'tags'];
+    var portalSort = 'default', portalGroup = 'none', smartLists = [];
+    var modalReturnFocus = null;
+
+    function readStore(key, fallback) {
+        try {
+            var raw = window.localStorage.getItem(key);
+            return raw ? JSON.parse(raw) : fallback;
+        } catch (e) { return fallback; }
+    }
+    function writeStore(key, value) {
+        try { window.localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+    }
+    function loadOrganizeState() {
+        portalFilter = readStore(FILTER_STORE, null);
+        portalSort = SORT_KEYS.indexOf(readStore(SORT_STORE, 'default')) >= 0
+            ? readStore(SORT_STORE, 'default') : 'default';
+        portalGroup = GROUP_KEYS.indexOf(readStore(GROUP_STORE, 'none')) >= 0
+            ? readStore(GROUP_STORE, 'none') : 'none';
+        var lists = readStore(SMART_STORE, []);
+        smartLists = Object.prototype.toString.call(lists) === '[object Array]' ? lists : [];
+    }
 
     function $(id) { return document.getElementById(id); }
     function setTip(text) { var el = $('tip'); if (el) { el.textContent = text || ''; } }
+    function withBusy(btn, fn) {
+        if (!btn || btn.disabled) { return; }
+        btn.disabled = true;
+        btn.setAttribute('aria-busy', 'true');
+        var restoreFocus = document.activeElement === btn;
+        var done = function () {
+            btn.disabled = false;
+            btn.removeAttribute('aria-busy');
+            if (restoreFocus && btn.focus) { btn.focus(); }
+        };
+        try {
+            var ret = fn();
+            if (ret && typeof ret.then === 'function') { ret.then(done, done); }
+            else { window.setTimeout(done, 200); }
+        } catch (e) { done(); throw e; }
+    }
     function safe(fn) { try { return fn(); } catch (e) { return null; } }
     /* 后端公开标识固定为 20 位十六进制（book_identity.book_key_for_path）。
        旧版阅读页只注入 __BR_BOOK_FILE_PATH__、没注入 __BR_BOOK_KEY__ 时，
@@ -3761,7 +3945,28 @@ _PORTAL_JS = r"""
             el.className = 'br-net-badge ' + (netOnline ? 'online' : 'offline');
         });
         var tip = $('tip');
-        if (tip) { tip.textContent = netOnline ? L.portal_online_tip : L.portal_offline_tip; }
+        if (tip) {
+            var current = tip.textContent.trim();
+            var loading = L.portal_loading || '加载中';
+            var isStatusTip = !current || current === L.portal_online_tip
+                || current === L.portal_offline_tip || current.indexOf(loading) >= 0;
+            if (isStatusTip) { tip.textContent = netOnline ? L.portal_online_tip : L.portal_offline_tip; }
+        }
+    }
+    function isStatusTipText(text) {
+        var current = String(text || '').trim();
+        var loading = L.portal_loading || '加载中';
+        return !current || current === L.portal_online_tip || current === L.portal_offline_tip
+            || current.indexOf(loading) >= 0;
+    }
+    function setLoadingTip() {
+        var tip = $('tip');
+        if (tip && isStatusTipText(tip.textContent)) { tip.textContent = (L.portal_loading || '加载中') + '…'; }
+    }
+    function restoreTipAfterLoad() {
+        var tip = $('tip');
+        var loading = L.portal_loading || '加载中';
+        if (tip && tip.textContent.indexOf(loading) >= 0) { paintNet(); }
     }
     function checkNet() {
         if (!backend()) { netOnline = false; paintNet(); return Promise.resolve(false); }
@@ -3798,6 +4003,7 @@ _PORTAL_JS = r"""
         return 'any';
     }
     function openPortalFilter() {
+        modalReturnFocus = document.activeElement;
         var f = portalFilter || {};
         pfSetRadio('pfAuthor', f.author || 'any');
         pfSetRadio('pfTags', f.tags || 'any');
@@ -3832,10 +4038,14 @@ _PORTAL_JS = r"""
     }
     function closePortalFilter() {
         var modal = $('portalFilterModal');
-        if (modal) { modal.classList.remove('open'); }
+        if (!modal || !modal.classList.contains('open')) { return; }
+        modal.classList.remove('open');
+        if (modalReturnFocus && document.contains(modalReturnFocus) && modalReturnFocus.focus) { modalReturnFocus.focus(); }
+        modalReturnFocus = null;
     }
     function resetPortalFilter() {
         portalFilter = null;
+        writeStore(FILTER_STORE, null);
         closePortalFilter();
         loadBooks(1);
     }
@@ -3856,10 +4066,13 @@ _PORTAL_JS = r"""
             added_after: $('portalFilterAfter').value,
             added_before: $('portalFilterBefore').value
         };
+        writeStore(FILTER_STORE, portalFilter);
         closePortalFilter();
         loadBooks(1);
     }
-    document.addEventListener('keydown', function (e) { if (e.key === 'Escape') { closePortalFilter(); } });
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') { closePortalFilter(); closeLibraryStats(); }
+    });
     // 弹窗按钮使用内联 onclick，需要把处理函数挂到全局作用域
     window.openPortalFilter = openPortalFilter;
     window.closePortalFilter = closePortalFilter;
@@ -3942,8 +4155,210 @@ _PORTAL_JS = r"""
             /* 最后兜底：file:// 生成页内嵌的书单（离线生成时写入的真实服务端书） */
             if (!list.length && OFFLINE_BOOKS && OFFLINE_BOOKS.length) { list = OFFLINE_BOOKS.slice(); }
             render(sliceLocal(list), total);
+            renderRecentStrip();
         });
     }
+    /* ---------- 继续阅读：最近有进度的书，一击回到上次位置 ---------- */
+    function renderRecentFromBooks(list) {
+        var section = $('recentSection'), strip = $('recentStrip');
+        if (!section || !strip) { return; }
+        var items = (list || []).filter(function (b) {
+            return b && Number(b.reading_progress || 0) > 0;
+        }).sort(function (a, b) {
+            return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+        }).slice(0, 6);
+        strip.innerHTML = '';
+        items.forEach(function (b) { strip.appendChild(makeCard(b)); });
+        section.style.display = items.length ? 'block' : 'none';
+    }
+
+    function renderRecentStrip() {
+        var section = $('recentSection'), strip = $('recentStrip');
+        if (!section || !strip) { return; }
+        var emptyEl = $('empty');
+        if (mode !== 'local' && emptyEl && window.getComputedStyle(emptyEl).display !== 'none') {
+            section.style.display = 'none';
+            return;
+        }
+        if (mode === 'history') { section.style.display = 'none'; return; }
+        if (mode === 'local') {
+            var hist = safe(function () { return window.BRDataSource.local.history() || []; }) || [];
+            var items = hist.slice(0, 6).map(function (h) {
+                return {
+                    book_key: String(h.bookId || h.id || ''),
+                    title: String(h.title || ''),
+                    author: '',
+                    reading_progress: 0,
+                    reader_url: String(h.reader_url || '')
+                };
+            }).filter(function (b) { return b.book_key; });
+            strip.innerHTML = '';
+            items.forEach(function (b) { strip.appendChild(makeCard(b)); });
+            section.style.display = items.length ? 'block' : 'none';
+            return;
+        }
+        if (!window.BRDataSource || !window.BRDataSource.http) { return; }
+        window.BRDataSource.http.bookIndex().then(function (d) {
+            if (typeof d === 'string') { d = safe(function () { return JSON.parse(d); }) || {}; }
+            renderRecentFromBooks(pickItems(d));
+        }).catch(function () { section.style.display = 'none'; });
+    }
+
+    /* ---------- 整理与分组：全量索引排序 / 分组 + 智能书单 ---------- */
+    function sortItems(items) {
+        var arr = (items || []).slice();
+        if (portalSort === 'recent') {
+            arr.sort(function (a, b) {
+                return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+            });
+        } else if (portalSort === 'progress') {
+            arr.sort(function (a, b) {
+                return Number(b.reading_progress || 0) - Number(a.reading_progress || 0);
+            });
+        } else if (portalSort !== 'default') {
+            arr.sort(function (a, b) {
+                var x = a[portalSort] == null ? '' : a[portalSort];
+                var y = b[portalSort] == null ? '' : b[portalSort];
+                if (portalSort === 'file_size') { return Number(y) - Number(x); }
+                return String(x).localeCompare(String(y), 'zh-CN');
+            });
+        }
+        return arr;
+    }
+
+    function groupKeyOf(book) {
+        if (portalGroup === 'category') {
+            var cats = String(book.categories || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+            return cats.length ? cats[0] : (L.portal_no_category || '无分类');
+        }
+        if (portalGroup === 'author') {
+            return String(book.author || '').trim() || (L.portal_unknown_author || '未知作者');
+        }
+        if (portalGroup === 'tags') {
+            var tags = String(book.tags || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+            return tags.length ? tags[0] : (L.portal_no_tags || '无标签');
+        }
+        return '';
+    }
+
+    function renderGrouped(items) {
+        var grid = $('bookGrid');
+        if (!grid) { return; }
+        grid.innerHTML = '';
+        var sorted = sortItems(items), groups = Object.create(null), order = [];
+        sorted.forEach(function (b) {
+            var key = groupKeyOf(b) || (L.portal_ungrouped || '未分组');
+            if (!groups[key]) { groups[key] = []; order.push(key); }
+            groups[key].push(b);
+        });
+        order.forEach(function (key) {
+            var head = document.createElement('div');
+            head.className = 'br-group-head';
+            head.textContent = key + ' (' + groups[key].length + ')';
+            grid.appendChild(head);
+            groups[key].forEach(function (b) { grid.appendChild(makeCard(b)); });
+        });
+        var count = $('bookCount');
+        if (count) { count.textContent = (L.portal_found || '%d').replace('%d', sorted.length); }
+        var pager = $('pager');
+        if (pager) { pager.style.display = 'none'; }
+        var empty = $('empty');
+        if (empty) { empty.style.display = sorted.length ? 'none' : 'flex'; }
+    }
+
+    function loadOrganizedBooks() {
+        setLoadingTip();
+        return window.BRDataSource.http.bookIndex().then(function (d) {
+            if (typeof d === 'string') { d = safe(function () { return JSON.parse(d); }) || {}; }
+            var list = pickItems(d);
+            if (keyword) {
+                var kw = keyword.toLowerCase();
+                list = list.filter(function (b) {
+                    return String(b.title || b.novel_title || b.name || '').toLowerCase().indexOf(kw) >= 0;
+                });
+            }
+            renderGrouped(list);
+            renderRecentStrip();
+            restoreTipAfterLoad();
+        }).catch(function () {
+            setTip(L.portal_group_failed || '分组加载失败');
+        });
+    }
+
+    function refreshSmartListOptions() {
+        var sel = $('portalSmartList');
+        if (!sel) { return; }
+        sel.innerHTML = '';
+        var emptyOption = document.createElement('option');
+        emptyOption.value = '';
+        emptyOption.textContent = L.portal_smart_select || '选择书单';
+        sel.appendChild(emptyOption);
+        smartLists.forEach(function (item) {
+            var option = document.createElement('option');
+            option.value = item.name;
+            option.textContent = item.name;
+            sel.appendChild(option);
+        });
+    }
+
+    function applyOrganizeControls() {
+        var sortSel = $('portalSort'), groupSel = $('portalGroup');
+        if (sortSel && !sortSel.options.length) {
+            SORT_KEYS.forEach(function (key) {
+                var option = document.createElement('option');
+                option.value = key;
+                option.textContent = L['portal_sort_' + key] || key;
+                sortSel.appendChild(option);
+            });
+        }
+        if (groupSel && !groupSel.options.length) {
+            GROUP_KEYS.forEach(function (key) {
+                var option = document.createElement('option');
+                option.value = key;
+                option.textContent = L['portal_group_' + key] || key;
+                groupSel.appendChild(option);
+            });
+        }
+        if (sortSel) { sortSel.value = portalSort; }
+        if (groupSel) { groupSel.value = portalGroup; }
+        refreshSmartListOptions();
+    }
+
+    function saveSmartList() {
+        var name = window.prompt(L.portal_smart_name || '书单名称', '');
+        if (!name) { return; }
+        smartLists = smartLists.filter(function (x) { return x.name !== name; });
+        smartLists.push({ name: name, filter: portalFilter, sort: portalSort });
+        writeStore(SMART_STORE, smartLists);
+        refreshSmartListOptions();
+        var sel = $('portalSmartList');
+        if (sel) { sel.value = name; }
+        setTip((L.portal_smart_saved || '已保存书单') + '：' + name);
+    }
+
+    function applySmartList() {
+        var sel = $('portalSmartList');
+        var name = sel ? sel.value : '';
+        var found = smartLists.filter(function (x) { return x.name === name; })[0];
+        if (!found) { return; }
+        portalFilter = found.filter || null;
+        portalSort = SORT_KEYS.indexOf(found.sort) >= 0 ? found.sort : 'default';
+        writeStore(FILTER_STORE, portalFilter);
+        writeStore(SORT_STORE, portalSort);
+        applyOrganizeControls();
+        loadBooks(1);
+    }
+
+    function deleteSmartList() {
+        var sel = $('portalSmartList');
+        var name = sel ? sel.value : '';
+        if (!name) { return; }
+        smartLists = smartLists.filter(function (x) { return x.name !== name; });
+        writeStore(SMART_STORE, smartLists);
+        refreshSmartListOptions();
+        setTip((L.portal_smart_deleted || '已删除书单') + '：' + name);
+    }
+
     function loadBooks(targetPage) {
         if (typeof targetPage === 'number') { page = Math.max(1, targetPage); }
         keyword = keywordOf();
@@ -3960,7 +4375,11 @@ _PORTAL_JS = r"""
                 netOnline = false; paintNet();
                 return renderOfflineFallback(seq);
             }
-            return window.BRDataSource.http.listBooks(page, PAGE_SIZE, keyword, portalFilter)
+            setLoadingTip();
+            if (portalGroup !== 'none' || portalSort === 'recent' || portalSort === 'progress') {
+                return loadOrganizedBooks();
+            }
+            return window.BRDataSource.http.listBooks(page, PAGE_SIZE, keyword, portalFilter, portalSort)
                 .then(function (d) {
                     if (seq !== reqSeq) { return; }   /* 丢弃快速翻页/输入时的过期响应 */
                     var items = pickItems(d);
@@ -3969,6 +4388,8 @@ _PORTAL_JS = r"""
                     books = items;
                     mergeCache(items);
                     render(items, total);
+                    renderRecentStrip();
+                    restoreTipAfterLoad();
                     syncOfflineIndex();
                 })
                 .catch(function () {
@@ -4070,6 +4491,7 @@ _PORTAL_JS = r"""
         return collectLocalBooks().then(function (list) {
             offlineBooks = list;
             render(sliceLocal(list), total);
+            renderRecentStrip();
         });
     }
     function renderHistory() {
@@ -4471,9 +4893,17 @@ _PORTAL_JS = r"""
         var msg = all ? (L.portal_confirm_delete_all || '确定清除全部本地书籍？此操作不可恢复。')
                       : (L.portal_confirm_delete_selected || '确定删除选中的书籍？');
         if (!window.confirm(msg)) { return; }
+        /* 撤销快照只在内存保存本次会话：IndexedDB 里的 Blob 不能序列化到 localStorage。
+           必须取原始记录（含 id 主键），不能用 collectLocalBooks() 的展示用精简对象。*/
+        var snapshot = [];
         /* 主删除只操作 books store：book_index 在部分旧库并未创建，
            若与 books 放进同一 readwrite 事务，NotFoundError 会让整笔删除回滚。 */
-        return window.BRDataSource.local.openDB().then(function (db) {
+        return window.BRDataSource.local.listBooks().then(function (records) {
+            snapshot = (records || []).filter(function (r) {
+                return all || list.indexOf(String(r.book_key || r.id || '')) >= 0;
+            });
+            return window.BRDataSource.local.openDB();
+        }).then(function (db) {
             return new Promise(function (resolve) {
                 var tx = db.transaction(STORE, 'readwrite');
                 var store = tx.objectStore(STORE);
@@ -4484,11 +4914,17 @@ _PORTAL_JS = r"""
                 tx.onabort = function () { resolve(false); };
             }).then(function (ok) { db.close(); return ok; });
         }).then(function (ok) {
+            /* 删除改了 books store，失效 listBooks 缓存，避免切回本地 tab 显示已删书。 */
+            window.BRDataSource.local.invalidateBooks();
             /* 网络书单索引是可选缓存：存在才清理，失败也不影响本地书删除结果。 */
             pruneLocalIndex(all, list);
             selectedBooks = Object.create(null);
             setManageMode(false);
-            setTip(ok ? (L.portal_cleared || '已清除') : (L.upload_failed || '操作失败'));
+            if (ok) {
+                undoTrash = { books: snapshot, at: Date.now() };
+            }
+            setTip(ok ? ((L.portal_cleared || '已清除') + (L.portal_undo_hint || '（可点“撤销删除”恢复）'))
+                      : (L.upload_failed || '操作失败'));
         }).catch(function () { setTip(L.upload_failed || '操作失败'); });
     }
     function deleteHistoryBooks(keys, all) {
@@ -4745,7 +5181,242 @@ _PORTAL_JS = r"""
         reader.readAsText(file);
     }
 
+    /* ---------- 数据流转：书库备份 / 恢复 + 本地删除撤销（仅本次会话） ---------- */
+    var undoTrash = null;
+
+    function exportLibraryBackup() {
+        statsSource().then(function (list) {
+            var hist = safe(function () { return window.BRDataSource.local.history() || []; }) || [];
+            var payload = {
+                type: 'newreader-library-backup', version: 1,
+                exported_at: new Date().toISOString(),
+                books: (list || []).map(function (b) {
+                    return {
+                        book_key: b.book_key || b.id || '',
+                        title: b.title || b.novel_title || b.name || '',
+                        author: b.author || '', categories: b.categories || '', tags: b.tags || '',
+                        format: b.format || '', file_size: Number(b.file_size || 0),
+                        reading_progress: Number(b.reading_progress || 0),
+                        updated_at: b.updated_at || '', device_name: b.device_name || ''
+                    };
+                }),
+                organize: { filter: portalFilter, sort: portalSort, group: portalGroup, smartLists: smartLists },
+                history: hist
+            };
+            downloadNotes(JSON.stringify(payload, null, 2), 'newreader_library_backup.json', 'application/json');
+            setTip((L.portal_backup_exported || '已导出备份') + '：' + payload.books.length);
+        }).catch(function () { setTip(L.portal_backup_failed || '备份失败'); });
+    }
+
+    function importLibraryBackup(file) {
+        return new Promise(function (resolve) {
+            var reader = new FileReader();
+            reader.onload = function () {
+                var data;
+                try { data = JSON.parse(reader.result); } catch (e) { setTip(L.portal_backup_invalid || '备份文件无效'); resolve(false); return; }
+                if (!data || data.type !== 'newreader-library-backup') {
+                    setTip(L.portal_backup_invalid || '备份文件无效');
+                    resolve(false);
+                    return;
+                }
+                var org = data.organize || {};
+                if (org.filter) { portalFilter = org.filter; writeStore(FILTER_STORE, portalFilter); }
+                if (SORT_KEYS.indexOf(org.sort) >= 0) { portalSort = org.sort; writeStore(SORT_STORE, portalSort); }
+                if (GROUP_KEYS.indexOf(org.group) >= 0) { portalGroup = org.group; writeStore(GROUP_STORE, portalGroup); }
+                if (Object.prototype.toString.call(org.smartLists) === '[object Array]') {
+                    smartLists = org.smartLists;
+                    writeStore(SMART_STORE, smartLists);
+                }
+                var added = 0;
+                if (Object.prototype.toString.call(data.history) === '[object Array]') {
+                    var ds = window.BRDataSource.local;
+                    var current = safe(function () { return ds.history() || []; }) || [];
+                    var seen = {};
+                    current.forEach(function (h) { seen[String(h.bookId || h.id || '')] = 1; });
+                    data.history.forEach(function (h) {
+                        var key = String(h.bookId || h.id || '');
+                        if (!key || seen[key]) { return; }
+                        current.push(h); seen[key] = 1; added++;
+                    });
+                    ds.saveHistory(current.slice(0, 50));
+                }
+                applyOrganizeControls();
+                loadBooks(1);
+                setTip((L.portal_backup_imported || '已恢复备份') + '：' + added);
+                resolve(true);
+            };
+            reader.onerror = function () { setTip(L.portal_backup_invalid || '备份文件无效'); resolve(false); };
+            reader.readAsText(file);
+        });
+    }
+
+    function undoLocalDelete() {
+        if (!undoTrash) { setTip(L.portal_undo_none || '没有可撤销的删除'); return; }
+        var books = undoTrash.books;
+        window.BRDataSource.local.openDB().then(function (db) {
+            return new Promise(function (resolve) {
+                var tx = db.transaction(STORE, 'readwrite');
+                var store = tx.objectStore(STORE);
+                books.forEach(function (b) { store.put(b); });
+                tx.oncomplete = function () { resolve(true); };
+                tx.onerror = function () { resolve(false); };
+                tx.onabort = function () { resolve(false); };
+            }).then(function (ok) { db.close(); return ok; });
+        }).then(function (ok) {
+            /* 撤销删除把记录写回 books store，失效缓存后 loadBooks 才能看到恢复的书。 */
+            window.BRDataSource.local.invalidateBooks();
+            undoTrash = null;
+            setTip(ok ? (L.portal_undo_done || '已撤销删除') : (L.upload_failed || '恢复失败'));
+            loadBooks(1);
+        }).catch(function () { setTip(L.upload_failed || '恢复失败'); });
+    }
+
+    /* ---------- 统计与健康：全量公开索引在浏览器端算数，不下发路径 ---------- */
+    function statsSource() {
+        if (mode === 'local') { return collectLocalBooks(); }
+        if (mode === 'history') { return Promise.resolve([]); }
+        return window.BRDataSource.http.bookIndex().then(function (d) {
+            if (typeof d === 'string') { d = safe(function () { return JSON.parse(d); }) || {}; }
+            return pickItems(d);
+        });
+    }
+
+    function normalizeTitleForStats(title) {
+        return String(title || '').toLowerCase()
+            .replace(/[\s，。！？、；：""''（）《》\-_.,!?;:'"()\[\]]+/g, '');
+    }
+
+    function computeLibraryStats(list) {
+        var cats = {}, authors = {}, byTitle = {}, missing = [], size = 0, progressing = 0;
+        (list || []).forEach(function (b) {
+            var cat = String(b.categories || '').split(',')[0].trim();
+            if (cat) { cats[cat] = 1; }
+            var author = String(b.author || '').trim();
+            if (author) { authors[author] = 1; }
+            var key = normalizeTitleForStats(b.title || b.novel_title || b.name);
+            if (key) { (byTitle[key] = byTitle[key] || []).push(b); }
+            var noFile = mode === 'local' ? b._hasPath === false : Number(b.file_size || 0) <= 0;
+            if (noFile) { missing.push(b); }
+            size += Number(b.file_size || 0);
+            if (Number(b.reading_progress || 0) > 0) { progressing++; }
+        });
+        var duplicates = Object.keys(byTitle).map(function (key) {
+            return byTitle[key];
+        }).filter(function (group) { return group.length > 1; });
+        return {
+            total: (list || []).length,
+            categories: Object.keys(cats).length,
+            authors: Object.keys(authors).length,
+            sizeMB: (size / 1048576).toFixed(1),
+            progressing: progressing,
+            missing: missing,
+            duplicates: duplicates
+        };
+    }
+
+    function renderLibraryStats(stats) {
+        var body = $('libraryStatsBody');
+        if (!body) { return; }
+        var rows = [
+            [L.portal_stats_total || '总藏书', stats.total],
+            [L.portal_stats_categories || '分类数', stats.categories],
+            [L.portal_stats_authors || '作者数', stats.authors],
+            [L.portal_stats_size || '总大小（MB）', stats.sizeMB],
+            [L.portal_stats_progressing || '有进度的书', stats.progressing],
+            [L.portal_stats_missing || '文件缺失', stats.missing.length],
+            [L.portal_stats_duplicates || '疑似重复', stats.duplicates.length]
+        ];
+        var html = rows.map(function (row) {
+            return '<div class="br-stats-row"><span>' + row[0] + '</span><strong>' + row[1] + '</strong></div>';
+        }).join('');
+        function names(list) {
+            return list.slice(0, 5).map(function (b) {
+                return String(b.title || b.novel_title || b.name || '');
+            }).join('、');
+        }
+        if (stats.missing.length) {
+            html += '<p class="br-stats-note">' + (L.portal_stats_missing_hint || '文件缺失：') + names(stats.missing) + '</p>';
+        }
+        if (stats.duplicates.length) {
+            html += '<p class="br-stats-note">' + (L.portal_stats_duplicate_hint || '疑似重复：') +
+                stats.duplicates.slice(0, 5).map(function (g) {
+                    return names(g) + ' (' + g.length + ')';
+                }).join('；') + '</p>';
+        }
+        if (!stats.missing.length && !stats.duplicates.length) {
+            html += '<p class="br-stats-note">' + (L.portal_stats_none || '未发现异常') + '</p>';
+        }
+        body.innerHTML = html;
+    }
+
+    function openLibraryStats() {
+        var modal = $('libraryStatsModal');
+        if (!modal) { return; }
+        modalReturnFocus = document.activeElement;
+        modal.classList.add('open');
+        statsSource().then(function (list) {
+            renderLibraryStats(computeLibraryStats(list));
+        }).catch(function () {
+            var body = $('libraryStatsBody');
+            if (body) { body.textContent = L.portal_stats_failed || '统计加载失败'; }
+        });
+    }
+
+    function closeLibraryStats() {
+        var modal = $('libraryStatsModal');
+        if (!modal || !modal.classList.contains('open')) { return; }
+        modal.classList.remove('open');
+        if (modalReturnFocus && document.contains(modalReturnFocus) && modalReturnFocus.focus) { modalReturnFocus.focus(); }
+        modalReturnFocus = null;
+    }
+
     function bind() {
+        var sortSel = $('portalSort'), groupSel = $('portalGroup');
+        if (sortSel) {
+            sortSel.addEventListener('change', function () {
+                portalSort = sortSel.value;
+                writeStore(SORT_STORE, portalSort);
+                loadBooks(1);
+            });
+        }
+        if (groupSel) {
+            groupSel.addEventListener('change', function () {
+                portalGroup = groupSel.value;
+                writeStore(GROUP_STORE, portalGroup);
+                loadBooks(1);
+            });
+        }
+        var smartSave = $('portalSmartSave'), smartApply = $('portalSmartApply'), smartDelete = $('portalSmartDelete');
+        if (smartSave) { smartSave.addEventListener('click', function () { withBusy(smartSave, saveSmartList); }); }
+        if (smartApply) { smartApply.addEventListener('click', function () { withBusy(smartApply, applySmartList); }); }
+        if (smartDelete) { smartDelete.addEventListener('click', function () { withBusy(smartDelete, deleteSmartList); }); }
+        var statsBtn = $('libraryStatsBtn'), statsClose = $('libraryStatsClose');
+        if (statsBtn) { statsBtn.addEventListener('click', openLibraryStats); }
+        if (statsClose) { statsClose.addEventListener('click', closeLibraryStats); }
+        var backupExport = $('backupExportBtn'), backupImport = $('backupImportBtn'), backupInput = $('backupImportInput');
+        if (backupExport) { backupExport.addEventListener('click', function () { withBusy(backupExport, exportLibraryBackup); }); }
+        if (backupImport && backupInput) {
+            backupImport.addEventListener('click', function () { backupInput.click(); });
+            backupInput.addEventListener('change', function () {
+                if (backupInput.files && backupInput.files[0]) {
+                    withBusy(backupImport, function () { return importLibraryBackup(backupInput.files[0]); });
+                }
+                backupInput.value = '';
+            });
+        }
+        var undoBtn = $('undoDeleteBtn');
+        if (undoBtn) { undoBtn.addEventListener('click', function () { withBusy(undoBtn, undoLocalDelete); }); }
+        var recentAll = $('recentViewAll');
+        if (recentAll) {
+            recentAll.addEventListener('click', function () {
+                portalSort = 'recent';
+                writeStore(SORT_STORE, portalSort);
+                applyOrganizeControls();
+                loadBooks(1);
+                var grid = $('bookGrid');
+                if (grid && grid.scrollIntoView) { grid.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+            });
+        }
         $('refreshBtn').addEventListener('click', function () { loadBooks(1); });
         var exportBtn = $('exportNotesBtn'), exportMdBtn = $('exportNotesMdBtn');
         var importBtn = $('importNotesBtn'), importInput = $('importNotesInput');
@@ -4894,6 +5565,8 @@ _PORTAL_JS = r"""
            旧实现在 autoBook/start() 命中后直接 return，跳过了 bind()/loadBooks()，
            导致从阅读页返回书库时三个 tab 全空、必须整页刷新。初始化只渲染
            书库 DOM（bookGrid），与 reader 视图互不干扰，可安全提前。 */
+        loadOrganizeState();
+        applyOrganizeControls();
         bind();
         restartAutoRefresh();
         paintNet();
@@ -4903,6 +5576,11 @@ _PORTAL_JS = r"""
         checkNet();
         setMode(mode);
         loadOfflineBooks();
+        /* 预热本地书列表缓存：init 时后台读一次全量，用户首次切到本地 tab 直接命中，
+           不再重复执行昂贵的 getAll()（每条记录含完整正文/blob）。 */
+        if (window.BRDataSource && window.BRDataSource.local) {
+            window.BRDataSource.local.listBooks();
+        }
         if ('serviceWorker' in navigator && (location.protocol === 'http:' || location.protocol === 'https:')) {
             navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(function () {});
         }
@@ -4993,6 +5671,19 @@ def build_portal_html(locale: Optional[str] = None, secret: str = "",
         "__PORTAL_LOCAL_BOOKS__": labels["portal_local_books"],
         "__PORTAL_NETWORK_BOOKS__": labels["portal_network_books"],
         "__PORTAL_FILTER__": labels["portal_filter"],
+        "__PORTAL_SORT__": labels["portal_sort"],
+        "__PORTAL_GROUP__": labels["portal_group"],
+        "__PORTAL_SMART_SELECT__": labels["portal_smart_select"],
+        "__PORTAL_SMART_SAVE__": labels["portal_smart_save"],
+        "__PORTAL_SMART_APPLY__": labels["portal_smart_apply"],
+        "__PORTAL_SMART_DELETE__": labels["portal_smart_delete"],
+        "__PORTAL_RECENT_TITLE__": labels["portal_recent_title"],
+        "__PORTAL_RECENT_VIEW_ALL__": labels["portal_recent_view_all"],
+        "__PORTAL_STATS__": labels["portal_stats"],
+        "__PORTAL_STATS_TITLE__": labels["portal_stats_title"],
+        "__PORTAL_BACKUP_EXPORT__": labels["portal_backup_export"],
+        "__PORTAL_BACKUP_IMPORT__": labels["portal_backup_import"],
+        "__PORTAL_UNDO_DELETE__": labels["portal_undo_delete"],
         "__PORTAL_FILTER_TITLE__": labels["portal_filter_title"],
         "__PORTAL_FILTER_DESC__": labels["portal_filter_desc"],
         "__PORTAL_FILTER_CATEGORIES__": labels["portal_filter_categories"],

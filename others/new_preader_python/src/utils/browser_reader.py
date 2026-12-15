@@ -133,9 +133,20 @@ class ReaderContentChunks:
       });
     }
   };
-  /* 每次追加片段后重建章节目录；generateTOC 自身清空 tocList，幂等。 */
-  window.brOnChunkLoaded = function(){
-    try { if (typeof generateTOC === 'function') generateTOC(); } catch(e) {}
+  /* 目录重建去重：末片立即重建，中间片合并到 80ms 尾随帧；generateTOC 自身清空 tocList，幂等。 */
+  var tocRebuildTimer = null;
+  window.brOnChunkLoaded = function(loaded, total){
+    var isLast = typeof loaded === 'number' && typeof total === 'number' && loaded >= total;
+    if (isLast) {
+      if (tocRebuildTimer !== null) { clearTimeout(tocRebuildTimer); tocRebuildTimer = null; }
+      try { if (typeof generateTOC === 'function') generateTOC(); } catch(e) {}
+      return;
+    }
+    if (tocRebuildTimer !== null) return;
+    tocRebuildTimer = setTimeout(function(){
+      tocRebuildTimer = null;
+      try { if (typeof generateTOC === 'function') generateTOC(); } catch(e) {}
+    }, 80);
   };
   if ('IntersectionObserver' in window) {
     try {
@@ -502,7 +513,14 @@ EXTRA_READER_JS = r"""
     var pct = h > 0 ? (window.scrollY / h) * 100 : 0;
     progressBar.style.width = pct + '%';
   }
-  window.addEventListener('scroll', updateProgressBar, { passive:true });
+  var progressBarScrollTimer = null;
+  window.addEventListener('scroll', function(){
+    if (progressBarScrollTimer !== null) return;
+    progressBarScrollTimer = setTimeout(function(){
+      progressBarScrollTimer = null;
+      updateProgressBar();
+    }, 80);
+  }, { passive:true });
   window.addEventListener('resize', updateProgressBar);
   updateProgressBar();
 
@@ -971,8 +989,51 @@ EXTRA_READER_JS = r"""
     sc.appendChild(rl);
   }
 
-  function escapeHtml(s){ return String(s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
   function escapeRegExp(s){ return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+  var SEARCH_RESULT_PAGE_SIZE = 200;
+
+  function buildSearchResultItem(meta, idx){
+    var item = document.createElement('div');
+    item.className = 'search-result-item';
+    item.setAttribute('data-idx', idx);
+    var idxSpan = document.createElement('span');
+    idxSpan.className = 'idx';
+    idxSpan.textContent = (idx + 1) + '.';
+    var snip = document.createElement('span');
+    snip.className = 'snip';
+    snip.appendChild(document.createTextNode((meta.start>0?'…':'') + meta.pre));
+    var b = document.createElement('b');
+    b.textContent = meta.hit;
+    snip.appendChild(b);
+    snip.appendChild(document.createTextNode(meta.post + (meta.end<meta.textLength?'…':'')));
+    item.appendChild(idxSpan);
+    item.appendChild(snip);
+    return item;
+  }
+
+  function renderSearchResultsBatch(list, untilIndex){
+    if (!list) return;
+    var matches = list.__searchMatches || [];
+    var rendered = list.__searchRendered || 0;
+    var end = Math.min(matches.length, Math.max(rendered, untilIndex + 1));
+    if (end <= rendered) return;
+    var frag = document.createDocumentFragment();
+    for (var i = rendered; i < end; i++) frag.appendChild(buildSearchResultItem(matches[i], i));
+    var more = list.querySelector('.search-result-more');
+    if (more) list.insertBefore(frag, more); else list.appendChild(frag);
+    list.__searchRendered = end;
+    if (end < matches.length) {
+      if (!more) {
+        more = document.createElement('div');
+        more.className = 'search-result-more';
+        list.appendChild(more);
+      }
+      more.textContent = '继续滚动加载更多结果（已显示 ' + end + ' / ' + matches.length + '）';
+    } else if (more && more.parentNode) {
+      more.parentNode.removeChild(more);
+    }
+  }
 
   var _prevSearchIdx = -1;
 
@@ -1001,38 +1062,60 @@ EXTRA_READER_JS = r"""
 
     searchResults = [];
     var list = document.getElementById('searchResults');
-    if (list) list.innerHTML = '';
+    var matchMeta = [];
+    if (list) {
+      list.innerHTML = '';
+      list.__searchMatches = matchMeta;
+      list.__searchRendered = 0;
+      if (!list.__searchClickDelegated) {
+        list.__searchClickDelegated = true;
+        list.addEventListener('click', function(ev){
+          var target = ev.target && ev.target.closest ? ev.target.closest('.search-result-item') : null;
+          if (target && list.contains(target)) {
+            var idx = parseInt(target.getAttribute('data-idx'), 10);
+            if (!isNaN(idx)) gotoSearchResult(idx);
+          }
+        });
+      }
+      if (!list.__searchScrollDelegated) {
+        list.__searchScrollDelegated = true;
+        list.addEventListener('scroll', function(){
+          if (list.scrollTop + list.clientHeight >= list.scrollHeight - 120) {
+            renderSearchResultsBatch(list, (list.__searchRendered || 0) + SEARCH_RESULT_PAGE_SIZE - 1);
+          }
+        });
+      }
+    }
 
+    var re2 = new RegExp(patternStr, flags);
     nodes.forEach(function(node){
       var text = node.textContent;
-      var html = text.replace(regex, '<mark class="search-mark">$&</mark>');
-      regex.lastIndex = 0;
-      var span = document.createElement('span');
-      span.innerHTML = html;
-      node.parentNode.replaceChild(span, node);
-      var marks = span.querySelectorAll('mark.search-mark');
-      var re2 = new RegExp(patternStr, flags), mm, withinNode = 0;
+      var frag = document.createDocumentFragment();
+      var last = 0, mm;
+      re2.lastIndex = 0;
       while ((mm = re2.exec(text)) !== null) {
         var start = mm.index, end = mm.index + mm[0].length;
-        var pre = text.substring(Math.max(0, start-18), start);
-        var hit = text.substring(start, end);
-        var post = text.substring(end, Math.min(text.length, end+18));
-        var snippet = (start>0?'…':'') + escapeHtml(pre) + '<b>' + escapeHtml(hit) + '</b>' + escapeHtml(post) + (end<text.length?'…':'');
-        var markEl = marks[withinNode] || marks[marks.length-1];
-        var globalIdx = searchResults.length;
-        searchResults.push(markEl);
+        if (start > last) frag.appendChild(document.createTextNode(text.slice(last, start)));
+        var mark = document.createElement('mark');
+        mark.className = 'search-mark';
+        mark.textContent = mm[0];
+        frag.appendChild(mark);
+        searchResults.push(mark);
         if (list) {
-          var item = document.createElement('div');
-          item.className = 'search-result-item';
-          item.setAttribute('data-idx', globalIdx);
-          item.innerHTML = '<span class="idx">' + (globalIdx+1) + '.</span><span class="snip">' + snippet + '</span>';
-          item.addEventListener('click', (function(idx){ return function(){ gotoSearchResult(idx); }; })(globalIdx));
-          list.appendChild(item);
+          matchMeta.push({
+            start: start, end: end, textLength: text.length,
+            pre: text.substring(Math.max(0, start-18), start),
+            hit: text.substring(start, end),
+            post: text.substring(end, Math.min(text.length, end+18))
+          });
         }
-        withinNode++;
+        last = end;
         if (mm.index === re2.lastIndex) re2.lastIndex++;
       }
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      node.parentNode.replaceChild(frag, node);
     });
+    if (list) renderSearchResultsBatch(list, SEARCH_RESULT_PAGE_SIZE - 1);
 
     if (list) list.classList.toggle('show', searchResults.length > 0);
     var cnt = document.getElementById('searchCount');
@@ -1040,7 +1123,7 @@ EXTRA_READER_JS = r"""
     _prevSearchIdx = -1;
     currentSearchIndex = 0;
     if (searchResults.length > 0) {
-      highlightSearchResult(0);
+      highlightSearchResult(0, { scroll: false });
     } else if (list) {
       list.innerHTML = '<div class="search-result-empty">未找到匹配内容</div>';
       list.classList.add('show');
@@ -1058,22 +1141,30 @@ EXTRA_READER_JS = r"""
   function updateActiveSearchItem(index){
     var list = document.getElementById('searchResults');
     if (!list) return;
+    renderSearchResultsBatch(list, index);
     var items = list.querySelectorAll('.search-result-item');
     for (var i=0;i<items.length;i++){
       items[i].classList.toggle('active', items[i].getAttribute('data-idx') === String(index));
     }
     var active = list.querySelector('.search-result-item.active');
-    if (active) active.scrollIntoView({ block:'nearest' });
+    if (active) {
+      var top = active.offsetTop - list.offsetTop;
+      var bottom = top + active.offsetHeight;
+      if (top < list.scrollTop) list.scrollTop = top;
+      else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
+    }
   }
 
-  window.highlightSearchResult = function(index){
+  window.highlightSearchResult = function(index, options){
     if (_prevSearchIdx >= 0 && searchResults[_prevSearchIdx]) {
       searchResults[_prevSearchIdx].style.background = 'yellow';
     }
     var result = searchResults[index];
     if (!result) return;
     result.style.background = 'orange';
-    result.scrollIntoView({ behavior:'smooth', block:'center' });
+    if (!options || options.scroll !== false) {
+      result.scrollIntoView({ behavior:'smooth', block:'center' });
+    }
     _prevSearchIdx = index;
     currentSearchIndex = index;
     updateActiveSearchItem(index);
@@ -10530,11 +10621,12 @@ class BrowserReader:
             if (!content) return;
 
             const marks = content.querySelectorAll('mark');
+            if (!marks.length) return;
             marks.forEach(mark => {{
                 const parent = mark.parentNode;
                 parent.replaceChild(document.createTextNode(mark.textContent), mark);
-                parent.normalize();
             }});
+            content.normalize();
         }}
 
         // 书签功能
@@ -10613,10 +10705,14 @@ class BrowserReader:
             const scrollableHeight = Math.max(scrollHeight - clientHeight, 1);
             const progress = Math.min(1, Math.max(0, scrollTop / scrollableHeight));
 
-            // 估算总字数
+            // 估算总字数：复用进度保存路径已建立的缓存，避免每秒扫描整篇正文
             const content = document.getElementById('content');
             if (content) {{
-                const totalWords = content.textContent.replace(/\\s+/g, '').length;
+                let totalWords = window.cachedWordCount;
+                if (!totalWords) {{
+                    totalWords = content.textContent.replace(/\\s+/g, '').length;
+                    window.cachedWordCount = totalWords;
+                }}
                 const readWords = Math.floor(totalWords * progress);
                 document.getElementById('wordCount').textContent = readWords;
 
