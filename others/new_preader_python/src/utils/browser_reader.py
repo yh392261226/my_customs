@@ -14800,225 +14800,215 @@ class BrowserReader:
             return BrowserReader._read_binary_book(file_path, pdf_password)
 
         try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                content = f.read()
+            # 统一走编码检测工具：支持 UTF-8/GBK/Big5/UTF-16(BOM) 等，
+            # 终端阅读器即用此入口，避免浏览器侧因 UTF-16 等编码读不出正文。
+            from src.utils.file_helpers import read_text_file
+            content = read_text_file(file_path)
+            if content is None or content == '':
+                return f'<p>无法读取文件：{file_path}</p>'
 
-                # 根据文件扩展名处理内容
-                if ext == '.txt':
-                    # TXT文件：智能识别章节标题并转换为HTML
-                    paragraphs = content.split('\n')
-                    html_content = ''
+            # 根据文件扩展名处理内容
+            if ext == '.txt':
+                # TXT文件：智能识别章节标题并转换为HTML
+                paragraphs = content.split('\n')
+                html_content = ''
 
-                    # 常见的章节标题模式
-                    chapter_patterns = [
-                        r'^第[零一二三四五六七八九十百千万\d]+\\s*[章节回篇部页]',  # 添加了 \\s* 以匹配可能存在的空格
-                        r'^Chapter\\s*\\d+',
-                        r'^Part\\s*\\d+',
-                        r'^第\\d+\\s*[章节回篇部页]',  # 添加了 \\s* 以匹配可能存在的空格
-                        r'^[（\(]\s*\d+\s*[）\)]',          # (12) / （12） 括号章节（可带描述）
-                        r'^\[\d+\]',                        # [12] 方括号章节（可带描述）
-                        r'^\d+[\.、)\）]\s*\S',             # 12. / 12、 / 12) 带描述的章节
-                        r'^[零一二三四五六七八九十百千万]+、',
-                        r'^[一二三四五六七八九十]+、',
-                        r'^\\d+[\\.、\\s]+[^\\s]+',
-                        r'^卷[一二三四五六七八九十百千万\\d]+',
-                        r'^篇[一二三四五六七八九十百千万\\d]+',
-                        r'^序\\s*[言章篇页]',
-                        r'^前\\s*言',
-                        r'^引\\s*言',
-                        r'^楔\\s*子',
-                        r'^尾声',
-                        r'^后记',
-                        r'^【.*】',
-                        r'^\\[.*\\]',
-                        r'^<.*>',
-                        r'^=+\\s*.*\\s*=+',  # Markdown风格的h1
-                        r'^-+\\s*.*\\s*-',   # Markdown风格的h2
-                    ]
+                # 常见的章节标题模式
+                chapter_patterns = [
+                    r'^第[零一二三四五六七八九十百千万\d]+\\s*[章节回篇部页]',  # 添加了 \\s* 以匹配可能存在的空格
+                    r'^Chapter\\s*\\d+',
+                    r'^Part\\s*\\d+',
+                    r'^第\\d+\\s*[章节回篇部页]',  # 添加了 \\s* 以匹配可能存在的空格
+                    r'^[（\(]\s*\d+\s*[）\)]',          # (12) / （12） 括号章节（可带描述）
+                    r'^\[\d+\]',                        # [12] 方括号章节（可带描述）
+                    r'^\d+[\.、)\）]\s*\S',             # 12. / 12、 / 12) 带描述的章节
+                    r'^[零一二三四五六七八九十百千万]+、',
+                    r'^[一二三四五六七八九十]+、',
+                    r'^\\d+[\\.、\\s]+[^\\s]+',
+                    r'^卷[一二三四五六七八九十百千万\\d]+',
+                    r'^篇[一二三四五六七八九十百千万\\d]+',
+                    r'^序\\s*[言章篇页]',
+                    r'^前\\s*言',
+                    r'^引\\s*言',
+                    r'^楔\\s*子',
+                    r'^尾声',
+                    r'^后记',
+                    r'^【.*】',
+                    r'^\\[.*\\]',
+                    r'^<.*>',
+                    r'^=+\\s*.*\\s*=+',  # Markdown风格的h1
+                    r'^-+\\s*.*\\s*-',   # Markdown风格的h2
+                ]
 
-                    import re
+                import re
 
-                    for para in paragraphs:
-                        para = para.strip()
-                        if not para:
-                            continue
+                for para in paragraphs:
+                    para = para.strip()
+                    if not para:
+                        continue
 
+                    # 检查是否是章节标题
+                    is_chapter = False
+                    for pattern in chapter_patterns:
+                        if re.match(pattern, para, re.IGNORECASE):
+                            # 判断标题级别
+                            if re.match(r'^第[零一二三四五六七八九十百千万\d]+\\s*[章节回篇部页]', para) or re.match(r'^Chapter\\s*\\d+', para, re.IGNORECASE) or re.match(r'^卷[一二三四五六七八九十百千万\\d]+', para):
+                                html_content += f'<h1>{para}</h1>'
+                            elif re.match(r'^第\\d+\\s*[章节回篇部页]', para) or re.match(r'^Part\\s*\\d+', para, re.IGNORECASE) or re.match(r'^篇[一二三四五六七八九十百千万\\d]+', para):
+                                html_content += f'<h2>{para}</h2>'
+                            elif re.match(r'^[零一二三四五六七八九十]+、', para) or re.match(r'^[一二三四五六七八九十]+、', para):
+                                html_content += f'<h3>{para}</h3>'
+                            else:
+                                html_content += f'<h3>{para}</h3>'
+                            is_chapter = True
+                            break
+
+                    if not is_chapter:
+                        html_content += f'<p>{para}</p>'
+
+                # 如果没有识别到任何章节标题，尝试自动分段
+                if '<h1>' not in html_content and '<h2>' not in html_content and '<h3>' not in html_content:
+                    # 统计段落数量
+                    paragraph_count = html_content.count('<p>')
+                    logger.info(f'未识别到章节标题，共有 {paragraph_count} 个段落')
+
+                    # 如果段落数量大于20，尝试按照固定间隔添加章节标记
+                    if paragraph_count > 20:
+                        logger.info('段落数量较多，尝试自动分段')
+                        paragraphs_with_chapters = html_content.split('<p>')
+                        html_content_new = ''
+
+                        # 每10个段落添加一个章节标题
+                        chapter_num = 1
+                        for i, para in enumerate(paragraphs_with_chapters):
+                            if i == 0:
+                                continue  # 跳过第一个空段落
+
+                            # 每10个段落添加章节标记
+                            if (i - 1) % 10 == 0 and i > 1:
+                                html_content_new += f'<h3>章节 {chapter_num}</h3>'
+                                chapter_num += 1
+
+                            if para:
+                                html_content_new += f'<p>{para}'
+
+                        html_content = html_content_new
+
+                return html_content
+
+            elif ext == '.md':
+                # Markdown文件：智能识别章节标题并转换为HTML
+                paragraphs = content.split('\n')
+                html_content = ''
+
+                # 常见的章节标题模式
+                chapter_patterns = [
+                    r'^第[零一二三四五六七八九十百千万\d]+[章节回篇部页]',
+                    r'^Chapter\\s*\\d+',
+                    r'^Part\\s*\\d+',
+                    r'^第\\d+[章节回篇部页]',
+                    r'^[（\(]\s*\d+\s*[）\)]',          # (12) / （12） 括号章节（可带描述）
+                    r'^\[\d+\]',                        # [12] 方括号章节（可带描述）
+                    r'^\d+[\.、)\）]\s*\S',             # 12. / 12、 / 12) 带描述的章节
+                    r'^[零一二三四五六七八九十]+、',
+                    r'^[一二三四五六七八九十]+、',
+                    r'^\\d+[\\.、\\s]+[^\\s]+',
+                    r'^卷[一二三四五六七八九十百千万\\d]+',
+                    r'^篇[一二三四五六七八九十百千万\\d]+',
+                    r'^序\\s*[言章篇页]',
+                    r'^前\\s*言',
+                    r'^引\\s*言',
+                    r'^楔\\s*子',
+                    r'^尾声',
+                    r'^后记',
+                    r'^【.*】',
+                    r'^\\[.*\\]',
+                    r'^<.*>',
+                ]
+
+                import re
+
+                for line in paragraphs:
+                    line = line.strip()
+                    if not line:
+                        continue
+
+                    # 检查是否是Markdown标准标题
+                    if line.startswith('###'):
+                        # 三级标题
+                        title = line.lstrip('#').strip()
+                        html_content += f'<h3>{title}</h3>'
+                    elif line.startswith('##'):
+                        # 二级标题
+                        title = line.lstrip('#').strip()
+                        html_content += f'<h2>{title}</h2>'
+                    elif line.startswith('#'):
+                        # 一级标题
+                        title = line.lstrip('#').strip()
+                        html_content += f'<h1>{title}</h1>'
+                    else:
                         # 检查是否是章节标题
                         is_chapter = False
                         for pattern in chapter_patterns:
-                            if re.match(pattern, para, re.IGNORECASE):
+                            if re.match(pattern, line, re.IGNORECASE):
                                 # 判断标题级别
-                                if re.match(r'^第[零一二三四五六七八九十百千万\d]+\\s*[章节回篇部页]', para) or re.match(r'^Chapter\\s*\\d+', para, re.IGNORECASE) or re.match(r'^卷[一二三四五六七八九十百千万\\d]+', para):
-                                    html_content += f'<h1>{para}</h1>'
-                                elif re.match(r'^第\\d+\\s*[章节回篇部页]', para) or re.match(r'^Part\\s*\\d+', para, re.IGNORECASE) or re.match(r'^篇[一二三四五六七八九十百千万\\d]+', para):
-                                    html_content += f'<h2>{para}</h2>'
-                                elif re.match(r'^[零一二三四五六七八九十]+、', para) or re.match(r'^[一二三四五六七八九十]+、', para):
-                                    html_content += f'<h3>{para}</h3>'
+                                if re.match(r'^第[零一二三四五六七八九十百千万\d]+[章节回篇部页]', line) or re.match(r'^Chapter\\s*\\d+', line, re.IGNORECASE) or re.match(r'^卷[一二三四五六七八九十百千万\\d]+', line):
+                                    html_content += f'<h1>{line}</h1>'
+                                elif re.match(r'^第\\d+[章节回篇部页]', line) or re.match(r'^Part\\s*\\d+', line, re.IGNORECASE) or re.match(r'^篇[一二三四五六七八九十百千万\\d]+', line):
+                                    html_content += f'<h2>{line}</h2>'
+                                elif re.match(r'^[零一二三四五六七八九十]+、', line) or re.match(r'^[一二三四五六七八九十]+、', line):
+                                    html_content += f'<h3>{line}</h3>'
                                 else:
-                                    html_content += f'<h3>{para}</h3>'
+                                    html_content += f'<h3>{line}</h3>'
                                 is_chapter = True
                                 break
 
                         if not is_chapter:
-                            html_content += f'<p>{para}</p>'
-
-                    # 如果没有识别到任何章节标题，尝试自动分段
-                    if '<h1>' not in html_content and '<h2>' not in html_content and '<h3>' not in html_content:
-                        # 统计段落数量
-                        paragraph_count = html_content.count('<p>')
-                        logger.info(f'未识别到章节标题，共有 {paragraph_count} 个段落')
-
-                        # 如果段落数量大于20，尝试按照固定间隔添加章节标记
-                        if paragraph_count > 20:
-                            logger.info('段落数量较多，尝试自动分段')
-                            paragraphs_with_chapters = html_content.split('<p>')
-                            html_content_new = ''
-
-                            # 每10个段落添加一个章节标题
-                            chapter_num = 1
-                            for i, para in enumerate(paragraphs_with_chapters):
-                                if i == 0:
-                                    continue  # 跳过第一个空段落
-
-                                # 每10个段落添加章节标记
-                                if (i - 1) % 10 == 0 and i > 1:
-                                    html_content_new += f'<h3>章节 {chapter_num}</h3>'
-                                    chapter_num += 1
-
-                                if para:
-                                    html_content_new += f'<p>{para}'
-
-                            html_content = html_content_new
-
-                    return html_content
-                    
-                elif ext == '.md':
-                    # Markdown文件：智能识别章节标题并转换为HTML
-                    paragraphs = content.split('\n')
-                    html_content = ''
-
-                    # 常见的章节标题模式
-                    chapter_patterns = [
-                        r'^第[零一二三四五六七八九十百千万\d]+[章节回篇部页]',
-                        r'^Chapter\\s*\\d+',
-                        r'^Part\\s*\\d+',
-                        r'^第\\d+[章节回篇部页]',
-                        r'^[（\(]\s*\d+\s*[）\)]',          # (12) / （12） 括号章节（可带描述）
-                        r'^\[\d+\]',                        # [12] 方括号章节（可带描述）
-                        r'^\d+[\.、)\）]\s*\S',             # 12. / 12、 / 12) 带描述的章节
-                        r'^[零一二三四五六七八九十]+、',
-                        r'^[一二三四五六七八九十]+、',
-                        r'^\\d+[\\.、\\s]+[^\\s]+',
-                        r'^卷[一二三四五六七八九十百千万\\d]+',
-                        r'^篇[一二三四五六七八九十百千万\\d]+',
-                        r'^序\\s*[言章篇页]',
-                        r'^前\\s*言',
-                        r'^引\\s*言',
-                        r'^楔\\s*子',
-                        r'^尾声',
-                        r'^后记',
-                        r'^【.*】',
-                        r'^\\[.*\\]',
-                        r'^<.*>',
-                    ]
-
-                    import re
-
-                    for line in paragraphs:
-                        line = line.strip()
-                        if not line:
-                            continue
-
-                        # 检查是否是Markdown标准标题
-                        if line.startswith('###'):
-                            # 三级标题
-                            title = line.lstrip('#').strip()
-                            html_content += f'<h3>{title}</h3>'
-                        elif line.startswith('##'):
-                            # 二级标题
-                            title = line.lstrip('#').strip()
-                            html_content += f'<h2>{title}</h2>'
-                        elif line.startswith('#'):
-                            # 一级标题
-                            title = line.lstrip('#').strip()
-                            html_content += f'<h1>{title}</h1>'
-                        else:
-                            # 检查是否是章节标题
-                            is_chapter = False
-                            for pattern in chapter_patterns:
-                                if re.match(pattern, line, re.IGNORECASE):
-                                    # 判断标题级别
-                                    if re.match(r'^第[零一二三四五六七八九十百千万\d]+[章节回篇部页]', line) or re.match(r'^Chapter\\s*\\d+', line, re.IGNORECASE) or re.match(r'^卷[一二三四五六七八九十百千万\\d]+', line):
-                                        html_content += f'<h1>{line}</h1>'
-                                    elif re.match(r'^第\\d+[章节回篇部页]', line) or re.match(r'^Part\\s*\\d+', line, re.IGNORECASE) or re.match(r'^篇[一二三四五六七八九十百千万\\d]+', line):
-                                        html_content += f'<h2>{line}</h2>'
-                                    elif re.match(r'^[零一二三四五六七八九十]+、', line) or re.match(r'^[一二三四五六七八九十]+、', line):
-                                        html_content += f'<h3>{line}</h3>'
-                                    else:
-                                        html_content += f'<h3>{line}</h3>'
-                                    is_chapter = True
-                                    break
-
-                            if not is_chapter:
-                                html_content += f'<p>{line}</p>'
-
-                    # 如果没有识别到任何章节标题，尝试自动分段
-                    if '<h1>' not in html_content and '<h2>' not in html_content and '<h3>' not in html_content:
-                        # 统计段落数量
-                        paragraph_count = html_content.count('<p>')
-                        logger.info(f'未识别到章节标题，共有 {paragraph_count} 个段落')
-
-                        # 如果段落数量大于20，尝试按照固定间隔添加章节标记
-                        if paragraph_count > 20:
-                            logger.info('段落数量较多，尝试自动分段')
-                            paragraphs_with_chapters = html_content.split('<p>')
-                            html_content_new = ''
-
-                            # 每10个段落添加一个章节标题
-                            chapter_num = 1
-                            for i, para in enumerate(paragraphs_with_chapters):
-                                if i == 0:
-                                    continue  # 跳过第一个空段落
-
-                                # 每10个段落添加章节标记
-                                if (i - 1) % 10 == 0 and i > 1:
-                                    html_content_new += f'<h3>章节 {chapter_num}</h3>'
-                                    chapter_num += 1
-
-                                if para:
-                                    html_content_new += f'<p>{para}'
-
-                            html_content = html_content_new
-
-                    return html_content
-                    
-                else:
-                    # 其他格式：直接返回，将换行转换为段落
-                    lines = content.split('\n')
-                    html_content = ''
-                    for line in lines:
-                        line = line.strip()
-                        if line:
                             html_content += f'<p>{line}</p>'
-                    return html_content
-                    
-        except UnicodeDecodeError:
-            # 尝试其他编码
-            try:
-                with open(file_path, 'r', encoding='gbk') as f:
-                    content = f.read()
-                    paragraphs = content.split('\n')
-                    html_content = ''
-                    for para in paragraphs:
-                        para = para.strip()
-                        if para:
-                            html_content += f'<p>{para}</p>'
-                    return html_content
-            except Exception:
-                return f'<p>无法读取文件：{file_path}</p>'
+
+                # 如果没有识别到任何章节标题，尝试自动分段
+                if '<h1>' not in html_content and '<h2>' not in html_content and '<h3>' not in html_content:
+                    # 统计段落数量
+                    paragraph_count = html_content.count('<p>')
+                    logger.info(f'未识别到章节标题，共有 {paragraph_count} 个段落')
+
+                    # 如果段落数量大于20，尝试按照固定间隔添加章节标记
+                    if paragraph_count > 20:
+                        logger.info('段落数量较多，尝试自动分段')
+                        paragraphs_with_chapters = html_content.split('<p>')
+                        html_content_new = ''
+
+                        # 每10个段落添加一个章节标题
+                        chapter_num = 1
+                        for i, para in enumerate(paragraphs_with_chapters):
+                            if i == 0:
+                                continue  # 跳过第一个空段落
+
+                            # 每10个段落添加章节标记
+                            if (i - 1) % 10 == 0 and i > 1:
+                                html_content_new += f'<h3>章节 {chapter_num}</h3>'
+                                chapter_num += 1
+
+                            if para:
+                                html_content_new += f'<p>{para}'
+
+                        html_content = html_content_new
+
+                return html_content
+
+            else:
+                # 其他格式：直接返回，将换行转换为段落
+                lines = content.split('\n')
+                html_content = ''
+                for line in lines:
+                    line = line.strip()
+                    if line:
+                        html_content += f'<p>{line}</p>'
+                return html_content
+
         except Exception as e:
             return f'<p>读取文件时出错：{str(e)}</p>'
-    
+
     @staticmethod
     def _build_offline_library(temp_dir: str, backend_url: str = "") -> str:
         """扫描已生成的离线阅读页，生成与网络版共用 UI 的离线书库首页。"""

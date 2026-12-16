@@ -295,14 +295,17 @@ class _BookTextExtractor(HTMLParser):
 
 
 def _read_plain_text(file_path: str) -> str:
-    """按阅读器相同的编码兜底顺序读取纯文本书籍。"""
-    for encoding in ("utf-8", "gbk", "gb18030"):
-        try:
-            with open(file_path, "r", encoding=encoding) as f:
-                return f.read()
-        except UnicodeDecodeError:
-            continue
-    raise UnicodeDecodeError("unknown", b"", 0, 1, "无法识别书籍编码")
+    """读取纯文本书籍，复用终端阅读器的编码检测（UTF-8/GBK/Big5/UTF-16 等）。
+
+    与 ``BrowserReader.read_file_content()`` 共用同一入口，避免浏览器侧因
+    UTF-16(BOM) 等编码读不出正文而下载 500。检测不到可读文本时仍抛
+    ``UnicodeDecodeError``，保持下载端既有的失败语义。
+    """
+    from src.utils.file_helpers import read_text_file
+    text = read_text_file(file_path)
+    if not text:
+        raise UnicodeDecodeError("unknown", b"", 0, 1, "无法识别书籍编码")
+    return text
 
 
 def _book_to_txt(file_path: str) -> Optional[str]:

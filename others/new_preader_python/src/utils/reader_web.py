@@ -202,6 +202,12 @@ RESPONSIVE_CSS = r"""
     .br-compact .bookmark-btn, .br-web .bookmark-btn {
         top: auto !important; bottom: calc(var(--br-nav-offset) + 56px) !important; right: 68px !important;
     }
+    /* 接口状态徽标的 z-index 全局高达 99998，会盖住移动端目录/设置弹窗(3100/3000)
+       顶部的关闭按钮。手机端降到弹窗之下，并移到左侧，既不再遮挡关闭按钮，
+       也不与右上角控件争夺位置；功能不变，仍可点击查看同步面板。 */
+    .br-compact .br-sync-badge, .br-web .br-sync-badge {
+        z-index: 900 !important; top: 8px !important; right: auto !important; left: 8px !important;
+    }
     .br-compact .auto-scroll-controls, .br-web .auto-scroll-controls,
     .br-compact .speech-controls, .br-web .speech-controls {
         left: 8px !important; right: 8px !important; width: auto !important;
@@ -1943,13 +1949,16 @@ html.br-dark .br-portal .book-card{ box-shadow:0 8px 24px rgba(0,0,0,.22); }
 @media (max-width:768px){
   .br-portal .book-grid{ grid-template-columns:1fr; gap:10px; margin-top:14px; }
   .br-portal-hero{ border-radius:18px; padding:18px 16px 15px; }
-  .br-portal-hero-main{ flex-wrap:nowrap; gap:8px; }
-  .br-portal-brand{ flex:1 1 auto; }
+  /* 手机端品牌占一行、工具按钮独占一行并可折行：9 个图标 + 徽章在 390px 下
+     单行放不下，原先 nowrap + flex:0 0 auto 会把末尾撤销/统计/筛选/设置裁掉。 */
+  .br-portal-hero-main{ flex-wrap:wrap; gap:12px; }
+  .br-portal-brand{ flex:1 1 100%; }
   .br-portal-brand-text{ overflow:hidden; }
   .br-portal-logo{ flex-basis:42px; width:42px; height:42px; font-size:21px; border-radius:12px; }
   .br-portal-brand h1{ font-size:20px; }
   .br-portal-brand p{ font-size:11.5px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .br-portal-hero-actions{ flex:0 0 auto; gap:6px; }
+  .br-portal-hero-actions{ flex:1 1 100%; gap:6px; flex-wrap:wrap; margin-left:0; }
+  .br-portal-hero-actions .br-net-badge{ margin-right:auto; }
   .br-portal-hero .br-net-badge{ padding:6px 9px; font-size:11px; }
   .br-portal-icon-btn{ position:relative; height:34px; min-width:34px; padding:0 7px; }
   /* 视觉保持紧凑，命中区扩到 44×44，避免窄屏误触 */
@@ -1999,8 +2008,10 @@ SCROLL_NAV_CSS = r"""
 .br-scroll-btn:active { transform: scale(.96); }
 .br-scroll-btn:focus-visible { outline: 2px solid var(--br-accent, #4f7cff); outline-offset: 2px; }
 @media (max-width: 768px) {
-  /* 窄屏移到固定底导航上方，避免压住「查看全部」与继续阅读卡 */
-  .br-scroll-nav { right: 8px; top: auto; bottom: calc(72px + env(safe-area-inset-bottom, 0px)); transform: none; gap: 6px; }
+  /* 手机端去顶部/去底部保持在右侧垂直中部：原先下移到底导航上方会与
+     章节/书签按钮(bottom nav+56px)和进度条互相遮挡。中部不与底部控件冲突，
+     且 z-index 降到弹窗(3100)之下，打开目录/设置时不会再浮在弹窗之上。 */
+  .br-scroll-nav { right: 8px; top: 50%; bottom: auto; transform: translateY(-50%); gap: 6px; z-index: 2500; }
   .br-scroll-btn { position:relative; width: 38px; height: 38px; font-size: 16px; }
   .br-scroll-btn::after { content:''; position:absolute; left:50%; top:50%; width:44px; height:44px; transform:translate(-50%,-50%); }
 }
