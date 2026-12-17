@@ -2477,13 +2477,12 @@ class CrawlerManagementScreen(Screen[None]):
                 self._update_status(get_global_i18n().t('crawler.merge_at_least_two'))
                 return
             
-            # 获取选中项
-            selected_items = []
-            for item in self.crawler_history:
-                # 确保类型一致：将item["id"]转换为字符串进行比较
-                if str(item["id"]) in self.selected_history:
-                    selected_items.append(item)
-            
+            # 获取选中项：跨页选中存在 selected_history + _selected_history_items，
+            # 服务端分页下 self.crawler_history 只含当前页，不能从这里收集（会漏掉
+            # 其它页的选中项）。与其它跨页功能（重试/标记/复制ID）统一走该函数：
+            # 快照优先、缺失的按 ID 从 DB 回查，不依赖当前页数据。
+            selected_items = self._collect_selected_history_items()
+
             # 检查是否都是成功状态
             for item in selected_items:
                 if item["status"] != get_global_i18n().t('common.success'):
