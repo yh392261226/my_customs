@@ -563,6 +563,35 @@ class SmartTitleUtils:
             suffix = title[vm.end():].lstrip()
             return (s, s, prefix, suffix, '', True, vm.group(2), vm.group(3), vm.group(1), '')
 
+        # ── 2c. 《书名》N卷MM NN / N卷MM（阿拉伯卷号紧贴书名，空格分隔章节号）──
+        # 例：禁忌书屋_《冒牌大英雄》6卷01 02 → (6,1)-(6,2)，书名前缀完整保留。
+        # 必须在下方通用单数字匹配之前处理，否则卷号会被误当章节号、
+        # "卷01 02" 残留成后缀。
+        # 只认"空格分隔的章节号"这一类（HEAD 会把 "卷MM NN" 整段当后缀），
+        # 不碰 `N卷MM-NN` / `第X卷MM-NN`（HEAD 已按普通范围解析，输出须保持不变）。
+        # 末尾负向预查避免 `1卷1-3` 被截成 `1卷1` + `-3`。
+        vc = re.search(
+            r'(?:第\s*)?([0-9０-９]+|[终終])\s*卷[ \t　]*'
+            r'([0-9０-９]+(?:[ \t　]+[0-9０-９]+)*)'
+            r'(?![0-9０-９\-–—~－])',
+            title)
+        if vc:
+            vol_token = vc.group(1)
+            is_final = vol_token in ('终', '終')
+            vol = None if is_final else SmartTitleUtils.extract_number_from_string(vol_token)
+            chap_strs = vc.group(2).split()
+            chaps = [SmartTitleUtils.extract_number_from_string(c) for c in chap_strs]
+            if (is_final or vol is not None) and chaps and all(c is not None for c in chaps):
+                prefix = title[:vc.start()].rstrip()
+                suffix = title[vc.end():].lstrip()
+                if is_final:
+                    # 终卷用整数章节号，卷标作为 marker 交给范围生成器渲染
+                    # （如 "终卷01 02" → "（终卷 1-2）"，不产生 "终卷98.1" 假卷号）。
+                    return (chaps[0], chaps[-1], prefix, suffix, '终卷', False,
+                            '', '', vc.group(0).strip(), '')
+                return ((vol, chaps[0]), (vol, chaps[-1]), prefix, suffix,
+                        '', False, '', '', vc.group(0).strip(), '')
+
         for pat in (
             anchor + r'\s*(' + num_re + r')\s*[-–—~－]\s*(' + num_re + r')',
             anchor + r'\s*(' + num_re + r')',
@@ -713,6 +742,11 @@ class SmartTitleUtils:
             sm = re.search(r'续\s*(' + num_atom + r')', low)
             vol = 90.0 + (float(SmartTitleUtils.extract_number_from_string(sm.group(1)))
                           if sm and SmartTitleUtils.extract_number_from_string(sm.group(1)) is not None else 0.0)
+
+        # ── 2b. 终卷 / 終卷：排在所有数字卷与续作之后、番外之前 ──
+        # normalize_match_text 已把 終 归一为 终，故只需检查 终卷。
+        if '终卷' in low:
+            vol = 98.0
 
         # ── 3. 番外 / 外传：永远最后 ──
         if '番外' in low or '外传' in low:

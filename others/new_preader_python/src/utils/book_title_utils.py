@@ -86,6 +86,21 @@ _CHAPTER_MARK = rf'第\s*{_CHAPTER_NUM}(?:\s*[-–—－~～]\s*{_CHAPTER_NUM})?
 # 避免把「第1章的秘密」这类以章节字样开头的正常书名误剥。
 _CHAPTER_BOUNDARY = r'(?=\W|\d|$|续写版|续篇|完结版|内容简介|内容|简介|全文)'
 
+# ── 「幕」类章节号归一 ─────────────────────────────────────
+# 「第X幕 / 第X-Y幕 / 序幕」后紧跟的纯数字或数字范围是章节号（如
+# 「（第一幕1-6）」「（序幕8）」），去标点后会粘在幕标记上，令同书不同章
+# 得到不同核心键（笼中蝶第一幕16 / 笼中蝶第一幕712）。这里只剥数字部分、
+# 保留幕标记本身作为区分 token，与 卷/部/篇 的处理一致。
+# 注意：不剥其后是汉字标题的情况（如「第一幕：沉沦的开端」），那是分部名，
+# 应让「第一幕」「第二幕」保持为不同键。
+_ACT_NUM = r'[\d０-９]+'
+_ACT_MARK = r'(?:第\s*[\d０-９一二三四五六七八九十百千万]+\s*幕|序幕)'
+_ACT_TRAILING_NUM_RE = re.compile(
+    rf'({_ACT_MARK})\s*[-–—－~～]?\s*{_ACT_NUM}(?:\s*[-–—－~～]\s*{_ACT_NUM})?')
+# 「第X-Y幕」：数字在「幕」前，归一为「第X幕」，仅当幕号后不接汉字标题。
+_ACT_RANGE_BEFORE_RE = re.compile(
+    rf'第\s*({_ACT_NUM})\s*[-–—－~～]\s*{_ACT_NUM}\s*幕(?![\u4e00-\u9fff])')
+
 CHAPTER_PATTERNS = [
     # 书名前缀 +「第X章 / 第X-Y章 + 章节标题/标签」整段都是章节信息，
     # 直接剥离，只保留书名前缀。要求第X章前已有内容，避免把
@@ -111,10 +126,18 @@ CHAPTER_PATTERNS = [
     re.compile(r'\s*\d+\.\d+\s*[-–—－~～]\s*\d+'),
     re.compile(r'\s*\d+\s*[-–—－~～]\s*\d+\.\d+'),
     re.compile(r'\s*\d+\s*[-–—－~～]\s*\d+\s*[章节回话]'),
-    # （数字-数字+附加内容）如（1-14+番外 欣然篇之迷奸表哥）、（1-47）、(1－28)
-    re.compile(r'[（(]\s*(\d+)\s*[-–—－]\s*(\d+)[^）)]*[）)]'),
-    # （数字）单独
-    re.compile(r'[（(]\s*(\d+)\s*[）)]'),
+    # （数字-数字+附加内容）如（1-14+番外 欣然篇之迷奸表哥）、（1-47）、(1－28)、
+    # （一百——一百零九）。计数同时接受阿拉伯数字与中文数字：中文数字章节号
+    # （如「（一百——一百零九）」对应「（1-99）」）此前剥不掉，令同书得到
+    # 不同核心键（妻情如冰 / 一百一百零九），三入口都识别不出。
+    re.compile(rf'[（(]\s*({_CHAPTER_NUM})\s*[-–—－]+\s*({_CHAPTER_NUM})[^）)]*[）)]'),
+    # （数字）单独：（36）/（三十六）/（一）/（二）——与上面的范围规则同样
+    # 对称接受中文数字，覆盖「（1-35）」与「（三十六）」等同书写法。
+    re.compile(rf'[（(]\s*({_CHAPTER_NUM})\s*[）)]'),
+    # （Chp. 数字）/（Chapter 数字）如（Chp. 10）/（Chp 1.2-3.13）——英文章节号。
+    # 「（Chp. 10）」与「（Chp. 11）」此前残留为 chp10 / chp11 两个键（《「彤」话》），
+    # 与阿拉伯数字「（10）」的剥离语义一致，整段视为章节噪声剥掉。
+    re.compile(r'[（(]\s*(?:chp|chapter)\.?\s*[\d.\-–—]+[^）)]*[）)]', re.I),
     # 第X章 / 第X回 —— 章节级单位，剥掉。
     # 注意：这里【故意不含】卷/部/篇/集。它们标识不同卷册，必须保留在书名键里，
     # 否则「第一部/第二部」「第一卷/第二卷」会被错误归为同一本书。
@@ -144,6 +167,70 @@ CHAPTER_PATTERNS = [
 ]
 
 
+# 括号内以「番外」开头的补充段（番外篇、番外二：种驴、番外1-3、番外篇-姜浔冰 等）。
+# 这类标记以「番外」而非数字开头，既有 CHAPTER_PATTERNS 的括号数字规则命不中，
+# 会残留为「主书名番外二种驴」等异键，令「正文 + 番外篇」同书识别不出。
+# 只剥括号里【以番外开头】的整段，主书名完整保留；括号内其它写法仍走既有规则。
+_FANWAI_PAREN_RE = re.compile(r'[（(]\s*番外[^）)]*[）)]')
+
+
+# 上/中/下册分册标记：只在「明确语境」下剥，令「正文 + 上册/下册/上中下合订本」
+# 聚为同一核心键。三种语境均由 normalize_match_text 归一后的形态决定：
+#   1) 左括号 + 分册：remove_chapter_info 末尾 rstrip 已剥掉右括号，形如 `锁情咒(上`、
+#      `(上 中 下`；括号内允许空格分隔的多个分册字。
+#   2) 右书名号后紧跟分册：remove_chapter_info 不剥后面的分册，形如 `[美母巧计儿好运(孕)]下`。
+#   3) 分隔符 + 分册：`——` 已被归一为 `--`，形如 `上错电梯进错门--上`、`魔刀丽影 上`。
+# 关键：不剥「紧连在书名正文里」的上/中/下——「犯上」「女子高中」「书中」「欲炼天下」
+# 等都是完整书名，无条件剥单字会误伤约三成书名并制造跨书误并。
+_VOLUME_PART_PAREN_RE = re.compile(r'[\[(]\s*(?:[上中下]\s*){1,3}$')
+_VOLUME_PART_AFTER_BRACKET_RE = re.compile(r'(?<=[\])])\s*(上中下|上中|上下|中下|上|中|下)\s*$')
+_VOLUME_PART_SEP_RE = re.compile(r'(?:--+|-+|\s+)(上中下|上中|上下|中下|上|中|下)\s*$')
+
+
+# 书名号包裹 + 括号章节号 + 后续文字：如 `【暗夜暖情】（54-55）你看看，你看看`。
+# 既有「（数字-数字）」规则只剥括号本身，括号内章节号后的「章节标题 / 标签 /
+# 站点 / 原创标记」没规则可剥，会并进核心键（`暗夜暖情你看看你看看`），令同书
+# 与干净书名聚不到一组。书名被【】包裹时 `【书名】` 是明确边界——其后的一切
+# （章节号、章节标题、作者、标签）都是噪声，命中即整段截断只留书名号部分。
+# 形态为 normalize_match_text 归一后：`【书名】`->`[书名]`、`（）`->`()`。
+# 必须在 `_strip_author_suffix()` 之后应用：截断会去掉原书名里的「作者」二字，
+# 若先截断再剥作者，单字「作/译」会把「作业/手作店主/完美的作品」等书名正文
+# 二次误伤（实测完美的作品->完美的、手作店主的沉沦->手）。
+_BRACKETED_CHAPTER_TAIL_RE = re.compile(
+    r'^(\[[^\]]+\])\s*\(\s*' + _CHAPTER_NUM + r'\s*[-–—－~～]\s*'
+    + _CHAPTER_NUM + r'[^)]*\)'
+)
+
+
+# 作者 / 译者标记，按长度降序以便优先匹配「作者/译者」双字词。
+# 注意：不能按此列表顺序逐个 find 并在首个命中处 break——「译者」排在「作者」
+# 前时，标题「作者：X 译者：Y」会先命中后面的译者，把「作者：X」留在书名里。
+_AUTHOR_MARKERS = ('译者', '作者', '作', '译')
+
+
+def _strip_author_suffix(text: str) -> str:
+    """截掉作者/译者标记及其后的内容，返回纯书名部分。
+
+    保持既有行为：按 _AUTHOR_MARKERS 顺序取第一个命中的标记截断（命中位置须 > 0，
+    避免切掉以「作/译」开头的书名）。唯一修正：「作者」与「译者」同时出现且作者
+    在前时，改用「作者」位置截断——原实现因「译者」排在列表靠前会先命中译者，
+    把「作者：X」残留进书名。单字「作/译」的优先级与识别规则完全不变。
+    """
+    cut = -1
+    for mark in _AUTHOR_MARKERS:
+        idx = text.find(mark)
+        if idx > 0:
+            cut = idx
+            break
+    if cut < 0:
+        return text
+    author_idx = text.find('作者')
+    translator_idx = text.find('译者')
+    if author_idx > 0 and translator_idx > 0 and author_idx < translator_idx:
+        cut = author_idx
+    return text[:cut]
+
+
 def remove_chapter_info(title: str) -> str:
     """移除章节信息，返回用于比较的书名。"""
     if not title:
@@ -158,6 +245,8 @@ def remove_chapter_info(title: str) -> str:
         # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
         vol_re, vol_repl = _VOLUME_RANGE_RULE
         result = vol_re.sub(vol_repl, result).strip()
+        # 剥括号内以「番外」开头的补充段（正文 + 番外篇同书归一）
+        result = _FANWAI_PAREN_RE.sub('', result).strip()
         for rule in CHAPTER_PATTERNS:
             if isinstance(rule, tuple):
                 pattern, replacement = rule
@@ -209,14 +298,35 @@ def normalize_book_title(title: str) -> str:
 
     # 先剥作者/译者后缀：否则「11-19完 译者：sunson」这类末尾章节号被作者文字
     # 挡住，行尾锚定的章节规则无法命中（与 _split_title_segments 同样处理）。
-    for sep in ('译者', '作者', '作', '译'):
-        author_idx = result.find(sep)
-        if author_idx > 0:
-            result = result[:author_idx]
-            break
+    # 用 _strip_author_suffix 取最靠前的作者/译者标记，修正作者在前时被译者抢先截断。
+    result = _strip_author_suffix(result)
+
+    # 书名号包裹 + 括号章节号 + 后续文字：截断只留书名号部分。
+    # 如 `【暗夜暖情】（54-55）你看看，你看看` → `[暗夜暖情]`，否则「你看看你看看」
+    # 会并进核心键、与干净书名《暗夜暖情》聚不到一组。必须在剥作者之后做：
+    # 截断会去掉原书名里的「作者」二字，若先截断，单字「作/译」会把
+    # 「完美的作品 / 手作店主的沉沦」等书名正文二次误伤。
+    _bracketed = _BRACKETED_CHAPTER_TAIL_RE.match(result)
+    if _bracketed:
+        result = _bracketed.group(1)
 
     result = remove_chapter_info(result)
+    # 剥「幕」类章节号（须在去标点前做：此时「第一幕1-6」的括号/空格尚在，
+    # 可精确针对幕标记后的数字，避免误伤幕名是汉字标题的分部写法）。
+    result = _ACT_TRAILING_NUM_RE.sub(r'\1', result)
+    result = _ACT_RANGE_BEFORE_RE.sub(r'第\1幕', result)
     result = strip_title_suffix(result)
+
+    # 剥上中下册分册标记（须在去括号前做：此时括号/分隔符形态尚在，能精确区分
+    # 分册标记与书名正文里的上/中/下）。循环至稳定，兼容「(上 中 下)」内带空格、
+    # 需多轮才能剥净的写法；三条规则只在明确语境命中，紧连书名的单字不碰。
+    for _ in range(3):
+        prev = result
+        result = _VOLUME_PART_PAREN_RE.sub('', result).strip()
+        result = _VOLUME_PART_AFTER_BRACKET_RE.sub('', result).strip()
+        result = _VOLUME_PART_SEP_RE.sub('', result).strip()
+        if result == prev:
+            break
 
     # 不在任何标点处截断书名，标点会在下方统一「移除」而非「截断」。
     # 书名中的 ，。？！；：、~～— 等都是合法的组成部分，
@@ -260,12 +370,9 @@ def normalize_search_keyword(title: str) -> str:
 
     result = to_simplified_text(str(title).strip())
 
-    # 先剥作者/译者，避免其后的文字挡住章节规则的行尾锚定
-    for sep in ('译者', '作者', '作', '译'):
-        i = result.find(sep)
-        if i > 0:
-            result = result[:i]
-            break
+    # 先剥作者/译者，避免其后的文字挡住章节规则的行尾锚定；取最靠前标记，
+    # 与 normalize_book_title 同口径（修正作者在前时被译者抢先截断）。
+    result = _strip_author_suffix(result)
 
     # 直接在原文上反复剥离章节信息，不用 remove_chapter_info
     # （后者内部会做 NFKC/标点归一化，把「，」变成半角「,」）
@@ -289,3 +396,88 @@ def normalize_search_keyword(title: str) -> str:
         result = result.replace(ch, '')
     result = result.rstrip('·…。.~～ ')
     return re.sub(r'\s+', ' ', result).strip()
+
+
+# ─── 精准搜索：核心书名键索引 ─────────────────────────────
+# 供「合并模式分组」「T 键同类搜索」等需要按同一本书召回全部章节的场景共用，
+# 与爬取管理页 T 键使用完全相同的判据：normalize_book_title 核心键相等。
+# 关键差异：不再依赖 DB LIKE / 子串召回——core 已去掉标点，而 LIKE 作用于保留
+# 标点的列，带标点书名（如「办公室里的权欲与诱惑：红商」）会漏召回。
+# 用内存索引按已规范化的键直接取候选，既精准（键相等不误并）又不漏召回。
+
+def build_core_index(
+    records,
+    title_key: str = 'novel_title',
+    min_len: int = 2,
+):
+    """按核心书名键把记录聚合为 ``{core: [record, ...]}`` 索引。
+
+    键为 :func:`normalize_book_title` 的结果，因此天然统一了标点、繁简、
+    章节号与作者/站点后缀；同一本书的不同章节写法落在同一个键下。
+    长度不足 ``min_len`` 的键（过短、易误并）不参与索引。
+
+    Args:
+        records: 可迭代的记录序列，每项为 dict（或可用 title_key 取字段）。
+        title_key: 取书名的键名，默认 ``novel_title``。
+        min_len: 核心键最小长度，低于此值跳过，默认 2。
+
+    Returns:
+        Dict[str, List]: 核心键 -> 记录列表（保持输入顺序）。
+    """
+    index = {}
+    for record in records:
+        if isinstance(record, dict):
+            raw = record.get(title_key, '')
+        else:
+            raw = getattr(record, title_key, '')
+        core = normalize_book_title(raw)
+        if not core or len(core) < min_len:
+            continue
+        bucket = index.get(core)
+        if bucket is None:
+            index[core] = [record]
+        else:
+            bucket.append(record)
+    return index
+
+
+def find_by_core(index: dict, title: str, min_len: int = 2) -> list:
+    """用与 :func:`build_core_index` 相同的规范化规则取回同一本书的全部记录。
+
+    ``title`` 是**原始书名**（可能带章节号），会先经 :func:`normalize_book_title`
+    归一后再查索引。若手上已是核心键（如分组时 ``normalize_book_title`` 的结果），
+    直接用 ``index.get(core, [])``，切勿把核心键再喂进来——``normalize_book_title``
+    不是幂等的（如 ``奴隶手机11823`` → ``奴隶手机``），二次归一会改变键。
+
+    Args:
+        index: :func:`build_core_index` 生成的索引。
+        title: 原始书名（非核心键）。
+        min_len: 核心键最小长度，过短直接返回空列表。
+
+    Returns:
+        List: 同一核心键下的记录列表（未找到返回空列表）。
+    """
+    if not title or not index:
+        return []
+    core = normalize_book_title(title)
+    if not core or len(core) < min_len:
+        return []
+    return index.get(core, [])
+
+
+def find_by_core_key(index: dict, core: str) -> list:
+    """按**已规范化**的核心键直接取记录（不再二次归一化）。
+
+    供分组流程使用：那里的 ``core`` 本就是 :func:`normalize_book_title` 的结果，
+    与 :func:`build_core_index` 的键完全同源，直接查表即可。
+
+    Args:
+        index: :func:`build_core_index` 生成的索引。
+        core: 已规范化的核心书名键。
+
+    Returns:
+        List: 同一核心键下的记录列表（未找到返回空列表）。
+    """
+    if not core or not index:
+        return []
+    return index.get(core, [])

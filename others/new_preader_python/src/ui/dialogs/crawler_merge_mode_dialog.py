@@ -34,6 +34,8 @@ from src.utils.string_utils import normalize_match_text
 # 书名清洗统一由 core 工具提供（书库相似度筛选等也复用同一份逻辑）
 from src.utils.book_title_utils import (
     CHAPTER_PATTERNS,
+    build_core_index,
+    find_by_core_key,
     normalize_book_title,
     remove_chapter_info,
 )
@@ -956,17 +958,17 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
         if len(core_list) > 10:
             logger.debug(f"  ... 共 {len(core_list)} 个（仅展示前10）")
 
-        # Step 2: 用每个核心书名搜索数据库全部历史记录（全站排查走内存索引）
+        # Step 2: 用公共核心书名键索引从全量历史召回候选（与 T 键同一判据）。
+        # all_history 已是本网站 / 书库的全量记录，一次建索引后每个 core 直接取桶，
+        # 不再逐 core 查 DB LIKE —— 后者因 core 去标点、LIKE 列保留标点会漏召回
+        # （真实 DB 上约 22% 的核心组漏召回，详见 HOTFIX-PRECISE-SEARCH）。
         all_seen_ids: Set[Any] = set()
         raw_groups: List[BookGroup] = []
         group_id = 0
         total_cores = len(core_list)
         # 数据量大时降低回调频率，避免频繁跨线程刷新
         progress_step = 25 if total_cores > 200 else 5
-        # 全站排查时预建标题 2-gram 倒排索引（只建一次，供所有核心书名复用）
-        title_index: Optional[Dict[str, List[int]]] = (
-            self._build_title_index() if ignore_date else None
-        )
+        book_core_index = build_core_index(self.all_history)
 
         for core_index, core in enumerate(core_list, 1):
             # 诊断：逐条计时，定位 10GB 库上是否某条 LIKE 查询异常慢（阻塞主线程）
@@ -985,32 +987,17 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
                     logger.debug(f"分组进度回调失败: {e}")
 
             # ── 候选检索与精确过滤 ──
-            # 真实数据统计：约 74% 的书名按标点切分后只有 1 个片段，
-            # 「用最长片段 LIKE + 片段全命中」在这个分布下退化成短词子串匹配，
-            # 会把《沉沦》与《娇妻的沉沦》等几十本书错误并为一组。
-            #
-            # 改为两步：
-            #   1) 候选用 core 的连续子串做 LIKE / 倒排索引召回（只求召回率）
-            #   2) 精确过滤以【规范化键完全相等】为准（保证准确率）
-            # 规范化已统一标点/繁简/章节号/作者后缀，所以键相等天然覆盖
-            # 「同书不同标点写法」；片段匹配不再参与判定。
-            primary = _primary_for_like(core)
+            # 判据与 T 键完全相同：normalize_book_title 核心键相等（_core_equal）。
+            # 候选由公共核心书名键索引直接取桶（find_by_core_key），core 本身已是
+            # 规范化键、不再二次归一（normalize_book_title 非幂等）；键相等天然
+            # 覆盖「同书不同标点/繁简/章节号写法」，既召回完整又不误并短名。
+            books = find_by_core_key(book_core_index, core)
 
-            if ignore_date:
-                # 全站/书库排查：用 2-gram 倒排索引做候选筛选
-                books = self._match_books_by_core(primary, title_index)
-            elif self.db_manager is not None:
-                books = self.db_manager.search_crawl_history_by_title(
-                    self.site_id, primary
-                ) if primary else []
-            else:
-                books = []
-
-            # 兜底：候选搜不到时保留日期范围内的同键记录（Step1 已建好映射）
+            # 兜底：核心键过短被索引跳过时，保留日期范围内的同键记录（Step1 映射）
             if not books:
                 books = list(records_by_core.get(core, []))
 
-            # 精确过滤：规范化键相等才入组
+            # 精确过滤：规范化键相等才入组（保留双保险，与索引判据一致）
             books = [
                 b for b in books
                 if _core_equal(b.get('novel_title', ''), core)
@@ -1037,12 +1024,12 @@ class CrawlerMergeModeDialog(ModalScreen[Dict[str, Any]]):
                     books=deduped,
                 ))
                 logger.debug(
-                    f"  '{core}' → DB搜到{len(books)}条，去重后{len(deduped)}条, "
+                    f"  '{core}' → 索引召回{len(books)}条，去重后{len(deduped)}条, "
                     f"耗时 {time.monotonic() - _core_t0:.3f}s"
                 )
 
         logger.debug(
-            f"DB搜索分组: {len(core_list)}核心 → {len(raw_groups)}组"
+            f"核心键索引分组: {len(core_list)}核心 → {len(raw_groups)}组"
         )
 
         # Step 3: 跨组合并在同一本书的不同章节/命名变体
