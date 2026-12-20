@@ -91,13 +91,19 @@ class IdleAutoDedupManager:
     # ------------------------------------------------------------------
     # 外部活动通知
     # ------------------------------------------------------------------
-    def notify_activity(self, source: str = "tui") -> None:
+    def notify_activity(self, source: str = "tui", hold_seconds=None) -> None:
         """记录一次操作，重新计算静置时间。"""
         with self._lock:
             self._last_activity = time.monotonic()
             if source == "browser_reader":
-                # 浏览器解析书籍很重，给自动去重设一个更长的让出窗口
-                self._browser_busy_until = time.monotonic() + 8.0
+                # 浏览器解析书籍很重，给自动去重设一个更长的让出窗口；
+                # 桌面端整段打开流程可显式指定更长的 hold_seconds。
+                try:
+                    seconds = float(hold_seconds) if hold_seconds is not None else 8.0
+                except (TypeError, ValueError):
+                    seconds = 8.0
+                seconds = max(0.0, seconds)
+                self._browser_busy_until = time.monotonic() + seconds
 
     # ------------------------------------------------------------------
     # 配置
@@ -679,18 +685,19 @@ def is_dialog_dedup_running(app=None) -> bool:
     return bool(getattr(app, _DIALOG_DEDUP_FLAG, False))
 
 
-def notify_browser_reader_activity(active: bool = True) -> None:
+def notify_browser_reader_activity(active: bool = True, hold_seconds=None) -> None:
     """浏览器阅读器打开书籍开始/结束时通知后台去重让出 CPU/磁盘。
 
     浏览器请求不经过 Textual 的 on_event，不会触发终端的用户活动通知，
-    因此这里显式通知所有存活的 App 实例。
+    因此这里显式通知所有存活的 App 实例。``hold_seconds`` 供桌面端整段
+    打开流程指定更长的让出窗口，HTTP 路由沿用默认 8 秒。
     """
     with _ACTIVE_MANAGERS_LOCK:
         managers = tuple(_ACTIVE_MANAGERS)
     for manager in managers:
         try:
             if active:
-                manager.notify_activity("browser_reader")
+                manager.notify_activity("browser_reader", hold_seconds=hold_seconds)
             else:
                 with manager._lock:
                     manager._browser_busy_until = 0.0

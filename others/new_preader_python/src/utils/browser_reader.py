@@ -15078,6 +15078,14 @@ class BrowserReader:
             (success: bool, message: str)
         """
         try:
+            # 桌面端整段打开流程通知静默去重让出 CPU/磁盘，避免与之争用
+            # 导致读文件、生成阅读页、重建离线书库被拉长到数十秒。
+            try:
+                from src.core.idle_auto_dedup_manager import notify_browser_reader_activity
+                notify_browser_reader_activity(True, hold_seconds=120.0)
+            except Exception:
+                pass
+
             # 清理旧的服务器
             BrowserReader._cleanup_old_servers()
 
@@ -15358,6 +15366,12 @@ class BrowserReader:
 
         except Exception as e:
             return False, f"打开书籍失败：{str(e)}"
+        finally:
+            try:
+                from src.core.idle_auto_dedup_manager import notify_browser_reader_activity
+                notify_browser_reader_activity(False)
+            except Exception:
+                pass
 
     @staticmethod
     def _inject_editor_button(html: str, editor_url: str, return_url: str) -> str:

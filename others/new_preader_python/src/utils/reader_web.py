@@ -1095,6 +1095,16 @@ function cacheKey(raw) {
     if (u.pathname === '/reader') {
         var id = u.searchParams.get('book') || u.searchParams.get('path') || '';
         k += '?id=' + encodeURIComponent(id);
+    } else if (u.pathname === '/' &&
+               (u.searchParams.get('view') === 'reader' || u.searchParams.get('book') || u.searchParams.get('src'))) {
+        /* App Shell 的阅读路由挂在 / 上；必须把 view/book/src 纳入缓存键，
+           否则离线回退会把 /?view=reader&book=... 误命中书库首页缓存。 */
+        var view = u.searchParams.get('view') || '';
+        var id = u.searchParams.get('book') || u.searchParams.get('path') || '';
+        var src = u.searchParams.get('src') || '';
+        k += '?view=' + encodeURIComponent(view) +
+             '&id=' + encodeURIComponent(id) +
+             '&src=' + encodeURIComponent(src);
     }
     return k;
 }
@@ -1138,6 +1148,13 @@ function networkFirst(key, req, binary, fallback) {
         return caches.match(key).then(function (hit) { return hit || fallback; });
     });
 }
+/* 导航请求失败重试复用同一「成功才写缓存」语义，避免重试污染离线缓存。*/
+function fetchAndCachePage(key, req) {
+    return fetch(req).then(function (res) {
+        putCache(key, res, false);
+        return res;
+    });
+}
 /* 不做 install 预缓存：配置了接口密钥时匿名请求 '/' 会拿到 401 页面并污染缓存 */
 self.addEventListener('install', function (e) { self.skipWaiting(); });
 self.addEventListener('activate', function (e) {
@@ -1172,20 +1189,32 @@ self.addEventListener('fetch', function (e) {
 
     if (req.mode === 'navigate' || url.pathname === '/' || url.pathname === '/reader') {
         var key = cacheKey(req.url);
+        var readerNav = url.pathname === '/reader' ||
+                        url.searchParams.get('view') === 'reader' ||
+                        !!url.searchParams.get('book');
         e.respondWith(
-            fetch(req).then(function (res) {
-                putCache(key, res, false);
-                return res;
-            }).catch(function () {
-                return caches.match(key).then(function (hit) {
-                    if (hit) { return stripLegacyFontLock(hit); }
-                    return caches.match(new URL('/', self.location.origin).href).then(stripLegacyFontLock);
-                }).then(function (res) {
-                    return res || new Response(
-                        '<!doctype html><meta charset="utf-8"><p style="font:16px/1.8 sans-serif;padding:24px">后端未运行，且本机没有该页面的离线缓存。可在书库页「离线」中打开已缓存的书籍。</p>',
-                        { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-                    );
-                });
+            fetchAndCachePage(key, req).catch(function () {
+                /* 静默去重等重 IO 期间可能出现瞬时 fetch 失败；短暂重试一次，
+                   避免把一次网络抖动直接降级成离线缓存路由。 */
+                return new Promise(function (resolve) { setTimeout(resolve, 200); })
+                    .then(function () { return fetchAndCachePage(key, req); })
+                    .catch(function () {
+                        return caches.match(key).then(function (hit) {
+                            if (hit) { return stripLegacyFontLock(hit); }
+                            if (readerNav) {
+                                return new Response(
+                                    '<!doctype html><meta charset="utf-8"><p style="font:16px/1.8 sans-serif;padding:24px">阅读页暂时无法加载，请在后端恢复后重试。</p><p style="padding:0 24px"><a href="' + req.url + '">重新打开</a></p>',
+                                    { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+                                );
+                            }
+                            return caches.match(new URL('/', self.location.origin).href).then(stripLegacyFontLock);
+                        }).then(function (res) {
+                            return res || new Response(
+                                '<!doctype html><meta charset="utf-8"><p style="font:16px/1.8 sans-serif;padding:24px">后端未运行，且本机没有该页面的离线缓存。可在书库页「离线」中打开已缓存的书籍。</p>',
+                                { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+                            );
+                        });
+                    });
             })
         );
         return;
@@ -2173,6 +2202,11 @@ DATA_SOURCE_JS = r"""
       return jsonFetch(rt.apiUrl('/health_check'), { cache: 'no-store' })
         .then(function (d) { return !!(d && d.status === 'ok'); })
         .catch(function () { return false; });
+    },
+    /* 完整健康信息：供打开书籍遮罩判断是否在批量去重；失败时返回空对象。 */
+    healthInfo: function () {
+      return jsonFetch(rt.apiUrl('/health_check'), { cache: 'no-store' })
+        .catch(function () { return {}; });
     },
     listBooks: function (page, pageSize, keyword, filters, sort) {
       var url = rt.apiUrl('/api/portal/books') + '?page=' + encodeURIComponent(page) +
@@ -3921,7 +3955,20 @@ _PORTAL_JS = r"""
         var text = $('brLoadingText');
         if (text) {
             var prefix = L.portal_loading || '正在打开书籍';
-            text.textContent = title ? (prefix + '《' + title + '》…') : (prefix + '…');
+            var base = title ? (prefix + '《' + title + '》…') : (prefix + '…');
+            text.textContent = base;
+            /* 静默去重时后端生成整页会慢一些，明确告知用户，避免误以为卡死。
+               离线页没有后端健康接口，healthInfo() 会静默返回空对象。 */
+            try {
+                if (window.BRDataSource && window.BRDataSource.http &&
+                    typeof window.BRDataSource.http.healthInfo === 'function') {
+                    window.BRDataSource.http.healthInfo().then(function (info) {
+                        if (mask.style.display === 'flex' && info && info.dedup_active) {
+                            text.textContent = base + ' 当前正在批量去重，内容生成会稍慢，请稍等一会';
+                        }
+                    });
+                }
+            } catch (e) {}
         }
         mask.style.display = 'flex';
         /* 兜底：后端异常或 iframe 始终不触发 load 时，不能把用户永久挡在遮罩后。 */

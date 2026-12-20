@@ -611,6 +611,39 @@ def import_portal_annotations(payload: Any) -> Dict[str, Any]:
             "duplicates": duplicates, "skipped": skipped}
 
 
+def _is_reader_get(path: str, query: Dict[str, Any]) -> bool:
+    """是否属于浏览器阅读器的打开/续读链路（需要通知静默去重让路）。"""
+    if path in ("/reader", _READER_CHUNK_PATH, "/download_book"):
+        return True
+    if path != "/":
+        return False
+    view = (query.get("view") or [""])[0]
+    book = (query.get("book") or [""])[0]
+    src = (query.get("src") or [""])[0]
+    return view == "reader" or bool(book) or bool(src)
+
+
+def _handle_web_get_with_dedup_yield(
+    handler: Any, path: str, query: Dict[str, Any], secret: str
+) -> bool:
+    """阅读相关 GET 期间让静默去重降速，覆盖所有早退分支。"""
+    if not _is_reader_get(path, query):
+        return _handle_web_get(handler, path, query, secret)
+    try:
+        from src.core.idle_auto_dedup_manager import notify_browser_reader_activity
+        notify_browser_reader_activity(True)
+    except Exception:
+        pass
+    try:
+        return _handle_web_get(handler, path, query, secret)
+    finally:
+        try:
+            from src.core.idle_auto_dedup_manager import notify_browser_reader_activity
+            notify_browser_reader_activity(False)
+        except Exception:
+            pass
+
+
 def _handle_web_get(handler: Any, path: str, query: Dict[str, Any], secret: str) -> bool:
     """处理局域网 Web 页面 GET 请求；返回 False 表示交由原有接口逻辑处理。"""
     import json
@@ -1131,16 +1164,26 @@ class BrowserReaderServerManager:
 
                 # 健康检查：仅返回状态与实例标识，且需被无密钥的本地/远程健康探测访问，故保持开放
                 if path == '/health_check':
+                    # 前端打开阅读页时据此显示「正在批量去重」提示；健康探测保持开放。
+                    try:
+                        from src.core.idle_auto_dedup_manager import is_idle_auto_dedup_running
+                        dedup_active = bool(is_idle_auto_dedup_running())
+                    except Exception:
+                        dedup_active = False
                     self.send_response(200)
                     self.send_header('Content-type', 'application/json')
                     apply_cors_headers(self)
                     self.end_headers()
-                    self.wfile.write(json.dumps({"status": "ok", "instance": PROCESS_INSTANCE_ID}).encode())
+                    self.wfile.write(json.dumps({
+                        "status": "ok",
+                        "instance": PROCESS_INSTANCE_ID,
+                        "dedup_active": dedup_active,
+                    }).encode())
                     return
 
                 # 局域网 Web 页面：书库入口页 / 阅读页 / Service Worker / manifest
                 # （内部自行处理鉴权；不匹配的路径返回 False 继续走原接口逻辑）
-                if _handle_web_get(self, path, query, secret):
+                if _handle_web_get_with_dedup_yield(self, path, query, secret):
                     return
 
                 # 其余读取接口（进度/标注/单词本）均需密钥匹配；开放模式下 secret 为空则放行
