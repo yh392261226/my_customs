@@ -12,6 +12,15 @@
     layout: vertical;
     align: center middle;
     background: $surface;
+    /* 内容按实际高度展示，窗口过小时在弹窗内部滚动，避免底部按钮被裁掉。 */
+    height: auto;
+    max-height: 80%;
+    overflow-y: auto;
+}
+
+.renamebook-component #rename-container {
+    /* 不继承通用 Container 的 60% 固定高度，否则小窗口仍会裁切按钮。 */
+    height: auto;
 }
 
 .renamebook-component #rename-title {
@@ -81,7 +90,7 @@
 
 .renamebook-component #rename-buttons #ok-btn {
     background: $primary;
-    color: $text;
+    color: white;
 }
 
 .renamebook-component #rename-buttons #ok-btn:hover {
@@ -90,7 +99,7 @@
 
 .renamebook-component #rename-buttons #cancel-btn {
     background: $secondary;
-    color: $text;
+    color: white;
 }
 
 .renamebook-component #rename-buttons #cancel-btn:hover {
