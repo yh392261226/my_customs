@@ -293,7 +293,7 @@ class FilterBar(Horizontal):
         for field in self.fields:
             yield FILTER_CONTROLS[field.type].compose(field)
         yield Button("清除", id="filter-clear")
-        yield Static("", id="filter-summary")
+        # yield Static("", id="filter-summary")
 
     def on_mount(self) -> None:
         for field in self.fields:
