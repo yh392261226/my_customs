@@ -93,6 +93,9 @@ class LibraryFilter:
     # 入库时间（YYYY-MM-DD），None 表示不限制
     added_after: Optional[str] = None
     added_before: Optional[str] = None
+    # 书名字数（去除空白后的字符数，含标点），None 表示不限制
+    title_len_min: Optional[int] = None
+    title_len_max: Optional[int] = None
 
     # -------------------------------------------------------------- 序列化
 
@@ -117,7 +120,15 @@ class LibraryFilter:
                 else:
                     kwargs[name] = []
             elif name in ("size_min", "size_max"):
-                kwargs[name] = float(v) if v not in (None, "", "None") else None
+                try:
+                    kwargs[name] = float(v) if v not in (None, "", "None") else None
+                except (TypeError, ValueError):
+                    kwargs[name] = None
+            elif name in ("title_len_min", "title_len_max"):
+                try:
+                    kwargs[name] = int(float(v)) if v not in (None, "", "None") else None
+                except (TypeError, ValueError):
+                    kwargs[name] = None
             elif name in ("added_after", "added_before"):
                 kwargs[name] = str(v) if v not in (None, "", "None") else None
             else:
@@ -173,9 +184,18 @@ class LibraryFilter:
             lo = self.added_after or "*"
             hi = self.added_before or "*"
             parts.append(f"入库 {lo}~{hi}")
+        if self.title_len_min is not None or self.title_len_max is not None:
+            lo = str(self.title_len_min) if self.title_len_min is not None else "*"
+            hi = str(self.title_len_max) if self.title_len_max is not None else "*"
+            parts.append(f"字数 {lo}-{hi}")
         if not parts:
             return "全部书籍"
         return " + ".join(parts)
+
+
+def title_char_count(title: Any) -> int:
+    """书名字数：去除空白后的字符数（含标点/符号），空标题为 0。"""
+    return len("".join(str(title or "").split()))
 
 
 def _author_missing(book: Any) -> bool:
@@ -247,6 +267,14 @@ def matches_book(book: Any, condition: Optional[LibraryFilter],
         if condition.size_min is not None and size_mb < condition.size_min:
             return False
         if condition.size_max is not None and size_mb > condition.size_max:
+            return False
+
+    # 书名字数范围（闭区间，留空单边不限）
+    if condition.title_len_min is not None or condition.title_len_max is not None:
+        length = title_char_count(getattr(book, "title", ""))
+        if condition.title_len_min is not None and length < condition.title_len_min:
+            return False
+        if condition.title_len_max is not None and length > condition.title_len_max:
             return False
 
     # 入库时间范围（YYYY-MM-DD 比较，ISO 字符串可直接按字典序比较）

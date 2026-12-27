@@ -10,6 +10,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, RadioButton, RadioSet
 
 from src.core.book_categories import NO_CATEGORY, get_filter_category_options
+from src.core.library_filter import title_char_count
 from src.locales.i18n_manager import get_global_i18n
 from src.themes.theme_manager import ThemeManager
 from src.utils.string_utils import normalize_match_text
@@ -27,12 +28,15 @@ class CrawlerFilter:
     size_max: Optional[float] = None
     crawl_after: Optional[str] = None
     crawl_before: Optional[str] = None
+    title_len_min: Optional[int] = None
+    title_len_max: Optional[int] = None
 
     def is_empty(self) -> bool:
         return not (
             self.categories or self.status != "any" or self.serial != "any"
             or self.file != "any" or self.size_min is not None or self.size_max is not None
             or self.crawl_after or self.crawl_before
+            or self.title_len_min is not None or self.title_len_max is not None
         )
 
     def describe(self) -> str:
@@ -56,6 +60,10 @@ class CrawlerFilter:
             parts.append(f"大小 {lo}-{hi}")
         if self.crawl_after or self.crawl_before:
             parts.append(f"爬取 {self.crawl_after or '*'}~{self.crawl_before or '*'}")
+        if self.title_len_min is not None or self.title_len_max is not None:
+            lo = str(self.title_len_min) if self.title_len_min is not None else "*"
+            hi = str(self.title_len_max) if self.title_len_max is not None else "*"
+            parts.append(f"字数 {lo}-{hi}")
         return " + ".join(parts) if parts else "全部记录"
 
     def matches(self, item: Dict[str, Any]) -> bool:
@@ -97,6 +105,13 @@ class CrawlerFilter:
             return False
         if self.crawl_before and crawl_time[:10] > self.crawl_before:
             return False
+
+        if self.title_len_min is not None or self.title_len_max is not None:
+            length = title_char_count(item.get("novel_title", ""))
+            if self.title_len_min is not None and length < self.title_len_min:
+                return False
+            if self.title_len_max is not None and length > self.title_len_max:
+                return False
         return True
 
 
@@ -180,6 +195,19 @@ class CrawlerFilterDialog(ModalScreen[Optional[CrawlerFilter]]):
                     id="crawler-date-before",
                 )
 
+            yield Label(t("crawler_filter.title_len"), classes="crawler-filter-cat")
+            with Horizontal(classes="crawler-filter-range"):
+                yield Input(
+                    placeholder=t("crawler_filter.title_len_min"),
+                    value="" if self.current.title_len_min is None else str(self.current.title_len_min),
+                    id="crawler-title-len-min",
+                )
+                yield Input(
+                    placeholder=t("crawler_filter.title_len_max"),
+                    value="" if self.current.title_len_max is None else str(self.current.title_len_max),
+                    id="crawler-title-len-max",
+                )
+
             with Horizontal(id="crawler-filter-buttons", classes="btn-row"):
                 yield Button(t("common.confirm"), id="crawler-filter-confirm", variant="primary")
                 yield Button(t("common.cancel"), id="crawler-filter-cancel")
@@ -220,6 +248,10 @@ class CrawlerFilterDialog(ModalScreen[Optional[CrawlerFilter]]):
             except ValueError:
                 return None
 
+        def integer(widget_id: str) -> Optional[int]:
+            value = number(self._value(widget_id))
+            return None if value is None else int(value)
+
         return CrawlerFilter(
             categories=categories,
             status=self._radio("crawler-filter-status", self.current.status),
@@ -229,6 +261,8 @@ class CrawlerFilterDialog(ModalScreen[Optional[CrawlerFilter]]):
             size_max=number(self._value("crawler-size-max")),
             crawl_after=self._value("crawler-date-after") or None,
             crawl_before=self._value("crawler-date-before") or None,
+            title_len_min=integer("crawler-title-len-min"),
+            title_len_max=integer("crawler-title-len-max"),
         )
 
     def action_cancel(self) -> None:

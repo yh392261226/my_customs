@@ -127,6 +127,9 @@
     "min_mb": "最小值 MB",
     "max_mb": "最大值 MB",
     "crawl_time": "爬取时间（日期）",
+    "title_len": "书名字数（字）",
+    "title_len_min": "最小字数",
+    "title_len_max": "最大字数",
     "button": "筛选"
   },
   "category_picker": {
@@ -183,7 +186,11 @@
     "size_unit": "MB",
     "added_after": "起始日期",
     "added_before": "结束日期",
-    "date_format": "YYYY-MM-DD"
+    "date_format": "YYYY-MM-DD",
+    "cat_title_len": "书名字数（字）",
+    "title_len_min": "最小字数",
+    "title_len_max": "最大字数",
+    "title_len_unit": "字"
   },
   "book_view": {
     "details_tab": "详情",

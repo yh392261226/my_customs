@@ -139,6 +139,15 @@ class LibraryFilterDialog(ModalScreen[Optional[Dict[str, Any]]]):
                     yield Input(value=_str(self.current.added_before), placeholder=t("library_filter.added_before"),
                                 id="cond-added_before", classes="library-filter-input")
                     yield Label(t("library_filter.date_format"), classes="library-filter-unit")
+                # 书名字数范围
+                yield Label(t("library_filter.cat_title_len"), classes="library-filter-cat")
+                with Horizontal(classes="library-filter-range"):
+                    yield Input(value=_str(self.current.title_len_min), placeholder=t("library_filter.title_len_min"),
+                                id="cond-title_len_min", classes="library-filter-input")
+                    yield Label("-", classes="library-filter-dash")
+                    yield Input(value=_str(self.current.title_len_max), placeholder=t("library_filter.title_len_max"),
+                                id="cond-title_len_max", classes="library-filter-input")
+                    yield Label(t("library_filter.title_len_unit"), classes="library-filter-unit")
             with Horizontal(id="library-filter-buttons", classes="btn-row"):
                 yield Button(t("library_filter.apply"), id="lf-apply-btn", variant="primary")
                 yield Button(t("library_filter.clear"), id="lf-clear-btn")
@@ -214,10 +223,16 @@ class LibraryFilterDialog(ModalScreen[Optional[Dict[str, Any]]]):
             except Exception:
                 return None
 
+        def _int(idx: str) -> Optional[int]:
+            value = _num(idx)
+            return None if value is None else int(value)
+
         state["size_min"] = _num("size_min")
         state["size_max"] = _num("size_max")
         state["added_after"] = (self.query_one("#cond-added_after", Input).value or "").strip() or None
         state["added_before"] = (self.query_one("#cond-added_before", Input).value or "").strip() or None
+        state["title_len_min"] = _int("title_len_min")
+        state["title_len_max"] = _int("title_len_max")
         return LibraryFilter(**state)
 
     def action_apply(self) -> None:
