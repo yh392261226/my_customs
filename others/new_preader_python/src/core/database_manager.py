@@ -40,6 +40,7 @@ from src.utils.sql_builders import (
     LatestReadingProgressQuery,
     ReadingHistoryFilter,
     TableSchema,
+    register_crawl_history_match_functions,
 )
 
 logger = get_logger(__name__)
@@ -3916,6 +3917,7 @@ class DatabaseManager:
         query = CrawlHistoryQuery(site_id, dict(filters or {}), sort)
         try:
             with sqlite3.connect(self.db_path) as conn:
+                register_crawl_history_match_functions(conn)
                 row = conn.execute(query.count_sql(), query.params).fetchone()
                 return int(row[0]) if row else 0
         except sqlite3.Error as e:
@@ -3935,6 +3937,7 @@ class DatabaseManager:
         try:
             with sqlite3.connect(self.db_path) as conn:
                 conn.row_factory = sqlite3.Row
+                register_crawl_history_match_functions(conn)
                 rows = conn.execute(
                     query.paged_sql(), query.paged_params(limit, offset)
                 ).fetchall()

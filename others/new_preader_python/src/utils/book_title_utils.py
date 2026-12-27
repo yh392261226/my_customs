@@ -80,6 +80,14 @@ _VOLUME_RANGE_RULE = (
     re.compile(r'([（(]\s*第[一二三四五六七八九十百千万\d]+[卷部篇集])\s+[\d\s\-–—－]+([）)])'),
     r'\1\2',
 )
+# 两链共用噪声规则：括号内「第X卷/部/篇/集 + 数字或数字范围」表示卷内章节
+# 范围，不是用来区分不同卷册的书名（如「（第三卷 53-56）」指第三卷的 53~56 章）。
+# 搜索链与核心键链都整段剥除，令 `【日遍诸天】（第三卷 53-56） 作者：白夜`
+# 归一为 `日遍诸天`；裸 `（第三卷）` 仍走 _VOLUME_RANGE_RULE 保留卷册标识。
+_VOLUME_CHAPTER_RANGE_NOISE_RE = re.compile(
+    r'[（(]\s*第\s*[\d一二三四五六七八九十百千万]+\s*[卷部篇集]'
+    r'\s*[\d][\d\s.\-–—－~～]*[）)]'
+)
 _CHAPTER_NUM = r'[\d一二三四五六七八九十百千万]+'
 _CHAPTER_MARK = rf'第\s*{_CHAPTER_NUM}(?:\s*[-–—－~～]\s*{_CHAPTER_NUM})?'
 # 章节标记后允许紧跟标点、括号、空白、数字或结束；不允许直接跟汉字，
@@ -224,6 +232,18 @@ _BRACKETED_CHAPTER_TAIL_RE = re.compile(
     + _CHAPTER_NUM + r'[^)]*\)'
 )
 
+# 两链共用噪声规则：「书名（章节号）：本章标题/描述」——括号内是章节号，
+# 冒号后是章节标题或正文描述，不属于书名，命中即截断只留书名前缀（如
+# 「书名（11）：本章描述」 -> 「书名」）。要求括号前已有书名正文，避免把
+# 纯章节标题删空；不含冒号的普通输入与裸书名中的冒号不受影响。
+_CHAPTER_COLON_TAIL_NOISE_RE = re.compile(
+    r'^(.+?)\s*[（(]\s*(?:'
+    + _CHAPTER_NUM + r'(?:\s*[-–—－~～]\s*' + _CHAPTER_NUM + r')?'
+    + r'|卷\s*[\d.\-–—－~～]+'
+    + r'|第[一二三四五六七八九十百千万\d]+[卷部篇集]\s*[\d][\d\s.\-–—－~～]*'
+    + r')\s*[）)]\s*[:：]'
+)
+
 
 # 作者 / 译者标记，按长度降序以便优先匹配「作者/译者」双字词。
 # 注意：不能按此列表顺序逐个 find 并在首个命中处 break——「译者」排在「作者」
@@ -265,6 +285,12 @@ def remove_chapter_info(title: str) -> str:
     # 内部的数字范围（32-36）才暴露出来被后续规则命中；单次扫描会残留数字。
     prev = None
     for _ in range(6):
+        # 两链共用噪声规则：先截断「（章节号）：章节标题」，再整段剥除
+        # 「（第X卷 数字范围）」，最后才走保留裸卷号的 _VOLUME_RANGE_RULE。
+        colon_tail = _CHAPTER_COLON_TAIL_NOISE_RE.match(result)
+        if colon_tail:
+            result = colon_tail.group(1).strip()
+        result = _VOLUME_CHAPTER_RANGE_NOISE_RE.sub('', result).strip()
         # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
         vol_re, vol_repl = _VOLUME_RANGE_RULE
         result = vol_re.sub(vol_repl, result).strip()
@@ -401,6 +427,13 @@ def normalize_search_keyword(title: str) -> str:
     # （后者内部会做 NFKC/标点归一化，把「，」变成半角「,」）
     prev = None
     for _ in range(6):
+        # 两链共用噪声规则：「（章节号）：本章标题/描述」先截断只留书名。
+        colon_tail = _CHAPTER_COLON_TAIL_NOISE_RE.match(result)
+        if colon_tail:
+            result = colon_tail.group(1).strip()
+        # 两链共用噪声规则：卷号+章节范围整段是噪声（第三卷 53-56），
+        # 先于保留卷号的 _VOLUME_RANGE_RULE 剥除。
+        result = _VOLUME_CHAPTER_RANGE_NOISE_RE.sub('', result).strip()
         # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
         vol_re, vol_repl = _VOLUME_RANGE_RULE
         result = vol_re.sub(vol_repl, result).strip()

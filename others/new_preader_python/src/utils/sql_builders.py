@@ -6,7 +6,44 @@
 """
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, ClassVar, Dict, Mapping, Optional, Tuple
+
+from src.utils.book_title_utils import normalize_search_keyword
+from src.utils.string_utils import normalize_match_text
+
+
+@lru_cache(maxsize=32768)
+def _crawl_match_norm(text: str) -> str:
+    """SQLite ``CRAWL_MATCH_NORM`` 的实现：无标点搜索键（与关键词侧同口径）。
+
+    沿用 ``normalize_match_text`` 的简繁/全半角/大小写归一化并去标点空白；
+    额外去掉 ``_``，避免关键词里的下划线被 SQLite ``LIKE`` 当作通配符。
+    按列值缓存，避免筛选逐字输入时每行重复计算。
+    """
+    return normalize_match_text(text, remove_punctuation=True).replace('_', '')
+
+
+def register_crawl_history_match_functions(conn: Any) -> None:
+    """给爬取历史分页连接注册 ``CRAWL_MATCH_NORM``，供 ``CrawlHistoryQuery`` 使用。"""
+    conn.create_function(
+        "CRAWL_MATCH_NORM", 1, _crawl_match_norm, deterministic=True
+    )
+
+
+def normalize_history_keyword(raw: Any) -> str:
+    """把筛选/搜索关键词归一为与 ``CRAWL_MATCH_NORM`` 列值可比的纯文本键。
+
+    先按旧智能搜索同口径用 ``normalize_search_keyword`` 剥书名号、章节号、
+    作者与站点后缀，再统一简繁/全半角并去标点空白；这样无论用户输入带
+    标点全名、无标点核心名还是带噪声的整条标题，都能命中同一本书。
+    清洗后为空时回退到原词去标点。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    cleaned = normalize_search_keyword(text) or text
+    return _crawl_match_norm(cleaned)
 
 
 @dataclass(frozen=True)
@@ -203,7 +240,7 @@ class CrawlHistoryQuery:
 
     @property
     def keyword(self) -> str:
-        return str(self.filters.get("keyword") or "").strip().lower()
+        return normalize_history_keyword(self.filters.get("keyword"))
 
     def _conditions(self) -> Tuple[str, Tuple[Any, ...]]:
         conditions = ["site_id = ?"]
@@ -235,9 +272,9 @@ class CrawlHistoryQuery:
         if keyword:
             pattern = f"%{keyword}%"
             conditions.append(
-                "(LOWER(COALESCE(novel_title,'')) LIKE ? "
-                "OR LOWER(COALESCE(novel_id,'')) LIKE ? "
-                "OR LOWER(COALESCE(pinyin,'')) LIKE ?)"
+                "(CRAWL_MATCH_NORM(COALESCE(novel_title,'')) LIKE ? "
+                "OR CRAWL_MATCH_NORM(COALESCE(novel_id,'')) LIKE ? "
+                "OR CRAWL_MATCH_NORM(COALESCE(pinyin,'')) LIKE ?)"
             )
             params.extend([pattern, pattern, pattern])
 

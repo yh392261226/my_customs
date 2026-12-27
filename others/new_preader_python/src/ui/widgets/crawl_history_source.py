@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from src.ui.widgets.async_paged_table import PageResult
 from src.utils.cache_utils import TTLLRUCache, make_cache_key
-from src.utils.sql_builders import CrawlHistoryQuery
+from src.utils.sql_builders import CrawlHistoryQuery, normalize_history_keyword
 
 
 class CrawlHistoryDataSource:
@@ -64,12 +64,17 @@ class CrawlHistoryDataSource:
 def build_history_filters(
     filter_bar: Mapping[str, str], keyword: str = ""
 ) -> Dict[str, str]:
-    """合并 ``FilterBar.get_filters()`` 与既有搜索关键词（纯函数）。"""
+    """合并 ``FilterBar.get_filters()`` 与既有搜索关键词（纯函数）。
+
+    关键词与「正常搜索」同口径归一化：先剥书名号/章节号/作者与站点后缀，
+    再统一简繁、全半角并去标点空白；其余筛选字段保持原值。这样
+    ``on_filters_changed()`` 的条件去重与分页缓存也按归一词生效。
+    """
     merged: Dict[str, str] = {
         str(key): str(value or "").strip() for key, value in filter_bar.items()
     }
-    if keyword and not merged.get("keyword"):
-        merged["keyword"] = str(keyword).strip()
+    raw_keyword = merged.get("keyword") or str(keyword or "").strip()
+    merged["keyword"] = normalize_history_keyword(raw_keyword)
     return {key: value for key, value in merged.items() if value}
 
 
