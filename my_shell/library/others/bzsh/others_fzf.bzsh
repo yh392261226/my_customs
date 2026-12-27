@@ -188,6 +188,7 @@ FZF_DEFAULT_OPTS+=' --input-border '
 FZF_DEFAULT_OPTS+=' --gap '
 FZF_DEFAULT_OPTS+=' --min-height=40 '
 FZF_DEFAULT_OPTS+=' --wrap=word '
+FZF_DEFAULT_OPTS+=' --spinner="🌑🌒🌓🌔🌕🌖🌗🌘" '
 
 # 样式与布局
 FZF_DEFAULT_OPTS+=' --style=full '
