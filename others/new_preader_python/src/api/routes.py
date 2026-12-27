@@ -221,6 +221,19 @@ def _build_library_filter_conditions(query: Dict[str, List[str]]) -> tuple:
         clauses.append("substr(add_date, 1, 10) <= ?")
         params.append(added_before)
 
+    # H37.1：书名字数（去空白后的字符数，含标点），X/Y 单边可选、闭区间
+    title_len_min = get_str(query, "title_len_min")
+    title_len_max = get_str(query, "title_len_max")
+    for raw, op in ((title_len_min, ">="), (title_len_max, "<=")):
+        if not raw:
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            continue
+        clauses.append(f"TITLE_CHAR_COUNT(COALESCE(title, '')) {op} ?")
+        params.append(value)
+
     if not clauses:
         return None, []
     return " AND ".join(clauses), params

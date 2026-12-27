@@ -118,6 +118,14 @@ def register_sqlite_text_norm(conn: Any) -> None:
         lambda value: normalize_match_text(value) if isinstance(value, str) else "",
         deterministic=True,
     )
+    # 与书库高级筛选 H32.1 同口径：去空白后的字符数（含标点）
+    from src.core.library_filter import title_char_count
+
+    conn.create_function(
+        "TITLE_CHAR_COUNT", 1,
+        lambda value: title_char_count(value) if value is not None else 0,
+        deterministic=True,
+    )
 
 
 class StringUtils:

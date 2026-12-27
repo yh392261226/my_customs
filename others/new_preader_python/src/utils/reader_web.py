@@ -1283,6 +1283,7 @@ LABELS: Dict[str, Dict[str, str]] = {
         "portal_filter_author": "作者", "portal_filter_tags": "标签", "portal_filter_file": "文件情况", "portal_filter_pinyin": "拼音",
         "portal_filter_any": "不限", "portal_filter_no": "无", "portal_filter_has": "有",
         "portal_filter_size": "文件大小（MB）", "portal_filter_min": "最小值", "portal_filter_max": "最大值", "portal_filter_added": "入库时间",
+        "portal_filter_title_len": "书名字数（字）",
         "portal_filter_apply": "应用", "portal_filter_reset": "重置",
         "portal_sort": "排序", "portal_group": "分组", "portal_smart_select": "选择书单",
         "portal_smart_save": "保存书单", "portal_smart_apply": "应用书单", "portal_smart_delete": "删除书单",
@@ -1354,6 +1355,7 @@ LABELS: Dict[str, Dict[str, str]] = {
         "portal_filter_author": "Author", "portal_filter_tags": "Tags", "portal_filter_file": "File", "portal_filter_pinyin": "Pinyin",
         "portal_filter_any": "Any", "portal_filter_no": "No", "portal_filter_has": "Has",
         "portal_filter_size": "File size (MB)", "portal_filter_min": "Min", "portal_filter_max": "Max", "portal_filter_added": "Added date",
+        "portal_filter_title_len": "Title length (chars)",
         "portal_filter_apply": "Apply", "portal_filter_reset": "Reset",
         "portal_sort": "Sort", "portal_group": "Group", "portal_smart_select": "Saved lists",
         "portal_smart_save": "Save list", "portal_smart_apply": "Apply list", "portal_smart_delete": "Delete list",
@@ -2228,6 +2230,8 @@ DATA_SOURCE_JS = r"""
       flags.forEach(function (item) { if (item[1]) { url += '&' + item[0] + '=1'; } });
       if (f.size_min) { url += '&size_min=' + encodeURIComponent(f.size_min); }
       if (f.size_max) { url += '&size_max=' + encodeURIComponent(f.size_max); }
+      if (f.title_len_min) { url += '&title_len_min=' + encodeURIComponent(f.title_len_min); }
+      if (f.title_len_max) { url += '&title_len_max=' + encodeURIComponent(f.title_len_max); }
       if (f.added_after) { url += '&added_after=' + encodeURIComponent(f.added_after); }
       if (f.added_before) { url += '&added_before=' + encodeURIComponent(f.added_before); }
       return jsonFetch(rt.withKey(url), { headers: rt.apiHeaders(), cache: 'no-store' });
@@ -3793,6 +3797,8 @@ __APP_SHELL_CSS__
     <div class="br-filter-options"><label><input type="radio" name="pfPinyin" value="any" checked> __PORTAL_FILTER_ANY__</label> <label><input type="radio" name="pfPinyin" value="no"> __PORTAL_FILTER_NO__</label> <label><input type="radio" name="pfPinyin" value="has"> __PORTAL_FILTER_HAS__</label></div>
     <label class="br-filter-section" for="portalFilterSizeMin">__PORTAL_FILTER_SIZE__</label>
     <div class="br-filter-inputs"><input type="number" id="portalFilterSizeMin" placeholder="__PORTAL_FILTER_MIN__"><input type="number" id="portalFilterSizeMax" placeholder="__PORTAL_FILTER_MAX__"></div>
+    <label class="br-filter-section" for="portalFilterTitleLenMin">__PORTAL_FILTER_TITLE_LEN__</label>
+    <div class="br-filter-inputs"><input type="number" id="portalFilterTitleLenMin" min="0" placeholder="__PORTAL_FILTER_MIN__"><input type="number" id="portalFilterTitleLenMax" min="0" placeholder="__PORTAL_FILTER_MAX__"></div>
     <label class="br-filter-section" for="portalFilterAfter">__PORTAL_FILTER_ADDED__</label>
     <div class="br-filter-inputs"><input type="date" id="portalFilterAfter"><input type="date" id="portalFilterBefore"></div>
     <div class="br-filter-actions">
@@ -3878,6 +3884,8 @@ _PORTAL_JS = r"""
     var SORT_KEYS = ['default', 'title', 'author', 'add_date', 'file_size', 'pinyin', 'format', 'recent', 'progress'];
     var GROUP_KEYS = ['none', 'category', 'author', 'tags'];
     var portalSort = 'default', portalGroup = 'none', smartLists = [];
+    /* 整理/分组模式需要全量公开索引；按会话短时缓存，避免每翻一页都重查整库 */
+    var organizedIndexCache = null, organizedIndexAt = 0, ORGANIZED_INDEX_TTL = 60000;
     var modalReturnFocus = null;
 
     function readStore(key, fallback) {
@@ -4069,6 +4077,8 @@ _PORTAL_JS = r"""
         pfSetRadio('pfPinyin', f.pinyin || 'any');
         $('portalFilterSizeMin').value = f.size_min || '';
         $('portalFilterSizeMax').value = f.size_max || '';
+        $('portalFilterTitleLenMin').value = f.title_len_min || '';
+        $('portalFilterTitleLenMax').value = f.title_len_max || '';
         $('portalFilterAfter').value = f.added_after || '';
         $('portalFilterBefore').value = f.added_before || '';
         var sel = $('portalFilterCategories');
@@ -4121,6 +4131,8 @@ _PORTAL_JS = r"""
             pinyin: pfGetRadio('pfPinyin'),
             size_min: $('portalFilterSizeMin').value,
             size_max: $('portalFilterSizeMax').value,
+            title_len_min: $('portalFilterTitleLenMin').value,
+            title_len_max: $('portalFilterTitleLenMax').value,
             added_after: $('portalFilterAfter').value,
             added_before: $('portalFilterBefore').value
         };
@@ -4155,8 +4167,49 @@ _PORTAL_JS = r"""
             .map(function (v) { return v == null ? '' : String(v); }).join(' ').toLowerCase();
         return hay.indexOf(kw.toLowerCase()) >= 0;
     }
+    /* 与后端 _build_library_filter_conditions 同口径的客户端筛选，
+       供整理/分组模式与离线兜底使用（含书名字数：去空白后字符数，含标点）。 */
+    var PORTAL_UNKNOWN_AUTHORS = ['', '未知作者', 'unknown', 'unknown author', 'none', 'null'];
+    function matchPortalFilter(b, f) {
+        if (!f) { return true; }
+        var title = String(b.title || b.novel_title || b.name || '');
+        var titleLen = title.replace(/\s+/g, '').length;
+        var minLen = parseInt(f.title_len_min, 10), maxLen = parseInt(f.title_len_max, 10);
+        if (!isNaN(minLen) && titleLen < minLen) { return false; }
+        if (!isNaN(maxLen) && titleLen > maxLen) { return false; }
+        var author = String(b.author || '').toLowerCase();
+        var unknownAuthor = PORTAL_UNKNOWN_AUTHORS.indexOf(author) >= 0;
+        if (f.author === 'no' && !unknownAuthor) { return false; }
+        if (f.author === 'has' && unknownAuthor) { return false; }
+        var tags = String(b.tags || '');
+        if (f.tags === 'no' && tags) { return false; }
+        if (f.tags === 'has' && !tags) { return false; }
+        var pinyin = String(b.pinyin || '');
+        if (f.pinyin === 'no' && pinyin) { return false; }
+        if (f.pinyin === 'has' && !pinyin) { return false; }
+        var size = Number(b.file_size || b.size || 0);
+        if (f.file === 'no' && size > 0) { return false; }
+        if (f.file === 'has' && size <= 0) { return false; }
+        var sizeMin = parseFloat(f.size_min), sizeMax = parseFloat(f.size_max);
+        if (!isNaN(sizeMin) && size < sizeMin * 1024 * 1024) { return false; }
+        if (!isNaN(sizeMax) && size > sizeMax * 1024 * 1024) { return false; }
+        var added = String(b.add_date || '');
+        if (f.added_after && added < String(f.added_after) + 'T00:00:00') { return false; }
+        if (f.added_before && added.slice(0, 10) > String(f.added_before)) { return false; }
+        var cats = f.categories || [];
+        if (cats.length) {
+            var bookCats = String(b.categories || '').split(',').map(function (x) { return x.trim(); }).filter(Boolean);
+            var any = cats.some(function (c) {
+                return c === '__no_category__' ? !bookCats.length : bookCats.indexOf(c) >= 0;
+            });
+            if (!any) { return false; }
+        }
+        return true;
+    }
     function sliceLocal(all) {
-        var filtered = (all || []).filter(function (b) { return matchLocal(b, keyword); });
+        var filtered = (all || []).filter(function (b) {
+            return matchLocal(b, keyword) && matchPortalFilter(b, portalFilter);
+        });
         total = filtered.length;
         var pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
         if (page > pages) { page = pages; }
@@ -4256,8 +4309,14 @@ _PORTAL_JS = r"""
             return;
         }
         if (!window.BRDataSource || !window.BRDataSource.http) { return; }
+        if (organizedIndexCache && Date.now() - organizedIndexAt < ORGANIZED_INDEX_TTL) {
+            renderRecentFromBooks(pickItems(organizedIndexCache));
+            return;
+        }
         window.BRDataSource.http.bookIndex().then(function (d) {
             if (typeof d === 'string') { d = safe(function () { return JSON.parse(d); }) || {}; }
+            organizedIndexCache = d;
+            organizedIndexAt = Date.now();
             renderRecentFromBooks(pickItems(d));
         }).catch(function () { section.style.display = 'none'; });
     }
@@ -4302,9 +4361,14 @@ _PORTAL_JS = r"""
     function renderGrouped(items) {
         var grid = $('bookGrid');
         if (!grid) { return; }
+        var sorted = sortItems(items);
+        total = sorted.length;
+        var pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+        if (page > pages) { page = pages; }
+        var paged = sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
         grid.innerHTML = '';
-        var sorted = sortItems(items), groups = Object.create(null), order = [];
-        sorted.forEach(function (b) {
+        var groups = Object.create(null), order = [];
+        paged.forEach(function (b) {
             var key = groupKeyOf(b) || (L.portal_ungrouped || '未分组');
             if (!groups[key]) { groups[key] = []; order.push(key); }
             groups[key].push(b);
@@ -4318,23 +4382,25 @@ _PORTAL_JS = r"""
         });
         var count = $('bookCount');
         if (count) { count.textContent = (L.portal_found || '%d').replace('%d', sorted.length); }
-        var pager = $('pager');
-        if (pager) { pager.style.display = 'none'; }
         var empty = $('empty');
         if (empty) { empty.style.display = sorted.length ? 'none' : 'flex'; }
+        renderPager(pages);
     }
 
     function loadOrganizedBooks() {
         setLoadingTip();
-        return window.BRDataSource.http.bookIndex().then(function (d) {
-            if (typeof d === 'string') { d = safe(function () { return JSON.parse(d); }) || {}; }
+        var indexPromise = (organizedIndexCache && Date.now() - organizedIndexAt < ORGANIZED_INDEX_TTL)
+            ? Promise.resolve(organizedIndexCache)
+            : window.BRDataSource.http.bookIndex().then(function (d) {
+                if (typeof d === 'string') { d = safe(function () { return JSON.parse(d); }) || {}; }
+                organizedIndexCache = d;
+                organizedIndexAt = Date.now();
+                return d;
+            });
+        return indexPromise.then(function (d) {
             var list = pickItems(d);
-            if (keyword) {
-                var kw = keyword.toLowerCase();
-                list = list.filter(function (b) {
-                    return String(b.title || b.novel_title || b.name || '').toLowerCase().indexOf(kw) >= 0;
-                });
-            }
+            if (keyword) { list = list.filter(function (b) { return matchLocal(b, keyword); }); }
+            list = list.filter(function (b) { return matchPortalFilter(b, portalFilter); });
             renderGrouped(list);
             renderRecentStrip();
             restoreTipAfterLoad();
@@ -5475,7 +5541,10 @@ _PORTAL_JS = r"""
                 if (grid && grid.scrollIntoView) { grid.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
             });
         }
-        $('refreshBtn').addEventListener('click', function () { loadBooks(1); });
+        $('refreshBtn').addEventListener('click', function () {
+            organizedIndexCache = null;
+            loadBooks(1);
+        });
         var exportBtn = $('exportNotesBtn'), exportMdBtn = $('exportNotesMdBtn');
         var importBtn = $('importNotesBtn'), importInput = $('importNotesInput');
         if (exportBtn) { exportBtn.addEventListener('click', function () { exportNotes('json'); }); }
@@ -5757,6 +5826,7 @@ def build_portal_html(locale: Optional[str] = None, secret: str = "",
         "__PORTAL_FILTER_MIN__": labels["portal_filter_min"],
         "__PORTAL_FILTER_MAX__": labels["portal_filter_max"],
         "__PORTAL_FILTER_ADDED__": labels["portal_filter_added"],
+        "__PORTAL_FILTER_TITLE_LEN__": labels["portal_filter_title_len"],
         "__PORTAL_FILTER_APPLY__": labels["portal_filter_apply"],
         "__PORTAL_FILTER_RESET__": labels["portal_filter_reset"],
         "__PORTAL_SETTINGS__": labels["portal_settings"],
