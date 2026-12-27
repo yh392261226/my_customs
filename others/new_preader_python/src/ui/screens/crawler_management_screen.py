@@ -1635,6 +1635,28 @@ class CrawlerManagementScreen(Screen[None]):
                 keyword_matched.append(item)
         return keyword_matched
     
+    @staticmethod
+    def _effective_history_file_size(item: Dict[str, Any]) -> int:
+        """返回爬取历史行的有效文件大小（字节）。
+
+        P3.3 之前写入的历史记录以及部分早期合并产物的 `file_size` 为 0，
+        但磁盘文件实际存在；显示与排序时回退读取实际文件大小，避免同一
+        搜索结果里部分行有大小、部分行空白。
+        """
+        try:
+            size = int(item.get("file_size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if size > 0:
+            return size
+        file_path = item.get("file_path")
+        if not file_path or file_path == 'already_exists':
+            return 0
+        try:
+            return os.path.getsize(os.path.expanduser(str(file_path)))
+        except OSError:
+            return 0
+
     def _update_history_table(self, from_search: bool = False) -> None:
         """更新历史记录表格
         
@@ -1680,12 +1702,14 @@ class CrawlerManagementScreen(Screen[None]):
                     table._cell_tooltips[(str(item["id"]), "categories")] = categories_full
                 categories_display = format_categories_for_cell(categories_full)
 
-                # 格式化文件大小显示
+                # 格式化文件大小显示：历史/旧合并行的 file_size 可能为 0，按实际文件回退
                 size_display = ""
-                if "file_size" in item and item["file_size"]:
+                size_bytes = self._effective_history_file_size(item)
+                if size_bytes:
+                    item["file_size"] = size_bytes
                     try:
                         from src.utils.file_utils import FileUtils
-                        size_display = FileUtils.format_file_size(item["file_size"])
+                        size_display = FileUtils.format_file_size(size_bytes)
                     except Exception as e:
                         logger.debug(f"格式化文件大小失败: {e}")
                         size_display = ""
@@ -3536,11 +3560,12 @@ class CrawlerManagementScreen(Screen[None]):
         source = self.novel_site.get("name", t('book_details.local_import'))
         file_path = self._resolve_history_file_path(history_item)
         size_display = ""
-        if history_item.get("file_size"):
+        size_bytes = self._effective_history_file_size(history_item)
+        if size_bytes:
             try:
-                size_display = FileUtils.format_file_size(history_item.get("file_size"))
+                size_display = FileUtils.format_file_size(size_bytes)
             except Exception:
-                size_display = str(history_item.get("file_size"))
+                size_display = str(size_bytes)
 
         details = [
             (t("common.book_title"), history_item.get("novel_title", "")),
