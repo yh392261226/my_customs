@@ -620,34 +620,84 @@ class CrawlerManagementScreen(Screen[None]):
             handle_clear_confirmation
         )
 
-    def _ordered_selected_ids(self) -> List[str]:
-        """选中 ID 按最终表格序号（页码 + 页内行序）排序。
+    def _refresh_selected_positions(self) -> None:
+        """把选中项在最终表格中的全局整数下标记入 `_selected_history_positions`。
 
-        与勾选先后顺序无关：无论在哪一页勾选，都以最终表格顺序为准；
-        「上移/下移」与表头排序调整后的行序由 `_update_history_table()`
-        实时记录。无位置记录的条目兜底按选中顺序追加。
+        服务端分页下 `crawler_history` 是当前页切片，全局下标为
+        `(current_page - 1) * items_per_page + i`；全量模式下 `crawler_history`
+        本身就是全量有序列表，全局下标即 `i`。
         """
+        positions = self._selected_history_positions
+        offset = (
+            (self.current_page - 1) * self.items_per_page
+            if self._server_paged else 0
+        )
+        for i, item in enumerate(self.crawler_history):
+            rid = str(item.get("id"))
+            if rid in self.selected_history:
+                positions[rid] = offset + i
+
+    def _ensure_full_list_for_reorder(self) -> bool:
+        """手动重排前把 `crawler_history` 切换为全量有序列表。
+
+        `_move_to_position` / `_move_selected_up` / `_move_selected_down` /
+        `_sort_history` 都是按「全量列表」设计的：跨页选中项共用同一份列表的
+        槽位，未选中行绝对位置保持不变。服务端分页时 `crawler_history` 只含
+        当前页，直接原地重排会把当前页数据错误显示到其它页，且跨页选中项无法
+        参与排序。这里按服务端分页相同的筛选与排序读取全量行，再切到全量模式。
+        保留当前 `current_page`，使光标行号仍能映射到重排前的同一行。
+        """
+        site_id = self.novel_site.get('id')
+        if not site_id:
+            return False
+        if not self._server_paged:
+            return True
+        try:
+            filters = build_history_filters(self._filter_bar_filters)
+            sort = self._history_controller.sort
+            total = self.db_manager.get_crawl_history_count(int(site_id), filters, sort)
+            rows = (
+                self.db_manager.get_crawl_history_paged(
+                    int(site_id), 0, total, filters, sort
+                )
+                if total > 0 else []
+            )
+            success = get_global_i18n().t('common.success')
+            failed = get_global_i18n().t('common.failed')
+            self.crawler_history = [
+                history_row_to_view(row, self._book_categories_map, success, failed)
+                for row in rows
+            ]
+            self.crawler_history = self._filter_history(self.crawler_history)
+            self._server_paged = False
+            self._selected_history_items = {
+                str(item.get("id")): item for item in self.crawler_history
+                if str(item.get("id")) in self.selected_history
+            }
+            self._selected_history_positions.clear()
+            self._refresh_selected_positions()
+            self._manual_order_active = True
+            return True
+        except Exception as e:
+            logger.error(f"加载全量列表用于排序失败: {e}")
+            return False
+
+    def _ordered_selected_ids(self) -> List[str]:
+        """选中 ID 按最终表格中的全局序号排序，与勾选先后无关。"""
         selected = {str(rid) for rid in self.selected_history}
         if not selected:
             return []
+        self._refresh_selected_positions()
         selection_order = {
             rid: idx for idx, rid in enumerate(self.selected_history.ordered())
         }
-        positions = dict(self._selected_history_positions)
-        # 内存中的当前列表是顺序真源，直接按最终序号覆盖，避免缓存滞后
-        for i, item in enumerate(self.crawler_history):
-            rid = str(item.get("id"))
-            if rid in selected:
-                positions[rid] = (
-                    (self.current_page, i) if self._server_paged
-                    else (i // self.items_per_page + 1, i % self.items_per_page)
-                )
+        positions = self._selected_history_positions
         return sorted(
             selected,
             key=lambda rid: (
-                (0, *positions[rid])
+                (0, positions[rid])
                 if rid in positions
-                else (1, selection_order[rid], 0)
+                else (1, selection_order[rid])
             ),
         )
 
@@ -948,8 +998,10 @@ class CrawlerManagementScreen(Screen[None]):
         # N3 / P3.4：服务端分页数据源、控制器与跨页选中记录快照
         self._filter_bar_filters: Dict[str, str] = {}
         self._selected_history_items: Dict[str, Dict[str, Any]] = {}
-        # 选中 ID → (页码, 页内行序)，用于跨页按最终表格序号排合并顺序
-        self._selected_history_positions: Dict[str, tuple] = {}
+        # 选中 ID → 最终表格中的全局整数下标，用于跨页按最终序号排合并顺序
+        self._selected_history_positions: Dict[str, int] = {}
+        # 手动排序后的全量有序列表是否在翻页时继续使用（筛选/搜索/刷新时失效）
+        self._manual_order_active = False
         self._server_paged = True
         self._history_source = CrawlHistoryDataSource(
             self.db_manager, int(self.novel_site.get('id') or 0)
@@ -1472,8 +1524,18 @@ class CrawlerManagementScreen(Screen[None]):
             # 非翻页加载一律失效缓存，覆盖爬取完成、重试、删除历史等写操作（P3.5）
             if not from_paging:
                 self.invalidate_history_cache()
-                # 列表顺序可能随筛选/排序/搜索变化，失效旧的跨页选中位置记录
+                # 列表顺序可能随筛选/排序/搜索变化，失效旧的跨页选中位置与手动排序
                 self._selected_history_positions.clear()
+                self._manual_order_active = False
+            elif self._manual_order_active and not self._server_paged:
+                # 手动排序后的全量有序列表在翻页时保持原样，不被 DB 重载覆盖
+                self._selected_history_items = {
+                    rid: item for rid, item in self._selected_history_items.items()
+                    if rid in self.selected_history
+                }
+                self._refresh_selected_positions()
+                self._update_history_table(from_search=from_search)
+                return
             site_id = self.novel_site.get('id')
             if not site_id:
                 self.crawler_history = []
@@ -1526,6 +1588,7 @@ class CrawlerManagementScreen(Screen[None]):
                     rid = str(item.get("id"))
                     if rid in self.selected_history:
                         self._selected_history_items[rid] = item
+                self._refresh_selected_positions()
         except Exception as e:
             logger.error(f"加载爬取历史记录失败: {e}")
             self.crawler_history = []
@@ -1606,11 +1669,6 @@ class CrawlerManagementScreen(Screen[None]):
                 # 检查是否选中
                 # 注意：selected_history 中存储的是字符串类型的ID，需要将item["id"]转换为字符串进行比较
                 is_selected = "✓" if rid in self.selected_history else ""
-                if is_selected:
-                    # 记录最终表格序号（页码 + 页内行序），作为跨页合并顺序的依据
-                    self._selected_history_positions[rid] = (
-                        self.current_page, i - start_index
-                    )
                 
                 # 对novel_id进行URL解码，避免显示乱码
                 novel_id = item.get("novel_id", "")
@@ -2254,6 +2312,8 @@ class CrawlerManagementScreen(Screen[None]):
     def _move_selected_up(self) -> None:
         """上移光标所在行"""
         try:
+            if not self._ensure_full_list_for_reorder():
+                return
             # 获取当前光标所在行
             table = self.query_one("#crawl-history-table", DataTable)
             cursor_row = table.cursor_row
@@ -2281,6 +2341,8 @@ class CrawlerManagementScreen(Screen[None]):
             # 保存新的光标位置（上移后光标应该向上移动一行）
             new_cursor_row = max(0, cursor_row - 1)
             
+            self._selected_history_positions.clear()
+            self._refresh_selected_positions()
             # 更新表格显示
             self._update_history_table()
             
@@ -2296,9 +2358,7 @@ class CrawlerManagementScreen(Screen[None]):
                 for _ in range(new_cursor_row):
                     table.action_cursor_down()
             
-            # 只有在不是来自搜索时才设置表格焦点
-            if not from_search:
-                table.focus()
+            table.focus()
             
             
         except Exception as e:
@@ -2307,6 +2367,8 @@ class CrawlerManagementScreen(Screen[None]):
     def _move_selected_down(self) -> None:
         """下移光标所在行"""
         try:
+            if not self._ensure_full_list_for_reorder():
+                return
             # 获取当前光标所在行
             table = self.query_one("#crawl-history-table", DataTable)
             cursor_row = table.cursor_row
@@ -2341,6 +2403,8 @@ class CrawlerManagementScreen(Screen[None]):
             if new_cursor_row >= current_page_rows:
                 new_cursor_row = current_page_rows - 1
             
+            self._selected_history_positions.clear()
+            self._refresh_selected_positions()
             # 更新表格显示
             self._update_history_table()
             
@@ -2356,17 +2420,19 @@ class CrawlerManagementScreen(Screen[None]):
                 for _ in range(new_cursor_row):
                     table.action_cursor_down()
             
-            # 只有在不是来自搜索时才设置表格焦点
-            if not from_search:
-                table.focus()
+            table.focus()
             
             
         except Exception as e:
             logger.error(f"下移失败: {e}")
     
     def _move_to_position(self, target_position: int, from_search: bool = False) -> None:
-        """将当前光标所在的项移动到指定位置"""
+        """将当前光标所在项移动到被选中序列的指定位置（跨页一致）"""
         try:
+            # 服务端分页时先切到全量列表，使跨页选中项参与排序、页码计算不失真
+            if not self._ensure_full_list_for_reorder():
+                return
+
             # 获取当前光标所在行
             table = self.query_one("#crawl-history-table", DataTable)
             cursor_row = table.cursor_row
@@ -2460,26 +2526,13 @@ class CrawlerManagementScreen(Screen[None]):
             
             if new_current_index == -1:
                 return
-            
-            # 计算移动后新的光标位置
-            if new_current_index < start_index:
-                # 移动到当前页之前，将光标移动到当前页第一行
-                new_cursor_row = 0
-            elif new_current_index >= start_index + self.items_per_page:
-                # 移动到当前页之后，可能需要翻页
-                new_cursor_row = min(self.items_per_page - 1, len(self.crawler_history) - start_index - 1)
-            else:
-                # 移动到当前页内，计算新的光标位置
-                new_cursor_row = new_current_index - start_index
-            
-            # 更新表格显示
+
+            # 目标项可能落在其它页：先切到目标页，再按页内偏移恢复光标
+            self.current_page = new_current_index // self.items_per_page + 1
+            new_cursor_row = new_current_index - self._page_start_index
+            self._selected_history_positions.clear()
+            self._refresh_selected_positions()
             self._update_history_table()
-            
-            # 如果移动到其他页，计算新页码
-            new_page = new_current_index // self.items_per_page + 1
-            if new_page != self.current_page:
-                self.current_page = new_page
-                self._update_history_table()
             
             # 恢复光标到正确位置
             if hasattr(table, 'move_cursor'):
@@ -3228,6 +3281,9 @@ class CrawlerManagementScreen(Screen[None]):
             reverse: 是否倒序
         """
         try:
+            if not self._ensure_full_list_for_reorder():
+                return
+
             def get_sort_key(item: Dict[str, Any]) -> Any:
                 """获取排序键值"""
                 if column_key == "sequence":
@@ -3262,6 +3318,8 @@ class CrawlerManagementScreen(Screen[None]):
 
             # 使用 sort 函数进行排序
             self.crawler_history.sort(key=get_sort_key, reverse=reverse)
+            self._selected_history_positions.clear()
+            self._refresh_selected_positions()
 
         except Exception as e:
             logger.error(f"排序失败: {e}")
