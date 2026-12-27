@@ -9,6 +9,8 @@ import subprocess
 import platform
 import asyncio
 import re
+from collections import OrderedDict
+from collections.abc import MutableSet
 from typing import Dict, Any, Optional, List, Callable, ClassVar, Set
 from urllib.parse import unquote
 from textual.screen import Screen
@@ -82,6 +84,39 @@ HISTORY_FILTER_FIELDS = (
     FilterField("book_type", "书类型", "全部类型", type="select",
                 data=normalize_field_data(HISTORY_BOOK_TYPE_OPTIONS)),
 )
+
+
+class _OrderedIdSet(MutableSet):
+    """保持插入顺序的字符串 ID 集合，兼容 set 常用接口。
+
+    用于跨页选中时的稳定回退顺序；当前页的合并顺序仍以表格显示顺序为准。
+    """
+
+    def __init__(self, iterable=()) -> None:
+        self._items: "OrderedDict[str, None]" = OrderedDict()
+        for rid in iterable:
+            self.add(rid)
+
+    def __contains__(self, rid: object) -> bool:
+        return str(rid) in self._items
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def add(self, rid) -> None:
+        self._items[str(rid)] = None
+
+    def discard(self, rid) -> None:
+        self._items.pop(str(rid), None)
+
+    def clear(self) -> None:
+        self._items.clear()
+
+    def ordered(self) -> List[str]:
+        return list(self._items)
 
 
 # 书籍预览弹窗已迁移到 src/ui/widgets/book_view_dialog.py，与「查看详情 / 查看文件」
@@ -585,13 +620,48 @@ class CrawlerManagementScreen(Screen[None]):
             handle_clear_confirmation
         )
 
-    def _collect_selected_history_items(self) -> List[Dict[str, Any]]:
-        """跨页选中：优先取记录快照，缺失的按 ID 从 DB 回查，不依赖当前页数据。"""
+    def _ordered_selected_ids(self) -> List[str]:
+        """选中 ID 按最终表格序号（页码 + 页内行序）排序。
+
+        与勾选先后顺序无关：无论在哪一页勾选，都以最终表格顺序为准；
+        「上移/下移」与表头排序调整后的行序由 `_update_history_table()`
+        实时记录。无位置记录的条目兜底按选中顺序追加。
+        """
         selected = {str(rid) for rid in self.selected_history}
         if not selected:
             return []
+        selection_order = {
+            rid: idx for idx, rid in enumerate(self.selected_history.ordered())
+        }
+        positions = dict(self._selected_history_positions)
+        # 内存中的当前列表是顺序真源，直接按最终序号覆盖，避免缓存滞后
+        for i, item in enumerate(self.crawler_history):
+            rid = str(item.get("id"))
+            if rid in selected:
+                positions[rid] = (
+                    (self.current_page, i) if self._server_paged
+                    else (i // self.items_per_page + 1, i % self.items_per_page)
+                )
+        return sorted(
+            selected,
+            key=lambda rid: (
+                (0, *positions[rid])
+                if rid in positions
+                else (1, selection_order[rid], 0)
+            ),
+        )
+
+    def _collect_selected_history_items(self) -> List[Dict[str, Any]]:
+        """跨页选中：按最终表格序号取记录快照，缺失的按 ID 从 DB 回查。
+
+        顺序严格遵循选中行在最终表格中的序号（页码 + 页内行序），与勾选先后
+        无关；含手动上移/下移与表头排序调整后的结果。
+        """
+        ordered_ids = self._ordered_selected_ids()
+        if not ordered_ids:
+            return []
         cached = dict(self._selected_history_items)
-        missing = [rid for rid in selected if rid not in cached]
+        missing = [rid for rid in ordered_ids if rid not in cached]
         if missing:
             success = get_global_i18n().t('common.success')
             failed = get_global_i18n().t('common.failed')
@@ -599,7 +669,7 @@ class CrawlerManagementScreen(Screen[None]):
                 view = history_row_to_view(row, self._book_categories_map, success, failed)
                 cached[str(view.get("id"))] = view
             self._selected_history_items.update(cached)
-        return [cached[rid] for rid in sorted(selected) if rid in cached]
+        return [cached[rid] for rid in ordered_ids if rid in cached]
 
     def _retry_selected_failed(self) -> None:
         """P3.15：把跨页选中的失败记录合并为 1 个批量重试任务。
@@ -873,10 +943,13 @@ class CrawlerManagementScreen(Screen[None]):
         self.title = get_global_i18n().t('crawler.title')
         
         # 多选相关属性
-        self.selected_history: Set[str] = set()  # 选中的历史记录ID
+        # 有序集合：既保留 set 语义，也为跨页选中提供稳定的选择顺序
+        self.selected_history = _OrderedIdSet()  # 选中的历史记录ID
         # N3 / P3.4：服务端分页数据源、控制器与跨页选中记录快照
         self._filter_bar_filters: Dict[str, str] = {}
         self._selected_history_items: Dict[str, Dict[str, Any]] = {}
+        # 选中 ID → (页码, 页内行序)，用于跨页按最终表格序号排合并顺序
+        self._selected_history_positions: Dict[str, tuple] = {}
         self._server_paged = True
         self._history_source = CrawlHistoryDataSource(
             self.db_manager, int(self.novel_site.get('id') or 0)
@@ -1399,6 +1472,8 @@ class CrawlerManagementScreen(Screen[None]):
             # 非翻页加载一律失效缓存，覆盖爬取完成、重试、删除历史等写操作（P3.5）
             if not from_paging:
                 self.invalidate_history_cache()
+                # 列表顺序可能随筛选/排序/搜索变化，失效旧的跨页选中位置记录
+                self._selected_history_positions.clear()
             site_id = self.novel_site.get('id')
             if not site_id:
                 self.crawler_history = []
@@ -1526,10 +1601,16 @@ class CrawlerManagementScreen(Screen[None]):
             # 添加当前页的数据行
             for i in range(start_index, end_index):
                 item = self.crawler_history[i]
+                rid = str(item["id"])
                 
                 # 检查是否选中
                 # 注意：selected_history 中存储的是字符串类型的ID，需要将item["id"]转换为字符串进行比较
-                is_selected = "✓" if str(item["id"]) in self.selected_history else ""
+                is_selected = "✓" if rid in self.selected_history else ""
+                if is_selected:
+                    # 记录最终表格序号（页码 + 页内行序），作为跨页合并顺序的依据
+                    self._selected_history_positions[rid] = (
+                        self.current_page, i - start_index
+                    )
                 
                 # 对novel_id进行URL解码，避免显示乱码
                 novel_id = item.get("novel_id", "")

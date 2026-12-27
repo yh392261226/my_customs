@@ -1849,7 +1849,10 @@ class Bookshelf:
             os.makedirs(target_dir, exist_ok=True)
             
             # 合并书籍内容：每本书先统一重排（无论新旧格式），再用空行分隔拼接
+            # 同时记录每本源书重排段在合并全文中的偏移，供阅读进度/书签位置映射
             merged_content = []
+            source_segments = []
+            merged_offset = 0
             for i, book in enumerate(books_to_merge):
                 try:
                     # 读取书籍内容
@@ -1867,17 +1870,28 @@ class Bookshelf:
                         except Exception:
                             # 重排异常时退回原内容，保证合并不中断
                             typeset = content.rstrip() + "\n"
+                        source_segments.append({
+                            "path": book.path,
+                            "title": book.title,
+                            "raw_content": content,
+                            "typeset": typeset,
+                            "offset": merged_offset,
+                            "length": len(typeset),
+                        })
                         merged_content.append(typeset)
+                        merged_offset += len(typeset)
                         merged_content.append("\n\n")  # 书籍之间空行分隔（不再使用分隔符）
+                        merged_offset += 2
                     else:
                         logger.warning(f"无法读取书籍内容: {book.title}")
                 except Exception as e:
                     logger.error(f"读取书籍内容失败 {book.title}: {e}")
-            
+
+            merged_full_text = ''.join(merged_content)
             # 写入合并后的文件
             # 按合并逻辑：无论书籍内容是否为空都生成新合并文件（全为空时即生成空文件）
             with open(new_filepath, 'w', encoding='utf-8') as f:
-                f.write(''.join(merged_content))
+                f.write(merged_full_text)
             
             # 确定合并后的书籍作者
             if new_author:
@@ -1938,6 +1952,22 @@ class Bookshelf:
                     recycle_bin.add_created_paths(real_batch, [new_filepath])
                 except Exception as e:
                     logger.error(f"登记合并产物失败: {e}")
+
+                # 删除源书之前迁移阅读进度与书签：进度写在新书路径上，
+                # 撤销合并时随新书一并移除、源书进度从回收站快照恢复。
+                try:
+                    from src.core.merged_reading_progress import migrate_merge_reading_progress
+                    migrate_merge_reading_progress(
+                        self.db_manager,
+                        source_segments=source_segments,
+                        merged_path=new_book.path,
+                        merged_title=new_title,
+                        merged_content=merged_full_text,
+                        merged_author=getattr(new_book, "author", final_author),
+                        merged_format=getattr(new_book, "format", ".txt"),
+                    )
+                except Exception as e:
+                    logger.error(f"迁移合并阅读进度失败（不阻断合并）: {e}")
 
                 # 删除原书籍（记录 + 文件统一进入回收站，可按批次整体恢复）
                 deleted_count = 0
