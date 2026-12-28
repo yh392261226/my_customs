@@ -30,7 +30,7 @@ class GetBooksScreen(Screen[None]):
     BINDINGS: ClassVar[list[tuple[str, str, str]]] = [
         ("N", "open_novel_sites", get_global_i18n().t('get_books.shortcut_n')),
         ("P", "open_proxy_list", get_global_i18n().t('common.proxy_settings')),
-        ("o", "open_books_folder", get_global_i18n().t('common.book_toc')),
+        # ("o", "open_books_folder", get_global_i18n().t('common.book_toc')),
         ("enter", "open_selected", get_global_i18n().t('get_books.shortcut_enter')),
         ("space", "open_selected", get_global_i18n().t('common.enter')),
         ("p", "prev_page", get_global_i18n().t('common.prev_page')),
@@ -40,7 +40,7 @@ class GetBooksScreen(Screen[None]):
         ("r", "clear_all_invalid", get_global_i18n().t('common.clean_invalid')),
         ("C", "check_all_sites", get_global_i18n().t('common.one_click_check')),
         ("G", "one_click_crawl", get_global_i18n().t('get_books.one_click_crawl')),
-        ("F", "view_book_catalog", get_global_i18n().t('common.book_toc')),
+        ("F", "open_books_folder", get_global_i18n().t('common.book_toc')),
     ]
 
 
@@ -1328,7 +1328,7 @@ class GetBooksScreen(Screen[None]):
             self.notify(f"{get_global_i18n().t('get_books.one_click_crawl')}: {e}", severity="error")
 
     def action_view_book_catalog(self) -> None:
-        """b键 - 打开书籍目录"""
+        """F键 - 打开书籍目录"""
         self.action_open_books_folder()
     
     def on_input_changed(self, event: Input.Changed) -> None:
