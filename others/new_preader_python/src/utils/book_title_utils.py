@@ -244,6 +244,20 @@ _CHAPTER_COLON_TAIL_NOISE_RE = re.compile(
     + r')\s*[）)]\s*[:：]'
 )
 
+# 两链共用噪声规则：括号内同时含「章节数字」与「上/中/下」分册标记，
+# 如（5上下）、（6上）、（28中 下）、（1-5下）、（30上）、（1上-2下）、
+# （１－２３下）。这是「章节号 + 上中下分册」的合写，整段属于章节噪声，
+# 搜索链与核心键链都整段剥除，使同书不同分册写法归一为同一书名。
+# 裸（上）/（中）/（下）/（上中下）不含数字，仍按卷册标识保留；
+# 括号内只允许数字、数字连接符、完/结与分册字，不吞任意中文说明文字。
+_CHAPTER_PART_PAREN_NOISE_RE = re.compile(
+    r'[（(]\s*'
+    r'(?=[^）)]*[\d０-９一二三四五六七八九十百千万])'
+    r'(?=[^）)]*[上中下])'
+    r'[\d０-９一二三四五六七八九十百千万\s.\-–—－~～+＋上中下完结]*'
+    r'[）)]'
+)
+
 
 # 作者 / 译者标记，按长度降序以便优先匹配「作者/译者」双字词。
 # 注意：不能按此列表顺序逐个 find 并在首个命中处 break——「译者」排在「作者」
@@ -291,6 +305,8 @@ def remove_chapter_info(title: str) -> str:
         if colon_tail:
             result = colon_tail.group(1).strip()
         result = _VOLUME_CHAPTER_RANGE_NOISE_RE.sub('', result).strip()
+        # 两链共用噪声规则：整段剥除「（章节号 + 上/中/下分册）」。
+        result = _CHAPTER_PART_PAREN_NOISE_RE.sub('', result).strip()
         # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
         vol_re, vol_repl = _VOLUME_RANGE_RULE
         result = vol_re.sub(vol_repl, result).strip()
@@ -434,6 +450,8 @@ def normalize_search_keyword(title: str) -> str:
         # 两链共用噪声规则：卷号+章节范围整段是噪声（第三卷 53-56），
         # 先于保留卷号的 _VOLUME_RANGE_RULE 剥除。
         result = _VOLUME_CHAPTER_RANGE_NOISE_RE.sub('', result).strip()
+        # 两链共用噪声规则：整段剥除「（章节号 + 上/中/下分册）」。
+        result = _CHAPTER_PART_PAREN_NOISE_RE.sub('', result).strip()
         # 卷册+数字范围：保留「（第二卷）」形式的卷册标识，剥掉数字范围
         vol_re, vol_repl = _VOLUME_RANGE_RULE
         result = vol_re.sub(vol_repl, result).strip()
