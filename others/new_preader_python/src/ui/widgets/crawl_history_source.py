@@ -13,7 +13,11 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from src.ui.widgets.async_paged_table import PageResult
 from src.utils.cache_utils import TTLLRUCache, make_cache_key
-from src.utils.sql_builders import CrawlHistoryQuery, normalize_history_keyword
+from src.utils.sql_builders import (
+    CrawlHistoryQuery,
+    normalize_history_keyword,
+    normalize_history_keyword_literal,
+)
 
 
 class CrawlHistoryDataSource:
@@ -75,6 +79,9 @@ def build_history_filters(
     }
     raw_keyword = merged.get("keyword") or str(keyword or "").strip()
     merged["keyword"] = normalize_history_keyword(raw_keyword)
+    literal = normalize_history_keyword_literal(raw_keyword)
+    if literal and literal != merged["keyword"]:
+        merged["keyword_literal"] = literal
     return {key: value for key, value in merged.items() if value}
 
 

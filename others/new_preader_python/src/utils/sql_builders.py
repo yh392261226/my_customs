@@ -46,6 +46,17 @@ def normalize_history_keyword(raw: Any) -> str:
     return _crawl_match_norm(cleaned)
 
 
+def normalize_history_keyword_literal(raw: Any) -> str:
+    """保留章节信息的字面归一形态，用于与 DB 列做精确子串匹配。
+
+    DB 列 ``CRAWL_MATCH_NORM(novel_title)`` 保留章节号；当章节括号后还带
+    「（父女）」「[原创]」「+番外」或无「作者」前缀的作者名时，剥掉章节的
+    关键词会变成「书名+尾部标签」的中间缺段子串而漏召回。本形态只做
+    简繁/全半角/标点空白/下划线归一，与剥章节形态取 OR 并集。
+    """
+    return _crawl_match_norm(str(raw or "").strip())
+
+
 @dataclass(frozen=True)
 class LatestReadingProgressQuery:
     """构建「每本书最新一条阅读进度」查询。
@@ -269,14 +280,24 @@ class CrawlHistoryQuery:
             params.append(end_date)
 
         keyword = self.keyword
-        if keyword:
-            pattern = f"%{keyword}%"
-            conditions.append(
-                "(CRAWL_MATCH_NORM(COALESCE(novel_title,'')) LIKE ? "
-                "OR CRAWL_MATCH_NORM(COALESCE(novel_id,'')) LIKE ? "
-                "OR CRAWL_MATCH_NORM(COALESCE(pinyin,'')) LIKE ?)"
+        literal = normalize_history_keyword_literal(
+            self.filters.get("keyword_literal") or self.filters.get("keyword")
+        )
+        patterns = list(dict.fromkeys(
+            f"%{key}%" for key in (keyword, literal) if key
+        ))
+        if patterns:
+            columns = (
+                "CRAWL_MATCH_NORM(COALESCE(novel_title,''))",
+                "CRAWL_MATCH_NORM(COALESCE(novel_id,''))",
+                "CRAWL_MATCH_NORM(COALESCE(pinyin,''))",
             )
-            params.extend([pattern, pattern, pattern])
+            conditions.append(
+                "(" + " OR ".join(
+                    f"{column} LIKE ?" for column in columns for _ in patterns
+                ) + ")"
+            )
+            params.extend(pattern for _ in columns for pattern in patterns)
 
         return " AND ".join(conditions), tuple(params)
 
