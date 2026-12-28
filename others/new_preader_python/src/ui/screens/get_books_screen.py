@@ -40,7 +40,7 @@ class GetBooksScreen(Screen[None]):
         ("r", "clear_all_invalid", get_global_i18n().t('common.clean_invalid')),
         ("C", "check_all_sites", get_global_i18n().t('common.one_click_check')),
         ("G", "one_click_crawl", get_global_i18n().t('get_books.one_click_crawl')),
-        ("b", "view_book_catalog", get_global_i18n().t('common.book_toc')),
+        ("F", "view_book_catalog", get_global_i18n().t('common.book_toc')),
     ]
 
 
