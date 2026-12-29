@@ -693,14 +693,19 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
 
         选中集与分组均基于 novel_id 身份存储，排序原地重排后自动跟随，无需迁移。
         """
-        from urllib.parse import unquote
+        if column_key == "title":
+            # 与合并详情弹窗完全共用 sort_books_by_chapter 的自然阅读顺序，
+            # 保证汉字/数字章节号、上中下/前序终完分册与 +番外 附加段同口径。
+            sorted_books, _ = SmartTitleUtils.sort_books_by_chapter(
+                self._crawled_books, title_key='title'
+            )
+            if reverse:
+                sorted_books.reverse()
+            self._crawled_books = sorted_books
+            return
 
         def get_sort_key(book: Dict[str, Any]):
-            if column_key == "title":
-                # 复用底层「卷序 + 章节号」自然阅读顺序键，与合并详情一致
-                vk = SmartTitleUtils._volume_chapter_key(book.get('title', book.get('novel_title', '')))
-                return vk
-            elif column_key == "group":
+            if column_key == "group":
                 # 组别顺序：F(前置) < M(中间) < B(后置) < 未分配
                 nid = book.get('novel_id')
                 order = {self.GROUP_FRONT: 0, self.GROUP_MIDDLE: 1, self.GROUP_BACK: 2}

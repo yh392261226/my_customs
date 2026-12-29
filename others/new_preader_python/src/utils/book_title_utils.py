@@ -139,6 +139,9 @@ CHAPTER_PATTERNS = [
     # （如「（一百——一百零九）」对应「（1-99）」）此前剥不掉，令同书得到
     # 不同核心键（妻情如冰 / 一百一百零九），三入口都识别不出。
     re.compile(rf'[（(]\s*({_CHAPTER_NUM})\s*[-–—－]+\s*({_CHAPTER_NUM})[^）)]*[）)]'),
+    # （100章）/（第100章）/（100回）/（100话）/（44章之后）——括号内含章级量词，
+    # 既有纯数字括号规则失配；只覆盖章/回/话/节，不含卷/部/篇/集等卷册标识。
+    re.compile(rf'[（(]\s*(?:第\s*)?{_CHAPTER_NUM}\s*[章节回话节](?:之后|完|完结)?\s*[）)]'),
     # （数字）单独：（36）/（三十六）/（一）/（二）——与上面的范围规则同样
     # 对称接受中文数字，覆盖「（1-35）」与「（三十六）」等同书写法。
     re.compile(rf'[（(]\s*({_CHAPTER_NUM})\s*[）)]'),
@@ -244,6 +247,18 @@ _CHAPTER_COLON_TAIL_NOISE_RE = re.compile(
     + r')\s*[）)]\s*[:：]'
 )
 
+# 两链共用噪声规则：显式书名号包裹的「【书名】（纯章节号/章节范围）」之后的
+# 一切（章节标题、状态标签、作者、站点后缀）都是噪声，命中即整段截断只留【书名】。
+# 要求括号内为纯章节信息（数字/范围/章回量词/上中下/完结等），不含任意中文说明，
+# 从而保留「（上篇）」「（原作版）」「（皇家乳母篇 1-5）」等卷册/分部区分。
+# 搜索链保留【】/（）原形态，核心键链 normalize_match_text 后为 []/()，两形态兼容。
+_BRACKETED_CHAPTER_NOISE_TAIL_RE = re.compile(
+    r'^([【\[][^】\]]+[】\]])\s*[（(]\s*(?:第\s*)?[\d０-９一二三四五六七八九十百千万]+'
+    r'(?:[.\-–—－~～+＋\s]*[\d０-９一二三四五六七八九十百千万]+)*[章节回话节]?'
+    r'(?:\s*(?:上中下|上中|上下|中下|上|中|下|完结|完|全|之后))*'
+    r'\s*[）)].*$'
+)
+
 # 两链共用噪声规则：括号内同时含「章节数字」与「上/中/下」分册标记，
 # 如（5上下）、（6上）、（28中 下）、（1-5下）、（30上）、（1上-2下）、
 # （１－２３下）。这是「章节号 + 上中下分册」的合写，整段属于章节噪声，
@@ -299,8 +314,10 @@ def remove_chapter_info(title: str) -> str:
     # 内部的数字范围（32-36）才暴露出来被后续规则命中；单次扫描会残留数字。
     prev = None
     for _ in range(6):
-        # 两链共用噪声规则：先截断「（章节号）：章节标题」，再整段剥除
-        # 「（第X卷 数字范围）」，最后才走保留裸卷号的 _VOLUME_RANGE_RULE。
+        # 两链共用噪声规则：先截断「【书名】（纯章节号）后的状态标签/作者」，
+        # 再截断「（章节号）：章节标题」，随后整段剥除「（第X卷 数字范围）」，
+        # 最后才走保留裸卷号的 _VOLUME_RANGE_RULE。
+        result = _BRACKETED_CHAPTER_NOISE_TAIL_RE.sub(r'\1', result).strip()
         colon_tail = _CHAPTER_COLON_TAIL_NOISE_RE.match(result)
         if colon_tail:
             result = colon_tail.group(1).strip()
@@ -443,7 +460,9 @@ def normalize_search_keyword(title: str) -> str:
     # （后者内部会做 NFKC/标点归一化，把「，」变成半角「,」）
     prev = None
     for _ in range(6):
-        # 两链共用噪声规则：「（章节号）：本章标题/描述」先截断只留书名。
+        # 两链共用噪声规则：「【书名】（纯章节号）后的状态标签/作者」与
+        # 「（章节号）：本章标题/描述」先截断只留书名，避免噪声并进搜索词。
+        result = _BRACKETED_CHAPTER_NOISE_TAIL_RE.sub(r'\1', result).strip()
         colon_tail = _CHAPTER_COLON_TAIL_NOISE_RE.match(result)
         if colon_tail:
             result = colon_tail.group(1).strip()

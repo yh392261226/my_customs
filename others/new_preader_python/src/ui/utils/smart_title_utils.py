@@ -167,6 +167,10 @@ class SmartTitleUtils:
     # 数字后缀字符（数字后的 上/下/中 等标记）
     _NUM_SUFFIX_CHARS = set('上下中前後后内外終终完正續续附增補补篇回章集卷冊册部')
 
+    # 分册/顺序标记的自然阅读序（合并模式排序专用，不改变章节范围合并语义）
+    # 序 → 前 → 上 → 中 → 下 → 终 → 完；normalize_match_text 已把 終 归一为 终。
+    _PART_ORDER = {'序': 0, '前': 1, '上': 2, '中': 3, '下': 4, '终': 5, '完': 6}
+
     @staticmethod
     def _parse_numeric(s: str):
         """解析数字字符串为整数或浮点（支持阿拉伯、全角、小数）"""
@@ -705,54 +709,118 @@ class SmartTitleUtils:
         return (0, v)
 
     @staticmethod
+    def _pure_marker_text(title: str) -> str:
+        """
+        识别「纯分册标记括号」（如（序）（序章）（前）（上）（中）（下）（终）（完））。
+
+        仅供排序使用，不改动 extract_chapter_info / generate_smart_title：
+        部分书名号后的纯标记括号（如「【书名】（序章）」）在既有解析里不被视为
+        章节，排序时仍需按序/前/上中下/终完归位，而不是按书名码点乱排。
+        """
+        low = normalize_match_text(title or '', collapse_spaces=False)
+        for m in re.finditer(r'[(（]([^()（）]*)[)）]', low):
+            inner = re.sub(r'[+＋·、，,\s\-–—~－]', '', m.group(1))
+            if not inner:
+                continue
+            if all(c in SmartTitleUtils._PART_ORDER or c in SmartTitleUtils._NUM_SUFFIX_CHARS
+                   for c in inner) and any(c in SmartTitleUtils._PART_ORDER for c in inner):
+                return inner
+        return ''
+
+    @staticmethod
+    def _chapter_part_rank(title: str) -> Tuple[int, ...]:
+        """
+        提取章节中的「序/前/上/中/下/终/完」分册顺序键，供同卷同章节号排序。
+
+        按自然阅读序输出标记序号元组：序=(0,) < 前=(1,) < 上=(2,) < 中=(3,) <
+        下=(4,) < 终=(5,) < 完=(6,)。复合标记「上下」=(2, 4)、
+        「上中下」=(2, 3, 4)、「下完」=(4, 6)；无分册字返回 (-1,)，
+        排在带分册字之前；无法解析返回 (9,)。
+        """
+        info = SmartTitleUtils.extract_chapter_info(title)
+        if not info:
+            text = SmartTitleUtils._pure_marker_text(title)
+            if not text:
+                return (9,)
+        elif info[0] == -1:
+            text = info[4] or ''
+        else:
+            text = (info[7] or '') + (info[4] or '') + (info[6] or '')
+        ranks = tuple(
+            SmartTitleUtils._PART_ORDER[c]
+            for c in sorted(
+                (ch for ch in text if ch in SmartTitleUtils._PART_ORDER),
+                key=lambda ch: SmartTitleUtils._PART_ORDER[ch],
+            )
+        )
+        return ranks if ranks else (-1,)
+
+    @staticmethod
     def _volume_chapter_key(title: str) -> Tuple[float, float]:
         """
         为排序提取「卷序 + 真实章节号」两级键，使同一书名下
-        「普通卷 → 第二卷 → 同人续 → 番外」按人类阅读顺序升序，
+        「序/前 → 普通卷 → 第二卷 → 同人续 → 终卷 → 番外」按人类阅读顺序升序，
         且每卷内按真实章节号升序。
 
         这是 sort_books_by_chapter 专用的排序增强，不改动 extract_chapter_info
         的标题生成/范围合并语义。解决如下形式解析错乱：
           - （第二卷）(17) ：卷号被正确识别为卷序 2，括号里的 17 作为真实章节号
           - （同人续 26完）：「同人续」识别为续作卷序（排在普通卷/第二卷之后）
+          - （序-7下完）/（前1-3）：序/前缀排在所有数字卷之前
+          - （1-11上+番外1-2）：+ 之后的附加段不触发番外卷序
           - （1-0017）：取起始章节号 1
 
         Returns:
             (volume_order, chapter) 元组，均为可比较数值。
         """
         vol = 1.0  # 默认第一卷（无卷标）
-        # 卷序识别只看归一后的文本；原书名字串不改动
+        # 卷序只看归一后的文本；原书名字串不改动
         low = normalize_match_text(title or '', collapse_spaces=False)
+
+        # 章节括号内 + 之后的附加段（如（1-11上+番外1-2）、（1-9下+续写））
+        # 是主章节范围的补充标签，不代表独立番外/续作卷；剥掉后再判卷序，
+        # 避免同书主章节被误排到 vol=99/90 之后造成上中下乱排。
+        low_ctx = re.sub(
+            r'([(（])([^()（）]*)([)）])',
+            lambda m: m.group(1) + re.split(r'[+＋]', m.group(2))[0] + m.group(3),
+            low,
+        )
+        bm = re.search(r'[\(（]([^()（）]*)[\)）]', low_ctx)
+        main = re.split(r'[+＋]', bm.group(1))[0] if bm else ''
 
         # ── 1. 标准卷标：第N卷 / N卷 / 卷N（支持阿拉伯/中文数字）──
         num_atom = (r'[0-9０-９]+|'
                     r'[零一二三四五六七八九十百千万〇壹贰叁肆伍陆柒捌玖拾佰仟萬]+')
-        m = re.search(r'第\s*(' + num_atom + r')\s*卷', low)
+        m = re.search(r'第\s*(' + num_atom + r')\s*卷', low_ctx)
         if not m:
-            m = re.search(r'(' + num_atom + r')\s*卷(?!\S)', low)
+            m = re.search(r'(' + num_atom + r')\s*卷(?!\S)', low_ctx)
         if not m:
-            m = re.search(r'卷\s*(' + num_atom + r')', low)
+            m = re.search(r'卷\s*(' + num_atom + r')', low_ctx)
         if m:
             v = SmartTitleUtils.extract_number_from_string(m.group(1))
             if v is not None:
                 vol = float(v)
 
-        # ── 2. 续作 / 同人续：排在所有标准卷之后 ──
-        if '续' in low or '同人' in low:
-            sm = re.search(r'续\s*(' + num_atom + r')', low)
+        # ── 2. 序 / 前（章节括号内前缀）：排在所有数字卷之前 ──
+        if re.match(r'^\s*[序前]', main):
+            vol = 0.0
+
+        # ── 3. 续作 / 同人续：排在所有标准卷之后 ──
+        if '续' in low_ctx or '同人' in low_ctx:
+            sm = re.search(r'续\s*(' + num_atom + r')', low_ctx)
             vol = 90.0 + (float(SmartTitleUtils.extract_number_from_string(sm.group(1)))
                           if sm and SmartTitleUtils.extract_number_from_string(sm.group(1)) is not None else 0.0)
 
-        # ── 2b. 终卷 / 終卷：排在所有数字卷与续作之后、番外之前 ──
+        # ── 3b. 终卷 / 終卷：排在所有数字卷与续作之后、番外之前 ──
         # normalize_match_text 已把 終 归一为 终，故只需检查 终卷。
-        if '终卷' in low:
+        if '终卷' in low_ctx:
             vol = 98.0
 
-        # ── 3. 番外 / 外传：永远最后 ──
-        if '番外' in low or '外传' in low:
+        # ── 4. 番外 / 外传：永远最后 ──
+        if '番外' in low_ctx or '外传' in low_ctx:
             vol = 99.0
 
-        # ── 4. 真实章节号：取最后一个「非卷标括号」内的首个数字范围 ──
+        # ── 5. 真实章节号：取最后一个「非卷标括号」内的首个数字范围 ──
         chap = None
         for mm in re.finditer(r'[\(（]([^\(\)（）]*)[\)）]', low):
             inner = mm.group(1)
@@ -764,7 +832,30 @@ class SmartTitleUtils:
         if chap is None:
             # 退而从整标题取首个数字
             num = re.search(r'([0-9０-９]+(?:\.[0-9０-９]+)?)', low)
-            chap = float(num.group(1)) if num else 0.0
+            chap = float(num.group(1)) if num else None
+        if chap is None:
+            # 中文/大写中文/罗马数字章节号（如「第三章」「第十章」「第III章」）：
+            # 标题中无阿拉伯数字，复用 extract_chapter_info 已解析出的章节号，
+            # 避免所有汉字章节号都落成 0.0 而排到「1-2」之前。
+            info = SmartTitleUtils.extract_chapter_info(title)
+            if info and info[0] not in (None, -1):
+                start = info[0]
+                if isinstance(start, (int, float)):
+                    chap = float(start)
+                elif isinstance(start, tuple) and start:
+                    chap = float(start[-1])
+        if chap is None:
+            # 裸中文数字章号（如「二十章」「三回」，无「第」且无括号）兜底
+            cn_m = re.search(
+                r'([零一二三四五六七八九十百千万〇壹贰叁肆伍陆柒捌玖拾佰仟萬]+)\s*[章回节]',
+                low,
+            )
+            if cn_m:
+                cn_v = SmartTitleUtils.extract_number_from_string(cn_m.group(1))
+                if cn_v is not None:
+                    chap = float(cn_v)
+        if chap is None:
+            chap = 0.0
 
         return (vol, chap)
 
@@ -1146,19 +1237,45 @@ class SmartTitleUtils:
         for idx, book in enumerate(books):
             title = book.get(title_key, '') if isinstance(book, dict) else getattr(book, title_key, '')
             info = SmartTitleUtils.extract_chapter_info(title)
-            if info and info[0] != -1:
+            part_rank = SmartTitleUtils._chapter_part_rank(title)
+            pure_marker = ''
+            if not info:
+                pure_marker = SmartTitleUtils._pure_marker_text(title)
+            if (info and info[0] == -1) or pure_marker:
+                # 纯标记（序/前/上/中/下/终/完）：按标记语义安排锚点，
+                # 不再一律丢到末尾按书名码点排（否则 上 < 下 < 中 乱排）。
+                marker = (info[4] if info else '') or pure_marker
+                if any(c in marker for c in '序前'):
+                    vol, chap, end = 0.0, -2.0, -2.0
+                elif any(c in marker for c in '终完'):
+                    vol, chap, end = 1.0, 1e9, 1e9
+                else:
+                    vol, chap, end = 0.0, 0.0, 0.0
+                indexed.append((vol, chap, end, part_rank, idx, book, title))
+            elif info and info[0] != -1:
                 # 数字章节号：提取「卷序 + 真实章节号」两级键，保证
-                # 普通卷 → 第二卷 → 同人续 → 番外 按人类阅读顺序，卷内按章节升序。
+                # 序/前 → 普通卷 → 第二卷 → 同人续 → 终卷 → 番外 按人类阅读顺序，
+                # 卷内按真实章节号升序，同号按分册顺序键（上→中→下）升序。
                 vol, chap = SmartTitleUtils._volume_chapter_key(title)
                 # end 仍用于同卷同章起点时的稳定排序（取范围末端）
-                end = info[1] if isinstance(info[1], (int, float)) else (info[1][-1] if isinstance(info[1], tuple) and info[1] else chap)
-                indexed.append((vol, chap, end, idx, book, title))
+                end_raw = info[1]
+                if isinstance(end_raw, (int, float)):
+                    end = float(end_raw)
+                elif isinstance(end_raw, tuple) and end_raw:
+                    end = float(end_raw[-1])
+                else:
+                    end = chap
+                indexed.append((vol, chap, end, part_rank, idx, book, title))
             else:
-                # 无法提取章节号 / 纯标记：放到末尾，按书名排序
-                indexed.append((float('inf'), float('inf'), float('inf'), idx, book, title))
+                # 完全无法提取章节号：放到末尾，按书名排序
+                indexed.append((float('inf'), float('inf'), float('inf'), (9,), idx, book, title))
 
-        # 排序键：卷序 → 章节号 → 章节范围末端 → 书名（正序，忽略大小写）→ 原始顺序
-        indexed.sort(key=lambda x: (x[0], x[1], x[2], normalize_match_text(x[5] or ''), x[3]))
+        # 排序键：卷序 → 章节号 → 章节范围末端 → 分册顺序 → 书名 → 原始顺序
+        indexed.sort(
+            key=lambda x: (
+                x[0], x[1], x[2], x[3], normalize_match_text(x[6] or ''), x[4]
+            )
+        )
 
-        sorted_books = [item[4] for item in indexed]
+        sorted_books = [item[5] for item in indexed]
         return sorted_books, True
