@@ -252,9 +252,10 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
 
     def on_mount(self) -> None:
         self.theme_manager.apply_theme_to_screen(self)
+        # 进入弹窗即聚焦「开始监听」按钮，而非书籍 ID 输入框；
+        # 可直接按 Enter/Space 启动浏览器监听，也避免误输入 ID。
         try:
-            input_widget = self.query_one("#fm-novel-id-input", Input)
-            input_widget.focus()
+            self.query_one("#fm-toggle-monitor-btn", Button).focus()
         except Exception:
             pass
 
@@ -270,8 +271,8 @@ class FillMissingDialog(ModalScreen[Dict[str, Any]]):
             self._load_target_preview()
 
             # 进入合并模式后将焦点移到书籍列表 DataTable，
-            # 否则焦点仍停留在输入框（on_mount 时聚焦的 #fm-novel-id-input），
-            # 此时按 a / space 会被输入框当作文本输入消费，导致全局快捷键失效。
+            # 否则焦点仍停留在输入框 / 监听按钮上，
+            # 此时按 a / space 会被输入框当作文本输入消费或误触发监听按钮，导致全局快捷键失效。
             try:
                 self.query_one("#fm-books-table", DataTable).focus()
             except Exception:
