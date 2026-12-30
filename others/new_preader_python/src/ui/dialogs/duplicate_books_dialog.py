@@ -63,6 +63,59 @@ def resolve_group_anchor(groups: List[DuplicateGroup], anchor_key: Optional[froz
     return max(0, min(previous_index, len(groups) - 1))
 
 
+def resolve_next_pending_group_index(
+    groups_before: List[DuplicateGroup],
+    groups_after: List[DuplicateGroup],
+    skipped_keys: set,
+    selected_paths: set,
+    previous_index: int,
+    anchor_key: Optional[frozenset] = None,
+) -> int:
+    """删除后定位「已跳过分组之后第一个未跳过、未选中」的分组。
+
+    删除会让后续分组整体前移；若沿用删除前的 current_group_index，就会直接
+    跳到靠后的分组，漏掉刚暴露出来的待处理组。这里以稳定组 key 记录删除前
+    位置，先求「跳过分界」（已跳过分组中最靠后的原始位置），再在剩余分组中
+    取分界之后第一个既未跳过、也没有待删选中项的分组。
+    """
+    if not groups_after:
+        return 0
+
+    pos_by_key = {
+        group_snapshot_key(group): i for i, group in enumerate(groups_before)
+    }
+    skipped_keys = set(skipped_keys or ())
+    selected_paths = set(selected_paths or ())
+
+    def is_pending(group) -> bool:
+        if group_snapshot_key(group) in skipped_keys:
+            return False
+        return not any(
+            getattr(book, "path", "") in selected_paths
+            for book in getattr(group, "books", ())
+        )
+
+    skipped_positions = [
+        i for i, key in enumerate(pos_by_key) if key in skipped_keys
+    ]
+    boundary = max(skipped_positions) if skipped_positions else -1
+
+    # 优先：分界之后第一个「未跳过且未选中」的组
+    for index, group in enumerate(groups_after):
+        if pos_by_key.get(group_snapshot_key(group), -1) > boundary and is_pending(group):
+            return index
+    # 已处理到队尾时，从头继续找未处理组
+    for index, group in enumerate(groups_after):
+        if is_pending(group):
+            return index
+    # 全部剩余组都有选中项时，至少避开已跳过组
+    for index, group in enumerate(groups_after):
+        key = group_snapshot_key(group)
+        if pos_by_key.get(key, -1) > boundary and key not in skipped_keys:
+            return index
+    return resolve_group_anchor(groups_after, anchor_key, previous_index)
+
+
 class ClickSelectDataTable(DataTable):
     """单击任意单元格即发出 CellSelected 的 DataTable。
 
@@ -1665,6 +1718,11 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
             # 原问题：删除后会重新执行完整的4级重复检测（非常慢）
             # 优化：只做轻量级的组清理，不重新检测
             
+            # 删除前冻结组顺序与稳定标识，供删除后定位下一个待处理组
+            groups_before = list(self.duplicate_groups)
+            previous_index = self.current_group_index
+            anchor_key = self._current_anchor()
+
             # 从后往前删除，避免索引变化问题
             for i in reversed(groups_to_remove):
                 del self.duplicate_groups[i]
@@ -1704,6 +1762,23 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                     severity="warning"
                 )
             
+            # 删除成功后重新定位：跳到已处理段之后第一个未跳过、未选中的分组；
+            # 没有实际删除时按稳定锚点保持原位，避免无操作时乱跳。
+            if deleted_count:
+                target_index = resolve_next_pending_group_index(
+                    groups_before=groups_before,
+                    groups_after=self.duplicate_groups,
+                    skipped_keys=self.skipped_groups,
+                    selected_paths=self.selected_books,
+                    previous_index=previous_index,
+                    anchor_key=anchor_key,
+                )
+            else:
+                target_index = resolve_group_anchor(
+                    self.duplicate_groups, anchor_key, previous_index
+                )
+            self.current_group_index = target_index
+
             # 删完一批立即落盘：即使应用中途退出，也能从暂存继续，无需重新检测
             self._sync_staging()
 
@@ -1713,17 +1788,11 @@ class DuplicateBooksDialog(ModalScreen[Dict[str, Any]]):
                 self.notify(get_global_i18n().t("duplicate_books.all_duplicates_processed"), severity="information")
                 self._dismiss_with_sync({"refresh": True}, clear=True)
                 return
-            
-            # 检查当前组索引是否仍然有效
-            if self.current_group_index >= len(self.duplicate_groups):
-                self.current_group_index = len(self.duplicate_groups) - 1
-            
+
             # 无论后台检测是否仍在继续，只要还有分组就留在弹窗里继续处理，
             # 避免每删一批都要重新执行一次耗时的全量检测
             if 0 <= self.current_group_index < len(self.duplicate_groups):
                 self._display_duplicate_group(self.current_group_index)
-            elif self.duplicate_groups:
-                self._display_duplicate_group(0)
 
             self._refresh_description()
 
