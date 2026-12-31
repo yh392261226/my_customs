@@ -40,32 +40,41 @@ class SmartTitleUtils:
             '佰': 100, '仟': 1000, '萬': 10000
         }
 
-        merged_dict = {**chinese_lower, **chinese_upper}
+        unit_values = {
+            '十': 10, '百': 100, '千': 1000, '万': 10000,
+            '拾': 10, '佰': 100, '仟': 1000, '萬': 10000,
+        }
+        digit_values = {
+            k: v for k, v in {**chinese_lower, **chinese_upper}.items()
+            if k not in unit_values
+        }
 
-        result = 0
-        temp = 0
-        i = 0
-        chars = list(chinese_num)
-
-        while i < len(chars):
-            char = chars[i]
-            if char in merged_dict:
-                value = merged_dict[char]
-                if value == 10 and temp == 0:
-                    # "十" 在开头表示 10-19
-                    temp = 10
-                elif value in [10, 100, 1000]:
-                    temp = (temp or 1) * value
-                elif value == 10000:
-                    result += temp * 10000
-                    temp = 0
-                else:  # 数字 0-9
-                    temp = temp + value if temp > 9 or temp == 0 else temp * 10 + value
-                i += 1
+        # 按「数字 + 单位」逐段结算：遇到十/百/千时，当前数字必须乘以该单位，
+        # 例如「一百二十」= 1*100 + 2*10 = 120（旧实现把「百」后的 2 当作
+        # 个位累加成 102，再遇「十」乘 10 得到 1020）。
+        total = 0      # 已结算的万位及以上
+        section = 0    # 当前万以内累计
+        digit = 0      # 尚未结算的数字
+        for char in chinese_num:
+            if char in digit_values:
+                # 连续数字按十进制拼接（如「一二三」= 123、「第三八集」= 38），
+                # 遇到单位时再整体结算，避免把百位后的个位误乘单位。
+                digit = digit * 10 + digit_values[char]
+            elif char in unit_values:
+                unit = unit_values[char]
+                if unit == 10000:
+                    section += digit
+                    total += section * 10000
+                    section = 0
+                    digit = 0
+                else:
+                    # 「十」「百」「千」前无显式数字时隐含 1（如 十二、百二）
+                    section += (digit or 1) * unit
+                    digit = 0
             else:
                 return None
 
-        return result + temp
+        return total + section + digit
 
     @staticmethod
     def roman_to_int(roman: str) -> Optional[int]:
