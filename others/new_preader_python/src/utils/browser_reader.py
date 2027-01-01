@@ -3475,11 +3475,13 @@ class BrowserReader:
 
         .settings-content {{
             padding: 20px;
+            color: #1f2329;
         }}
 
+        /* 弹窗底色固定浅色，标题/标签/关闭按钮不跟随深色阅读主题变白 */
         .settings-content h3 {{
             margin: 0 0 20px 0;
-            color: var(--reader-title);
+            color: #101828;
             font-size: 18px;
             border-bottom: 2px solid rgba(128, 128, 128, 0.2);
             padding-bottom: 10px;
@@ -3679,27 +3681,36 @@ class BrowserReader:
             color: #000;
         }}
 
-        /* 位置跳转弹窗专用样式 */
+        /* 位置跳转弹窗专用样式：弹窗底色固定为浅色，输入框用深色文字保证各主题可读 */
         .position-input {{
-            background: rgba(255, 255, 255, 0.1);
-            border: 1px solid rgba(255, 255, 255, 0.3);
-            color: #fff;
+            background: #fff;
+            border: 1px solid rgba(0, 0, 0, 0.28);
+            color: #1f2329;
             padding: 8px 12px;
             border-radius: 4px;
             font-size: 14px;
             width: 100px;
-            transition: all 0.2s ease;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
             outline: none;
         }}
 
         .position-input:focus {{
-            background: rgba(255, 255, 255, 0.15);
-            border-color: rgba(66, 153, 225, 0.8);
+            background: #fff;
+            border-color: rgba(66, 153, 225, 0.9);
             box-shadow: 0 0 0 2px rgba(66, 153, 225, 0.2);
         }}
 
         .position-input::placeholder {{
-            color: rgba(255, 255, 255, 0.6);
+            color: rgba(31, 35, 41, 0.45);
+        }}
+
+        /* 弹窗底色固定浅色，内部文字不跟随深色阅读主题变白导致同色不可见 */
+        .settings-panel .settings-content,
+        .settings-panel .settings-content h3,
+        .settings-panel .setting-item label,
+        .settings-panel .settings-close,
+        .settings-panel .setting-item {{
+            color: #1f2329;
         }}
 
         .jump-btn {{
