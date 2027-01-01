@@ -920,6 +920,10 @@ READER_WEB_JS = r"""
 
         var themeSel = $('brSetTheme');
         if (themeSel) {
+            /* 键盘焦点移动到哪个主题就实时预览；确认 change 时才保存设置 */
+            themeSel.addEventListener('input', function () {
+                callGlobal('previewTheme', themeSel.value);
+            });
             themeSel.addEventListener('change', function () {
                 if (!callGlobal('changeTheme', themeSel.value)) { updateSetting('theme', themeSel.value); }
             });
@@ -2442,6 +2446,17 @@ html.br-startup-locked #appToolbarToggle { display: none !important; }
 .br-app-settings .br-app-setting-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .br-app-settings button { cursor: pointer; padding: 5px 9px; border-radius: 8px; border: 1px solid rgba(128,128,128,.3); background: transparent; color: inherit; }
 .br-app-settings button.active { background: rgba(79,172,254,.22); border-color: rgba(79,172,254,.65); }
+/* 主题下拉：鼠标悬停或键盘焦点落在哪个主题上就实时预览（确认才保存） */
+.br-theme-picker { position: relative; display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 13px; }
+.br-theme-picker > label { white-space: nowrap; }
+.br-theme-native { display: none !important; }
+.br-theme-trigger { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; font-size: 13px; text-align: left; }
+.br-theme-trigger::after { content: '▾'; opacity: .7; font-size: 12px; }
+.br-theme-list { position: absolute; left: 0; right: 0; top: calc(100% + 4px); z-index: 5300; max-height: min(280px, 50vh); overflow-y: auto; padding: 4px; border-radius: 10px; border: 1px solid rgba(128,128,128,.35); background: var(--br-card-bg, #fff); color: var(--br-page-fg, #222); box-shadow: 0 8px 24px rgba(0,0,0,.22); }
+.br-theme-list[hidden] { display: none; }
+.br-app-settings .br-theme-option { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 9px; border: 0; border-radius: 7px; background: transparent; color: inherit; font-size: 13px; text-align: left; }
+.br-app-settings .br-theme-option:hover, .br-app-settings .br-theme-option:focus, .br-app-settings .br-theme-option.active { background: rgba(79,172,254,.2); border: 0; outline: none; }
+.br-theme-swatch { width: 18px; height: 18px; flex: 0 0 auto; border-radius: 4px; border: 1px solid rgba(128,128,128,.45); }
 .br-app-progress-sync-settings { margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(128,128,128,.25); }
 .br-app-progress-sync-settings[hidden] { display: none; }
 .br-app-setting-line { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 30px; font-size: 13px; }
@@ -3011,19 +3026,117 @@ APP_ROUTER_JS = r"""
     appToastTimer = setTimeout(function () { toast.hidden = true; }, 3000);
   }
   function requestThemeState() { sendReaderAction('theme-request'); }
+  var appThemeColors = {};
+  var appThemeOriginal = '';
+  var appThemePreviewValue = '';
+  var appThemeOpen = false;
+  function appThemeLabel(value) {
+    var sel = document.getElementById('appThemeSelect');
+    if (sel) {
+      for (var i = 0; i < sel.options.length; i++) {
+        if (sel.options[i].value === value) { return sel.options[i].textContent || value; }
+      }
+    }
+    return value || '';
+  }
+  function syncAppThemeTrigger(value) {
+    var trigger = document.getElementById('appThemeTrigger');
+    if (trigger) { trigger.textContent = appThemeLabel(value); }
+    var list = document.getElementById('appThemeList');
+    if (list) {
+      Array.prototype.forEach.call(list.querySelectorAll('.br-theme-option'), function (btn) {
+        btn.classList.toggle('active', btn.getAttribute('data-value') === value);
+      });
+    }
+  }
+  function closeAppThemePicker(restore) {
+    if (!appThemeOpen) { return; }
+    appThemeOpen = false;
+    var picker = document.getElementById('appThemePicker');
+    var list = document.getElementById('appThemeList');
+    var trigger = document.getElementById('appThemeTrigger');
+    if (list) { list.hidden = true; }
+    if (trigger) { trigger.setAttribute('aria-expanded', 'false'); }
+    if (picker) { picker.classList.remove('open'); }
+    if (restore && appThemeOriginal) {
+      appThemePreviewValue = appThemeOriginal;
+      sendReaderAction('theme', appThemeOriginal, { preview: true });
+      var sel = document.getElementById('appThemeSelect');
+      if (sel) { sel.value = appThemeOriginal; }
+      syncAppThemeTrigger(appThemeOriginal);
+    }
+  }
+  function previewAppTheme(value) {
+    if (value === appThemePreviewValue) { return; }
+    appThemePreviewValue = value;
+    sendReaderAction('theme', value, { preview: true });
+    syncAppThemeTrigger(value);
+  }
+  function commitAppTheme(value) {
+    var sel = document.getElementById('appThemeSelect');
+    if (sel) { sel.value = value; }
+    appThemePreviewValue = value;
+    sendReaderAction('theme', value);
+    closeAppThemePicker(false);
+    syncAppThemeTrigger(value);
+    appThemeOriginal = value;
+  }
+  function openAppThemePicker() {
+    var picker = document.getElementById('appThemePicker');
+    var list = document.getElementById('appThemeList');
+    var trigger = document.getElementById('appThemeTrigger');
+    var sel = document.getElementById('appThemeSelect');
+    if (!picker || !list || !trigger || !sel || appThemeOpen) { return; }
+    appThemeOriginal = sel.value;
+    appThemePreviewValue = sel.value;
+    appThemeOpen = true;
+    list.hidden = false;
+    picker.classList.add('open');
+    trigger.setAttribute('aria-expanded', 'true');
+    var active = list.querySelector('.br-theme-option.active') || list.querySelector('.br-theme-option');
+    if (active) { active.focus(); }
+  }
   function renderThemeState(state) {
     state = state || {};
     var select = document.getElementById('appThemeSelect');
     if (!select) { return; }
     var current = String(state.value != null ? state.value : select.value || '');
     select.innerHTML = '';
+    var list = document.getElementById('appThemeList');
+    if (list) { list.innerHTML = ''; }
+    appThemeColors = state.colors || {};
     (state.options || []).forEach(function (item) {
       var option = document.createElement('option');
       option.value = String(item.value);
       option.textContent = item.label;
       select.appendChild(option);
+      if (list) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'br-theme-option';
+        btn.setAttribute('role', 'option');
+        btn.setAttribute('data-value', option.value);
+        var color = appThemeColors[option.value];
+        if (color) {
+          var sw = document.createElement('span');
+          sw.className = 'br-theme-swatch';
+          sw.setAttribute('aria-hidden', 'true');
+          sw.style.background = color.background || '#fff';
+          sw.style.color = color.text || '#222';
+          sw.style.fontSize = '10px';
+          sw.style.lineHeight = '16px';
+          sw.style.textAlign = 'center';
+          sw.textContent = 'A';
+          btn.appendChild(sw);
+        }
+        var label = document.createElement('span');
+        label.textContent = item.label;
+        btn.appendChild(label);
+        list.appendChild(btn);
+      }
     });
     if (current) { select.value = current; }
+    syncAppThemeTrigger(current);
   }
   function requestEncryptedState() { sendReaderAction('encrypted-request'); }
   function renderEncryptedState(state) {
@@ -3069,10 +3182,12 @@ APP_ROUTER_JS = r"""
       }, 0);
     }
   }
-  function sendReaderAction(action, value) {
+  function sendReaderAction(action, value, extra) {
     var frame = document.getElementById('appReaderFrame');
     if (frame && frame.contentWindow) {
-      frame.contentWindow.postMessage({ source: 'br-app-shell', action: action, value: value || '' }, '*');
+      var msg = { source: 'br-app-shell', action: action, value: value || '' };
+      if (extra) { Object.keys(extra).forEach(function (k) { msg[k] = extra[k]; }); }
+      frame.contentWindow.postMessage(msg, '*');
     }
   }
   window.addEventListener('DOMContentLoaded', function () {
@@ -3346,7 +3461,56 @@ APP_ROUTER_JS = r"""
     var appThemeSelect = document.getElementById('appThemeSelect');
     if (appThemeSelect) {
       appThemeSelect.addEventListener('change', function () {
-        sendReaderAction('theme', appThemeSelect.value);
+        commitAppTheme(appThemeSelect.value);
+      });
+    }
+    var themeTrigger = document.getElementById('appThemeTrigger');
+    var themeList = document.getElementById('appThemeList');
+    var themePicker = document.getElementById('appThemePicker');
+    if (themeTrigger && themeList && themePicker) {
+      themeTrigger.addEventListener('click', function () {
+        if (appThemeOpen) { closeAppThemePicker(true); themeTrigger.focus(); }
+        else { openAppThemePicker(); }
+      });
+      themeTrigger.addEventListener('keydown', function (e) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openAppThemePicker();
+        }
+      });
+      /* 鼠标移到或键盘焦点落在哪个主题上，立即在 iframe 中预览该主题 */
+      themeList.addEventListener('mouseover', function (e) {
+        var btn = e.target.closest && e.target.closest('.br-theme-option');
+        if (btn) { previewAppTheme(btn.getAttribute('data-value')); }
+      });
+      themeList.addEventListener('focusin', function (e) {
+        var btn = e.target.closest && e.target.closest('.br-theme-option');
+        if (btn) { previewAppTheme(btn.getAttribute('data-value')); }
+      });
+      themeList.addEventListener('click', function (e) {
+        var btn = e.target.closest && e.target.closest('.br-theme-option');
+        if (btn) { commitAppTheme(btn.getAttribute('data-value')); }
+      });
+      themeList.addEventListener('keydown', function (e) {
+        var btns = Array.prototype.slice.call(themeList.querySelectorAll('.br-theme-option'));
+        var idx = btns.indexOf(document.activeElement);
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          if (btns.length) { btns[Math.min(btns.length - 1, idx + 1)].focus(); }
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          if (btns.length) { btns[Math.max(0, idx - 1)].focus(); }
+        } else if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          if (btns[idx]) { commitAppTheme(btns[idx].getAttribute('data-value')); }
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          closeAppThemePicker(true);
+          themeTrigger.focus();
+        }
+      });
+      document.addEventListener('click', function (e) {
+        if (appThemeOpen && !themePicker.contains(e.target)) { closeAppThemePicker(true); }
       });
     }
   });
@@ -3696,7 +3860,12 @@ __PORTAL_MGMT_HTML__
       <button type="button" data-reader-action="lineDown">行高-</button>
       <button type="button" data-reader-action="lineUp">行高+</button>
     </div>
-    <div>主题：<select id="appThemeSelect"></select></div>
+    <div class="br-theme-picker" id="appThemePicker">
+      <label for="appThemeSelect">主题：</label>
+      <select id="appThemeSelect" class="br-theme-native" aria-label="主题"></select>
+      <button type="button" class="br-theme-trigger" id="appThemeTrigger" aria-haspopup="listbox" aria-expanded="false" aria-label="选择主题"></button>
+      <div class="br-theme-list" id="appThemeList" role="listbox" hidden></div>
+    </div>
     <div class="br-app-setting-row">
       <button type="button" data-reader-action="themeManager">主题管理</button>
       <button type="button" data-reader-action="settings">字体设置</button>

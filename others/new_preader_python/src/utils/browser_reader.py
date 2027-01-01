@@ -5495,7 +5495,7 @@ class BrowserReader:
 
         <label>
             <script>document.write(t('browser_reader.theme_label'));</script>
-            <select id="themeSelect" onchange="changeTheme(this.value)">
+            <select id="themeSelect" oninput="changeTheme(this.value, true)" onchange="changeTheme(this.value)">
                 {theme_options_html}                <option value="custom"{theme_custom_selected}><script>document.write(t('browser_reader.theme_custom'));</script></option>
             </select>
             <button onclick="showThemeManager()" style="margin-left: 5px; padding: 4px 8px; font-size: 12px;"><script>document.write(t('common.theme_manage'));</script></button>
@@ -7699,9 +7699,10 @@ class BrowserReader:
             }}
         }});
 
-        // 切换主题
-        function changeTheme(theme) {{
+        // 切换主题（preview=true 时只实时预览、不写入 localStorage）
+        function changeTheme(theme, preview) {{
             const selectedTheme = themes[theme];
+            if (!selectedTheme) return;
             
             document.body.style.backgroundColor = selectedTheme.background;
             document.body.style.color = selectedTheme.text;
@@ -7727,8 +7728,9 @@ class BrowserReader:
             }}
 
             if (typeof scheduleMinimapUpdate === 'function') scheduleMinimapUpdate(60);
-            saveSettings();
+            if (!preview) saveSettings();
         }}
+        window.previewTheme = function(theme) {{ changeTheme(theme, true); }};
         
         // 修改行高
         function changeLineHeight(value) {{
@@ -14055,7 +14057,14 @@ class BrowserReader:
                 '      if (select) {\n'
                 '        Array.prototype.forEach.call(select.options, function(o) { options.push({ value:o.value, label:o.textContent || "" }); });\n'
                 '      }\n'
-                '      window.parent.postMessage({ source:"br-reader", type:"theme-state", state:{ value:select ? select.value : "", options:options } }, "*");\n'
+                '      var colors = {};\n'
+                '      try {\n'
+                '        Object.keys(themes || {}).forEach(function(k) {\n'
+                '          var th = themes[k] || {};\n'
+                '          colors[k] = { background: th.background || "#fff", text: th.text || "#222" };\n'
+                '        });\n'
+                '      } catch(e) {}\n'
+                '      window.parent.postMessage({ source:"br-reader", type:"theme-state", state:{ value:select ? select.value : "", options:options, colors:colors } }, "*");\n'
                 '    }\n'
                 '    function postEncryptedState(message) {\n'
                 '      if (window.parent === window) { return; }\n'
@@ -14334,8 +14343,8 @@ class BrowserReader:
                 '        else if (d.action === "theme-request") { postThemeState(); }\n'
                 '        else if (d.action === "themeManager") { if (typeof showThemeManager === "function") { showThemeManager(); } }\n'
                 '        else if (d.action === "theme") {\n'
-                '          if (typeof changeTheme === "function") { changeTheme(d.value); }\n'
-                '          setTimeout(postThemeState, 80);\n'
+                '          if (typeof changeTheme === "function") { changeTheme(d.value, !!d.preview); }\n'
+                '          if (!d.preview) { setTimeout(postThemeState, 80); }\n'
                 '        }\n'
                 '        else if (d.action === "lineDown" || d.action === "lineUp") {\n'
                 '          var li = document.getElementById("lineHeightInput");\n'
