@@ -330,8 +330,11 @@ class DiyizhanParser(BaseParser):
         all_content = []
         current_url = chapter_url
         chapter_title = ""
-        
-        while current_url:
+        visited: set = set()
+        max_pages = 50  # 防止异常分页链接造成无限循环
+
+        while current_url and current_url not in visited and len(visited) < max_pages:
+            visited.add(current_url)
             # 获取当前页内容
             content = self._get_url_content(current_url)
             if not content:
@@ -391,8 +394,9 @@ class DiyizhanParser(BaseParser):
             next_url = next_match.group(1)
             next_text = next_match.group(2)
             
-            # 如果是"下一章"，则停止处理
-            if "下一章" in next_text:
+            # 只跟随同一章的「下一页」；「下一章」或其它链接一律停止，
+            # 否则会把后续章节内容嵌套进当前章并造成整本重复。
+            if "下一页" not in next_text or "下一章" in next_text:
                 break
                 
             # 构建下一页的完整URL
@@ -416,77 +420,12 @@ class DiyizhanParser(BaseParser):
         return processed_content
 
     def _get_chapter_content(self, chapter_url: str) -> Optional[str]:
+        """获取章节内容（含同章分页），统一复用带「下一章」判停的分页实现。
+
+        旧实现递归跟随所有 ``linkNext``，把「下一章」也当成下一页继续抓取，
+        导致增量爬取时每章都嵌套后续整本正文，产生大量重复段落。
         """
-        获取章节内容，支持分页处理
-        
-        Args:
-            chapter_url: 章节URL
-            
-        Returns:
-            章节内容或None
-        """
-        content = self._get_url_content(chapter_url)
-        if not content:
-            return None
-        
-        # 查找readcontent区域
-        readcontent_match = re.search(r'<div[^>]*class="readcontent"[^>]*>', content)
-        if not readcontent_match:
-            return None
-        
-        start_pos = readcontent_match.end()
-        
-        # 查找结束位置 - 以"其他推荐阅读："或下一部分导航作为结束标志
-        end_patterns = [
-            r'其他推荐阅读：',
-            r'<div[^>]*class="book mt10 pt10 tuijian"[^>]*>',
-            r'<p[^>]*class="text-center"[^>]*>'
-        ]
-        
-        end_pos = len(content)  # 默认到页面末尾
-        for pattern in end_patterns:
-            match = re.search(pattern, content[start_pos:])
-            if match:
-                end_pos = start_pos + match.start()
-                break
-        
-        # 提取内容区域
-        content_area = content[start_pos:end_pos]
-        
-        # 提取所有文本内容
-        all_text = re.findall(r'(?<=>)[^<]+(?=<)', content_area)
-        cleaned_text = []
-        
-        for text in all_text:
-            # 过滤掉空白、广告和无关内容
-            text = text.strip()
-            if text and len(text) > 5 and not self._is_ad_content(text):
-                cleaned_text.append(text)
-        
-        # 合并所有文本
-        raw_content = '\n'.join(cleaned_text)
-        
-        # 处理当前页内容
-        processed_content = self._process_content(raw_content)
-        
-        # 检查是否有下一页
-        next_page_match = re.search(r'<a[^>]*id="linkNext"[^>]*href="([^"]*)"[^>]*>', content)
-        if next_page_match:
-            next_page_url = next_page_match.group(1)
-            # 如果是相对路径，转换为绝对路径
-            if next_page_url.startswith('/'):
-                next_page_url = urljoin(self.base_url, next_page_url)
-            elif not next_page_url.startswith('http'):
-                # 获取当前章节的基础URL
-                base_url = chapter_url.rsplit('/', 1)[0]
-                next_page_url = f"{base_url}/{next_page_url}"
-            
-            # 递归获取下一页内容
-            next_page_content = self._get_chapter_content(next_page_url)
-            if next_page_content:
-                processed_content += "\n\n" + next_page_content
-        
-        return processed_content
+        return self._get_chapter_content_first_page(chapter_url)
     
     def _is_ad_content(self, text: str) -> bool:
         """
@@ -670,14 +609,28 @@ class DiyizhanParser(BaseParser):
                 'chapters': []
             }
         
-        # 通过比对URL找到起始位置
-        start_pos = 0
-        for i, chapter in enumerate(chapters):
-            chapter_full_url = chapter.get('url', '')
-            if chapter_full_url == start_url:
-                start_pos = i + 1  # 从下一章开始
-                break
-        
+        # 通过比对URL找到起始位置（忽略协议与末尾斜杠差异）
+        def _norm_url(url: str) -> str:
+            return re.sub(r'^https?://', '', (url or '').strip().rstrip('/')).lower()
+
+        start_key = _norm_url(start_url)
+        start_pos: Optional[int] = None
+        if start_key:
+            for i, chapter in enumerate(chapters):
+                if _norm_url(chapter.get('url', '')) == start_key:
+                    start_pos = i + 1  # 从下一章开始
+                    break
+
+        if start_pos is None:
+            # 找不到上次最后一章时 fail-closed：绝不回退到第 1 章全量重爬并追加，
+            # 否则会把整本书重复写入已有文件（历史垃圾数据的成因之一）。
+            logger.warning(f"增量爬取找不到起始章节 URL，已停止以免重复追加: {start_url}")
+            return {
+                'title': title or f'书籍-{novel_id}',
+                'chapters': [],
+                'start_url_not_found': True,
+            }
+
         if start_pos >= len(chapters):
             # 没有新章节
             return {

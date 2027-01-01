@@ -5,6 +5,7 @@
 
 import asyncio
 import os
+import re
 import time
 from typing import Dict, Any, List, Optional, Callable
 from dataclasses import dataclass
@@ -1033,15 +1034,43 @@ class CrawlerManager:
         if all_chapters:
             if last_successful and not file_missing:
                 if used_incremental_crawl:
-                    # 增量爬取模式：读取已有文件，追加新章节
+                    # 增量爬取模式：读取已有文件，按章节标题去重后仅追加真正的新章节
                     old_content = read_text_file(last_successful['file_path'])
+                    # 已追加章节由 append_chapters_to_file 写入「# 标题」分隔块
+                    existing_titles = {
+                        re.sub(r'\s+', ' ', m.group(1).strip())
+                        for m in re.finditer(r'^#\s+(.+?)\s*$', old_content, re.MULTILINE)
+                    }
+                    fresh_chapters = []
+                    seen_titles = set(existing_titles)
+                    for chapter in all_chapters:
+                        title_key = re.sub(r'\s+', ' ', str(chapter.get('title') or '').strip())
+                        if title_key and title_key in seen_titles:
+                            duplicate_count += 1
+                            continue
+                        if title_key:
+                            seen_titles.add(title_key)
+                        fresh_chapters.append(chapter)
+                    all_chapters = fresh_chapters
+                    if not all_chapters:
+                        logger.info(
+                            f"增量爬取没有新章节（跳过 {duplicate_count} 个已存在章节）"
+                        )
+                        return {
+                            'success': True,
+                            'title': last_successful.get('novel_title', novel_title),
+                            'message': '没有新章节需要更新',
+                            'new_chapters': 0,
+                            'duplicate_count': duplicate_count,
+                            'already_exists': True,
+                        }
                     new_content = append_chapters_to_file(old_content, all_chapters)
                     
                     # 保存文件
                     file_path = last_successful['file_path']
                     write_text_file(file_path, new_content)
                     
-                    logger.info(f"增量爬取模式：追加 {len(all_chapters)} 个新章节")
+                    logger.info(f"增量爬取模式：追加 {len(all_chapters)} 个新章节（跳过 {duplicate_count} 个重复章节）")
                     
                     # 更新数据库记录
                     update_data = {
@@ -1164,6 +1193,7 @@ class CrawlerManager:
             'file_path': file_path if 'file_path' in locals() else last_successful.get('file_path') if last_successful else '',
             'total_chapters': len(all_chapters) + (last_successful.get('chapter_count', 0) if last_successful else 0),
             'new_chapters': len(all_chapters),
+            'duplicate_count': duplicate_count,
             'already_exists': bool(last_successful) or getattr(parser, '_last_save_collided', False)
         }
     
