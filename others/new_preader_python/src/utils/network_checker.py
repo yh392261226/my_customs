@@ -130,6 +130,12 @@ class NetworkChecker:
 DEFAULT_PROXY_TEST_URL = "https://www.baidu.com"
 PROXY_TEST_CONNECT_TIMEOUT = 1.5
 PROXY_TEST_READ_TIMEOUT = 2.5
+# 偶发 TLS/连接抖动（如 SSLEOFError）不应直接判代理不可用：最多再试 2 次，
+# 重试超时收紧到 1.0s / 1.5s，断网等确定性失败仍快速返回。
+PROXY_TEST_MAX_ATTEMPTS = 3
+PROXY_TEST_RETRY_CONNECT_TIMEOUT = 1.0
+PROXY_TEST_RETRY_READ_TIMEOUT = 1.5
+PROXY_TEST_BACKOFF = (0.15, 0.35)
 PROXY_TEST_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -171,6 +177,17 @@ class ProxyCheckResult:
     message: str = ""
     elapsed: float = 0.0
     test_url: str = ""
+    attempts: int = 1
+
+
+def _is_transient_proxy_error(exc: Exception) -> bool:
+    """是否为偶发 TLS/连接抖动；鉴权失败（407）等确定性错误不重试。"""
+    if isinstance(exc, (requests.exceptions.SSLError,
+                        requests.exceptions.ConnectionError,
+                        requests.exceptions.ChunkedEncodingError,
+                        requests.exceptions.Timeout)):
+        return "407" not in str(exc)
+    return False
 
 
 def check_proxy(proxy_config: Optional[Dict[str, Any]], *,
@@ -192,28 +209,39 @@ def check_proxy(proxy_config: Optional[Dict[str, Any]], *,
 
     request = getter or requests.get
     started = time.time()
-    try:
-        response = request(
-            url,
-            proxies={"http": proxy_url, "https": proxy_url},
-            timeout=(PROXY_TEST_CONNECT_TIMEOUT, PROXY_TEST_READ_TIMEOUT),
-            stream=True,
-            headers=PROXY_TEST_HEADERS,
-        )
-        raw = getattr(response, "raw", None)
-        if raw is not None and callable(getattr(raw, "read", None)):
-            raw.read(1024)
-        status = getattr(response, "status_code", 0)
-        elapsed = time.time() - started
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
-        if status == 200:
-            return ProxyCheckResult(True, "代理可用", elapsed, url)
-        return ProxyCheckResult(False, f"探测返回状态码 {status}", elapsed, url)
-    except Exception as e:
-        return ProxyCheckResult(False, f"{type(e).__name__}: {e}",
-                                time.time() - started, url)
+    last_err = ""
+    for attempt in range(1, PROXY_TEST_MAX_ATTEMPTS + 1):
+        if attempt > 1:
+            time.sleep(PROXY_TEST_BACKOFF[min(attempt - 2, len(PROXY_TEST_BACKOFF) - 1)])
+        connect_timeout = (PROXY_TEST_CONNECT_TIMEOUT if attempt == 1
+                           else PROXY_TEST_RETRY_CONNECT_TIMEOUT)
+        read_timeout = (PROXY_TEST_READ_TIMEOUT if attempt == 1
+                        else PROXY_TEST_RETRY_READ_TIMEOUT)
+        try:
+            response = request(
+                url,
+                proxies={"http": proxy_url, "https": proxy_url},
+                timeout=(connect_timeout, read_timeout),
+                stream=True,
+                headers=PROXY_TEST_HEADERS,
+            )
+            raw = getattr(response, "raw", None)
+            if raw is not None and callable(getattr(raw, "read", None)):
+                raw.read(1024)
+            status = getattr(response, "status_code", 0)
+            elapsed = time.time() - started
+            close = getattr(response, "close", None)
+            if callable(close):
+                close()
+            if status == 200:
+                msg = "代理可用" if attempt == 1 else f"代理可用（重试 {attempt - 1} 次后成功）"
+                return ProxyCheckResult(True, msg, elapsed, url, attempt)
+            return ProxyCheckResult(False, f"探测返回状态码 {status}", elapsed, url, attempt)
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+            if not _is_transient_proxy_error(e) or attempt == PROXY_TEST_MAX_ATTEMPTS:
+                return ProxyCheckResult(False, last_err, time.time() - started, url, attempt)
+    return ProxyCheckResult(False, last_err, time.time() - started, url, PROXY_TEST_MAX_ATTEMPTS)
 
 
 class ProxyCheckWorker:

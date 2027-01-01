@@ -81,8 +81,10 @@ def build_site_proxy_config(
         logger.error(f"代理探测异常: {e}")
         return disabled_proxy_config(), f"代理探测异常: {e}"
     if result is None or not getattr(result, "ok", False):
-        detail = str(getattr(result, "message", "") or "未知原因")
-        return disabled_proxy_config(), f"代理 {proxy_url} 不可用（{detail}）"
+        detail = str(getattr(result, "message", "") or "未知原因").splitlines()[0][:160]
+        attempts = int(getattr(result, "attempts", 1) or 1)
+        suffix = f"（探测 {attempts} 次）" if attempts > 1 else ""
+        return disabled_proxy_config(), f"代理 {proxy_url} 不可用{suffix}（{detail}）"
     return config, ""
 
 
