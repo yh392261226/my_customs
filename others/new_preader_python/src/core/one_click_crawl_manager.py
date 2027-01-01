@@ -49,6 +49,76 @@ def disabled_proxy_config() -> Dict[str, Any]:
     return {"enabled": False, "proxy_url": ""}
 
 
+def build_site_proxy_config(
+    db: Any,
+    site: Dict[str, Any],
+    proxy_checker: Optional[Any] = None,
+) -> Tuple[Dict[str, Any], str]:
+    """构造站点代理配置，返回 ``(config, reason)``（桌面端与浏览器端共用）。"""
+    checker = proxy_checker or check_proxy
+    if not _is_enabled(site.get("proxy_enabled")):
+        return disabled_proxy_config(), ""
+    try:
+        proxy = db.get_enabled_proxy()
+    except Exception as e:
+        logger.error(f"读取代理设置失败: {e}")
+        return disabled_proxy_config(), f"读取代理设置失败: {e}"
+    if not proxy:
+        return disabled_proxy_config(), "站点已启用代理但没有可用代理设置"
+
+    proxy_url = build_proxy_url(proxy)
+    if not proxy_url:
+        return disabled_proxy_config(), "代理配置缺少 host/port 且未提供 proxy_url"
+
+    config: Dict[str, Any] = {
+        "enabled": True,
+        "proxy_url": proxy_url,
+        "name": proxy.get("name", ""),
+    }
+    try:
+        result = checker(config)
+    except Exception as e:
+        logger.error(f"代理探测异常: {e}")
+        return disabled_proxy_config(), f"代理探测异常: {e}"
+    if result is None or not getattr(result, "ok", False):
+        detail = str(getattr(result, "message", "") or "未知原因")
+        return disabled_proxy_config(), f"代理 {proxy_url} 不可用（{detail}）"
+    return config, ""
+
+
+def filter_auto_crawl_novel_ids(
+    db: Any,
+    site_id: int,
+    book_ids: List[str],
+) -> List[str]:
+    """自动爬取入口共用增量去重：剔除已抓取过的书籍。
+
+    两道判断叠加，宁可少抓也不重抓：
+    1. ``db.filter_recrawl_novel_ids`` 单一真源：账本 + 合并溯源；
+    2. ``crawl_history`` 兜底：旧版删除擦掉账本/溯源时仍有成功记录即视为已抓取。
+    连载书放行增量更新；查询异常 fail-closed（返回空）而非全量重抓。
+    """
+    if not book_ids:
+        return []
+    try:
+        skipped = set(db.filter_recrawl_novel_ids(site_id, book_ids) or [])
+        fresh: List[str] = []
+        for nid in book_ids:
+            if nid in skipped:
+                continue
+            last = db.get_last_successful_crawl(site_id, nid)
+            if last and last.get('serial_mode'):
+                fresh.append(nid)
+                continue
+            if last:
+                continue
+            fresh.append(nid)
+        return fresh
+    except Exception as e:
+        logger.error(f"查询已爬取书籍ID失败，跳过本轮以避免重复抓取: {e}")
+        return []
+
+
 class OneClickCrawlManager:
     """App 级一键爬取调度器（每个 App 实例一份）。"""
 
@@ -174,76 +244,12 @@ class OneClickCrawlManager:
                 self._site_finished(seq)
 
     def _build_proxy_config(self, site: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
-        """构造站点代理配置，返回 ``(config, reason)``。
-
-        P3.12：复用 P3.11 的公共 ``check_proxy``（本方法在一键爬取的站点后台
-        线程执行，不会阻塞 UI）。代理不可用、配置不完整或探测抛错时统一降级为
-        直连，并返回具体原因，供调用方写日志与 App 级通知。
-        """
-        if not _is_enabled(site.get("proxy_enabled")):
-            return disabled_proxy_config(), ""
-        try:
-            proxy = self.db.get_enabled_proxy()
-        except Exception as e:
-            logger.error(f"读取代理设置失败: {e}")
-            return disabled_proxy_config(), f"读取代理设置失败: {e}"
-        if not proxy:
-            return disabled_proxy_config(), "站点已启用代理但没有可用代理设置"
-
-        proxy_url = build_proxy_url(proxy)
-        if not proxy_url:
-            return disabled_proxy_config(), "代理配置缺少 host/port 且未提供 proxy_url"
-
-        config: Dict[str, Any] = {
-            "enabled": True,
-            "proxy_url": proxy_url,
-            "name": proxy.get("name", ""),
-        }
-        try:
-            result = self._proxy_checker(config)
-        except Exception as e:
-            logger.error(f"代理探测异常: {e}")
-            return disabled_proxy_config(), f"代理探测异常: {e}"
-        if result is None or not getattr(result, "ok", False):
-            detail = str(getattr(result, "message", "") or "未知原因")
-            return disabled_proxy_config(), f"代理 {proxy_url} 不可用（{detail}）"
-        return config, ""
+        """构造站点代理配置（委托给模块级共用函数）。"""
+        return build_site_proxy_config(self.db, site, self._proxy_checker)
 
     def _filter_new_ids(self, site_id: int, book_ids: List[str]) -> List[str]:
-        """一键爬取 / 静置自动共用的增量去重：剔除已抓取过的书籍。
-
-        自动入口不得重抓已抓取过的书，这是与手动「浏览器自动获取 / 人工输入 ID」
-        路径的核心区别。两道判断叠加，宁可少抓也不重抓：
-
-        1. :meth:`DatabaseManager.filter_recrawl_novel_ids` 单一真源：按
-           ``crawled_novel_ids`` 账本 + ``merged_book_sources`` 溯源判断；
-        2. 爬取历史 ``crawl_history`` 兜底：旧版删除曾擦掉账本 / 溯源，账本查不到
-           但历史有成功记录的书同样视为已抓取，不再当新书抓回。
-
-        连载书在两道判断中都放行，以便增量更新新章节。查询异常时 fail-closed
-        （返回空）而非 fail-open（全量重抓）。
-        """
-        if not book_ids:
-            return []
-        try:
-            skipped = set(self.db.filter_recrawl_novel_ids(site_id, book_ids) or [])
-            fresh: List[str] = []
-            for nid in book_ids:
-                if nid in skipped:
-                    continue
-                # 历史兜底：账本/溯源没记录，但历史里有成功爬取即视为已抓取。
-                last = self.db.get_last_successful_crawl(site_id, nid)
-                if last and last.get('serial_mode'):
-                    # 连载放行增量更新
-                    fresh.append(nid)
-                    continue
-                if last:
-                    continue
-                fresh.append(nid)
-            return fresh
-        except Exception as e:
-            logger.error(f"查询已爬取书籍ID失败，跳过本轮以避免重复抓取: {e}")
-            return []
+        """一键爬取 / 静置自动 / 浏览器端共用的增量去重（单一真源）。"""
+        return filter_auto_crawl_novel_ids(self.db, site_id, book_ids)
 
     # ------------------------------------------------------------------
     # 主线程：启动异步爬取任务 / 收尾

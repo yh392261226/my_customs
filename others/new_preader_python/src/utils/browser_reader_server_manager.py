@@ -1564,13 +1564,31 @@ class BrowserReaderServerManager:
                     self.send_response(404)
                     self.end_headers()
             
+            def _dispatch_rest_api(self):
+                if not guard_request_source(self):
+                    return
+                from src.api import dispatch_api
+                from src.api.server import raw_request_path as _raw_request_path
+                _rp = _raw_request_path(self).split('?')[0]
+                if serve_api and (_rp == '/api' or _rp.startswith('/api/')):
+                    dispatch_api(self)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_PUT(self):
+                self._dispatch_rest_api()
+
+            def do_DELETE(self):
+                self._dispatch_rest_api()
+
             def do_OPTIONS(self):
                 if not guard_request_source(self):
                     return
                 # CORS预检请求：允许携带 X-Book-ID / X-API-Key 自定义头（否则浏览器会拦截实际请求）
                 self.send_response(200)
                 apply_cors_headers(self)
-                self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+                self.send_header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
                 self.send_header('Access-Control-Allow-Headers', 'Content-Type, X-Book-ID, X-API-Key')
                 self.end_headers()
         

@@ -201,6 +201,92 @@ def dispatch_api(handler: BaseHTTPRequestHandler) -> None:
             send_error(handler, 405, "Method Not Allowed")
         return
 
+    # N11.1：单书管理（详情 / 改 / 删 / 预览 / 章节搜索 / 编辑器），全以公开 book_key 寻址
+    if raw_path.startswith("/api/portal/books/"):
+        tail = [unquote(p) for p in raw_path[len("/api/portal/books/"):].split("/") if p]
+        if len(tail) == 1 and tail[0]:
+            key = tail[0]
+            if method == "GET":
+                send_json(handler, 200, routes.route_portal_book_detail(key))
+            elif method == "PUT":
+                send_json(handler, 200, routes.route_portal_book_update(key, body))
+            elif method == "DELETE":
+                flag = (query.get("delete_file") or ["0"])[0] in ("1", "true", "yes")
+                send_json(handler, 200, routes.route_portal_book_delete(key, flag))
+            else:
+                send_error(handler, 405, "Method Not Allowed")
+            return
+        if len(tail) == 2 and tail[0]:
+            key, action = tail
+            if action == "preview" and method == "GET":
+                send_json(handler, 200, routes.route_portal_book_preview(key, query))
+            elif action == "chapters" and method == "GET":
+                send_json(handler, 200, routes.route_portal_book_chapters(key, query))
+            elif action == "editor" and method == "POST":
+                host = (handler.headers.get("Host") or "").split(":")[0]
+                send_json(handler, 200, routes.route_portal_book_editor(key, host))
+            else:
+                send_error(handler, 405, "Method Not Allowed")
+            return
+        send_error(handler, 404, "Not Found")
+        return
+
+    # N11.2–N11.4：书库爬取管理 / 合并 / 补足章节（均在通用集合路由之前）
+    if raw_path == "/api/portal/crawl/sites":
+        if method == "GET":
+            send_json(handler, 200, routes.route_portal_crawl_sites())
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+    if raw_path == "/api/portal/crawl/history":
+        if method == "GET":
+            send_json(handler, 200, routes.route_portal_crawl_history(query))
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+    if raw_path.startswith("/api/portal/crawl/monitor/"):
+        action = raw_path[len("/api/portal/crawl/monitor/"):].strip("/")
+        if action in ("start", "stop") and method == "POST":
+            send_json(handler, 200, routes.route_portal_tab_monitor(action, body))
+        elif action == "poll" and method == "GET":
+            send_json(handler, 200, routes.route_portal_tab_monitor("poll", {}))
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+    if raw_path.startswith("/api/portal/one-click-crawl/"):
+        action = raw_path[len("/api/portal/one-click-crawl/"):].strip("/")
+        if action == "start" and method == "POST":
+            send_json(handler, 200, routes.route_portal_one_click_crawl("start"))
+        elif action == "status" and method == "GET":
+            send_json(handler, 200, routes.route_portal_one_click_crawl("status"))
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+    if raw_path == "/api/portal/crawl/succeeded-ids":
+        if method == "POST":
+            send_json(handler, 200, routes.route_portal_crawl_succeeded_ids(body))
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+    if raw_path == "/api/portal/merge":
+        if method == "POST":
+            send_json(handler, 200, routes.route_portal_merge(body))
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+    if raw_path == "/api/portal/fill-missing/analyze":
+        if method == "POST":
+            send_json(handler, 200, routes.route_portal_fill_analyze(body))
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+    if raw_path == "/api/portal/fill-missing/execute":
+        if method == "POST":
+            send_json(handler, 200, routes.route_portal_fill_execute(body))
+        else:
+            send_error(handler, 405, "Method Not Allowed")
+        return
+
     # P6.17：书库页笔记/标注导出（JSON / Markdown）与导入，走 dispatch_api 既有密钥与来源防护
     if raw_path == "/api/portal/annotations/export":
         if method != "GET":

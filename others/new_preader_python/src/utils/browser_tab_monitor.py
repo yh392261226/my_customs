@@ -650,7 +650,7 @@ class BrowserTabMonitor:
                         logger.warning(f"窗口刷新回调执行失败: {e}")
                 
                 # 使用可中断的sleep
-                for _ in range(interval * 10):  # 每0.1秒检查一次停止标志
+                for _ in range(max(1, int(interval * 10))):  # 每0.1秒检查一次停止标志
                     if self._stop_monitoring:
                         break
 

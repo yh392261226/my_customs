@@ -139,7 +139,8 @@ def _enrich_crawls_with_sites(items: List[Dict[str, Any]]) -> List[Dict[str, Any
 
 # 每个集合允许排序的列（白名单，避免 SQL 注入）
 ALLOWED_SORT: Dict[str, List[str]] = {
-    "books": ["title", "author", "add_date", "file_size", "pinyin", "format"],
+    "books": ["title", "author", "add_date", "file_size", "pinyin", "format",
+              "categories", "tags", "reading_progress"],
     "crawls": ["crawl_time", "last_update_time", "novel_title", "novel_id", "status", "chapter_count", "id"],
     "websites": ["id", "name", "url", "created_at", "rating"],
 }
@@ -274,6 +275,12 @@ def _build_order_by(collection: str, query: Dict[str, List[str]]) -> Optional[st
         order = get_str(query, "order")
         if order not in ("asc", "desc"):
             order = "desc"
+        # 分类/标签列展示 categories 优先、tags 兜底，全库排序与展示口径一致
+        if collection == "books" and sort == "categories":
+            return f"COALESCE(NULLIF(categories, ''), NULLIF(tags, ''), '') {order}"
+        # 进度来自 book_metadata 的跨设备最新摘要，不落 books 表列
+        if collection == "books" and sort == "reading_progress":
+            return f"READING_PROGRESS(path) {order}"
         return f"{sort} {order}"
     return None
 
@@ -870,3 +877,131 @@ def route_crawl_task_status(task_id: str) -> Dict[str, Any]:
 def route_crawl_task_cancel(task_id: str) -> Dict[str, Any]:
     """POST /api/crawls/tasks/{id}/cancel"""
     return get_crawl_api_service().cancel(task_id)
+
+
+# ---------------------------------------------------------------------------
+# N11.1：浏览器书库书籍管理（公开 book_key 维度，绝不下发真实路径）
+# ---------------------------------------------------------------------------
+def route_portal_book_detail(book_key: str) -> Dict[str, Any]:
+    from src.utils import portal_book_management as pbm
+    detail = pbm.build_book_detail(book_key)
+    if detail is None:
+        return {"success": False, "error": "书籍不存在"}
+    return {"success": True, "item": detail}
+
+
+def route_portal_book_update(book_key: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import portal_book_management as pbm
+    detail = pbm.update_book_fields(book_key, body or {})
+    if detail is None:
+        return {"success": False, "error": "书籍不存在"}
+    return {"success": True, "item": detail}
+
+
+def route_portal_book_delete(book_key: str, delete_file: bool = False) -> Dict[str, Any]:
+    from src.utils import portal_book_management as pbm
+    return pbm.delete_book_by_key(book_key, delete_file=delete_file)
+
+
+def route_portal_book_preview(book_key: str, query: Dict[str, List[str]]) -> Dict[str, Any]:
+    from src.utils import portal_book_management as pbm
+    try:
+        limit = int((query.get("chars") or ["4000"])[0])
+    except ValueError:
+        limit = 4000
+    data = pbm.preview_book(book_key, limit)
+    if data is None:
+        return {"success": False, "error": "书籍不存在"}
+    return {"success": True, **data}
+
+
+def route_portal_book_chapters(book_key: str, query: Dict[str, List[str]]) -> Dict[str, Any]:
+    from src.utils import portal_book_management as pbm
+    q = (query.get("q") or [""])[0]
+    data = pbm.chapters_of_book(book_key, q)
+    if data is None:
+        return {"success": False, "error": "书籍不存在"}
+    return {"success": True, **data}
+
+
+def route_portal_book_editor(book_key: str, req_host: str = "") -> Dict[str, Any]:
+    from src.utils import portal_book_management as pbm
+    data = pbm.editor_url_for_book(book_key, req_host)
+    if data is None:
+        return {"success": False, "error": "书籍不存在"}
+    return data
+
+
+# ---------------------------------------------------------------------------
+# N11.2–N11.4：浏览器书库爬取管理 / 合并 / 补足缺失章节
+# ---------------------------------------------------------------------------
+def route_portal_crawl_sites() -> Dict[str, Any]:
+    from src.utils import portal_ops
+    return portal_ops.portal_crawl_sites()
+
+
+def route_portal_crawl_history(query: Dict[str, List[str]]) -> Dict[str, Any]:
+    from src.utils import portal_ops
+    try:
+        limit = int((query.get("limit") or ["30"])[0])
+    except ValueError:
+        limit = 30
+    return portal_ops.portal_crawl_history(limit)
+
+
+def route_portal_merge(body: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import portal_ops
+    return portal_ops.portal_merge_books(
+        body.get("book_keys") or [], body.get("title") or "",
+        body.get("author") or "", body.get("tags") or "",
+    )
+
+
+def route_portal_fill_analyze(body: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import portal_ops
+    target = body.get("target") or body.get("target_key") or ""
+    if not target:
+        return {"success": False, "error": "请选择目标书籍"}
+    return portal_ops.portal_fill_missing_analyze(target, body.get("candidates") or [])
+
+
+def route_portal_fill_execute(body: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import portal_ops
+    target = body.get("target") or body.get("target_key") or ""
+    if not target:
+        return {"success": False, "error": "请选择目标书籍"}
+    return portal_ops.portal_fill_missing_execute(
+        target, body.get("candidates") or [], body.get("title") or "",
+    )
+
+
+def route_portal_one_click_crawl(action: str) -> Dict[str, Any]:
+    from src.utils import portal_one_click_crawl
+    if action == "start":
+        return portal_one_click_crawl.start_one_click_crawl()
+    if action == "status":
+        return portal_one_click_crawl.one_click_crawl_status()
+    return {"success": False, "error": "未知的一键爬取操作"}
+
+
+def route_portal_crawl_succeeded_ids(body: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import portal_ops
+    payload = body or {}
+    return portal_ops.portal_crawl_succeeded_ids(
+        payload.get("site_id"), payload.get("novel_ids")
+    )
+
+
+def route_portal_tab_monitor(action: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    from src.utils import portal_ops
+    if action == "start":
+        payload = body or {}
+        return portal_ops.start_tab_monitor(
+            payload.get("interval", 5),
+            payload.get("browser_type", "chrome"),
+        )
+    if action == "stop":
+        return portal_ops.stop_tab_monitor()
+    if action == "poll":
+        return portal_ops.poll_tab_monitor()
+    return {"success": False, "error": "未知的监听操作"}

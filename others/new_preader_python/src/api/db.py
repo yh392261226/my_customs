@@ -25,10 +25,35 @@ def get_db_path() -> str:
     return _get_dm().get_db_path()
 
 
+def _register_reading_progress(conn: sqlite3.Connection) -> None:
+    """注册 READING_PROGRESS(path) SQL 函数，供全库按阅读进度排序。
+
+    与 :func:`src.api.routes._with_progress_summary` 共用同一份跨设备最新进度摘要，
+    只在连接内首次调用时读取 book_metadata，避免 ORDER BY 每行重复扫表。
+    """
+    cache: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+    def progress(path: Any) -> float:
+        if "summaries" not in cache:
+            try:
+                from src.core.reading_progress_service import reading_progress_summaries
+                cache["summaries"] = reading_progress_summaries(list_progress_metadata())
+            except Exception:  # noqa: BLE001
+                cache["summaries"] = {}
+        summary = cache["summaries"].get(str(path or "")) or {}
+        try:
+            return float(summary.get("progress", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    conn.create_function("READING_PROGRESS", 1, progress, deterministic=True)
+
+
 def get_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(get_db_path(), timeout=15)
     conn.row_factory = sqlite3.Row
     register_sqlite_text_norm(conn)
+    _register_reading_progress(conn)
     conn.execute("PRAGMA busy_timeout=15000")
     try:
         conn.execute("PRAGMA journal_mode=WAL")
