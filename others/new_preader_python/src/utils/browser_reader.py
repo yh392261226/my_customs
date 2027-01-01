@@ -3177,28 +3177,29 @@ class BrowserReader:
             transition: transform 0.3s ease, opacity 0.3s ease;
         }}
 
-        /* 缩略图导航样式 */
+        /* VSCode 风格缩略图：贴左侧居中的正文微缩条 + 精确比例半透明视口框
+           顶部/底部预留空余，避开顶部工具栏与底部浮动按钮 */
+        :root {{
+            --mm-width: 76px;
+            --mm-top: 176px;
+            --mm-bottom: 132px;
+        }}
+
         .minimap-container {{
             position: fixed;
             left: 0;
-            top: 210px;
-            width: 120px;
-            height: 60vh;
-            max-height: 600px;
-            background: rgba(255, 255, 255, 0.05);
-            border: 1px solid rgba(128, 128, 128, 0.3);
-            border-left: none;
-            border-radius: 0 8px 8px 0;
+            top: var(--mm-top);
+            bottom: var(--mm-bottom);
+            width: var(--mm-width);
+            background: var(--reader-bg, #fff);
+            border-right: 1px solid rgba(128, 128, 128, 0.22);
             z-index: 996;
             overflow: hidden;
-            transition: all 0.3s ease;
             cursor: pointer;
-            box-shadow: 2px 0 8px rgba(0, 0, 0, 0.1);
-        }}
-
-        .minimap-container:hover {{
-            background: rgba(255, 255, 255, 0.1);
-            width: 140px;
+            user-select: none;
+            -webkit-user-select: none;
+            touch-action: none;
+            transition: transform 0.2s ease;
         }}
 
         .minimap-content {{
@@ -3208,139 +3209,66 @@ class BrowserReader:
             right: 0;
             bottom: 0;
             overflow: hidden;
-            background: rgba(0, 0, 0, 0.15);
-            border-radius: 0 0 6px 0;
         }}
-        
-        .minimap-content-inner {{
-            position: relative;
+
+        #minimapCanvas {{
+            display: block;
             width: 100%;
             height: 100%;
-            transform-origin: top left;
-            transform: scale(0.15);
-            margin-left: 8px;
-            margin-top: 8px;
             pointer-events: none;
-            overflow: hidden;
-        }}
-        
-        .minimap-content::-webkit-scrollbar {{
-            width: 2px;
-        }}
-        
-        .minimap-content::-webkit-scrollbar-track {{
-            background: transparent;
-        }}
-        
-        .minimap-content::-webkit-scrollbar-thumb {{
-            background: rgba(128, 128, 128, 0.3);
-            border-radius: 1px;
         }}
 
         .minimap-viewport {{
             position: absolute;
-            left: -2px;
-            right: -2px;
-            width: calc(100% + 4px);
-            background: rgba(100, 149, 237, 0.3);
-            border: 3px solid rgba(100, 149, 237, 1);
-            pointer-events: none;
-            transition: top 0.05s ease, height 0.05s ease;
-            box-shadow: 0 0 8px rgba(100, 149, 237, 0.8);
-            min-height: 15px;
-            border-radius: 2px;
-        }}
-        
-        .minimap-viewport::before {{
-            content: '';
-            position: absolute;
-            top: -2px;
-            left: -2px;
-            right: -2px;
-            bottom: -2px;
-            border: 1px solid rgba(255, 255, 255, 0.5);
-            pointer-events: none;
-            border-radius: 3px;
-        }}
-        
-        .minimap-viewport::after {{
-            content: '';
-            position: absolute;
-            top: 0;
             left: 0;
             right: 0;
-            bottom: 0;
-            background: linear-gradient(180deg, 
-                rgba(100, 149, 237, 0.2) 0%, 
-                rgba(100, 149, 237, 0.1) 50%, 
-                rgba(100, 149, 237, 0.2) 100%);
+            top: 0;
+            height: 0;
+            background: rgba(100, 149, 237, 0.14);
+            border-top: 1px solid rgba(100, 149, 237, 0.55);
+            border-bottom: 1px solid rgba(100, 149, 237, 0.55);
             pointer-events: none;
-            border-radius: 1px;
+            box-sizing: border-box;
+            transition: top 0.06s linear;
         }}
 
         .minimap-toggle {{
             position: fixed;
-            left: 10px;
-            top: 170px;
-            background: transparent;
-            border: 1px solid rgba(128, 128, 128, 0.3);
-            color: var(--reader-text);
-            width: 32px;
-            height: 32px;
-            border-radius: 4px;
+            left: 8px;
+            top: calc(var(--mm-top) + 6px);
+            background: var(--reader-bg, #fff);
+            border: 1px solid rgba(128, 128, 128, 0.32);
+            color: var(--reader-text, #222);
+            width: 26px;
+            height: 26px;
+            border-radius: 6px;
             cursor: pointer;
-            font-size: 16px;
+            font-size: 13px;
             display: flex;
             align-items: center;
             justify-content: center;
-            box-shadow: 0 2px 5px rgba(0, 0, 0, 0.1);
             z-index: 997;
-            transition: all 0.2s;
+            transition: opacity 0.2s, background 0.2s;
+            opacity: 0.62;
         }}
 
         .minimap-toggle:hover {{
-            background: rgba(255, 255, 255, 0.9);
-            color: #000;
-            transform: scale(1.05);
+            opacity: 1;
         }}
 
         .minimap-toggle.active {{
-            background: rgba(100, 149, 237, 0.3);
-            border-color: rgba(100, 149, 237, 0.6);
+            opacity: 0.42;
         }}
 
         .minimap-container.hidden {{
             transform: translateX(-100%);
         }}
 
-        .minimap-container.collapsed {{
-            width: 40px;
-        }}
-
-        .minimap-container.collapsed .minimap-content {{
-            transform: scale(0.05);
-            margin-left: 5px;
-            margin-top: 5px;
-        }}
-
-        /* 章节标记 */
-        .minimap-chapter-marker {{
-            position: absolute;
-            left: 0;
-            width: 100%;
-            height: 2px;
-            background: rgba(255, 165, 0, 0.6);
-            pointer-events: none;
-        }}
-
-        /* 搜索结果标记 */
-        .minimap-search-marker {{
-            position: absolute;
-            left: 0;
-            width: 100%;
-            height: 2px;
-            background: rgba(255, 255, 0, 0.8);
-            pointer-events: none;
+        /* 769–1024px 区间正文贴边排布，minimap 可见时右移正文避免遮挡 */
+        @media (min-width: 769px) and (max-width: 1024px) {{
+            body.br-web.minimap-open {{
+                padding-left: calc(var(--mm-width) + 20px) !important;
+            }}
         }}
 
         .toolbar.collapsed {{
@@ -5462,16 +5390,17 @@ class BrowserReader:
     <!-- 后端端口指示（右下角"进度"与"阅读统计"之间，端口随故障转移变化时自动刷新） -->
     <div class="backend-port-badge offline" id="backendPortBadge" title="检测后端中…">后端 …</div>
 
-    <!-- 缩略图导航 -->
+    <!-- VSCode 风格缩略图导航 -->
     <div class="minimap-container" id="minimapContainer">
         <div class="minimap-content" id="minimapContent">
+            <canvas id="minimapCanvas"></canvas>
             <div class="minimap-viewport" id="minimapViewport"></div>
         </div>
     </div>
 
     <!-- 缩略图切换按钮 -->
     <div class="minimap-toggle" id="minimapToggle" onclick="toggleMinimap()" title="{{t('common.thumbnail')}}">
-        📍
+        ☰
     </div>
 
     <!-- 快捷键提示 -->
@@ -7796,7 +7725,8 @@ class BrowserReader:
             if (isPaginationMode) {{
                 updatePaginationStyles(currentSettings);
             }}
-            
+
+            if (typeof scheduleMinimapUpdate === 'function') scheduleMinimapUpdate(60);
             saveSettings();
         }}
         
@@ -8246,6 +8176,7 @@ class BrowserReader:
 
             // 更新翻页模式的样式
             updatePaginationStyles(settings);
+            if (typeof scheduleMinimapUpdate === 'function') scheduleMinimapUpdate(80);
 
             // 更新UI控件
             const fontColorInput = document.getElementById('fontColorInput');
@@ -9614,19 +9545,19 @@ class BrowserReader:
             localStorage.setItem('readerSettings', JSON.stringify(currentSettings));
         }}
         
-        // 缩略图导航功能
+        // VSCode 风格 minimap：全高正文微缩条 + 精确比例视口框 + 点击/拖动跳转
         let isMinimapVisible = true;
-        let minimapScale = 0.15;
-        let minimapContent = null;
-        let minimapViewport = null;
         let minimapContainer = null;
+        let minimapCanvas = null;
+        let minimapCtx = null;
+        let minimapViewport = null;
+        let minimapInitialized = false;
+        let minimapDocHeight = 1;
+        let minimapScale = 1;
+        let minimapDragOffset = 0;
         let isDragging = false;
-        let dragStartY = 0;
-        let dragStartScrollTop = 0;
-        let minimapUpdateTimer = null;
-        let viewportUpdateTimer = null;
-        let lastContentUpdate = 0;
-        let isUpdating = false;
+        let minimapRaf = 0;
+        let minimapRenderTimer = null;
 
         // 防抖函数
         function debounce(func, wait) {{
@@ -9655,273 +9586,226 @@ class BrowserReader:
             }}
         }}
 
-        // 初始化缩略图导航
+        // 防抖调度缩略图重绘（主题/字号/内容/尺寸变化时）
+        function scheduleMinimapUpdate(delay) {{
+            clearTimeout(minimapRenderTimer);
+            minimapRenderTimer = setTimeout(updateMinimap, delay == null ? 220 : delay);
+        }}
+
+        function applyMinimapVisibility() {{
+            if (!minimapContainer) return;
+            minimapContainer.classList.toggle('hidden', !isMinimapVisible);
+            if (document.body) document.body.classList.toggle('minimap-open', isMinimapVisible);
+            const toggle = document.getElementById('minimapToggle');
+            const toolbarBtn = document.getElementById('minimapToolbarBtn');
+            if (toggle) toggle.classList.toggle('active', isMinimapVisible);
+            if (toolbarBtn) {{
+                toolbarBtn.classList.toggle('active', isMinimapVisible);
+                toolbarBtn.textContent = isMinimapVisible ? '隐藏缩略图' : '缩略图';
+            }}
+        }}
+
+        function minimapThemeColors() {{
+            const cs = getComputedStyle(document.documentElement);
+            return {{
+                text: cs.getPropertyValue('--reader-text').trim() || '#333',
+                bg: cs.getPropertyValue('--reader-bg').trim() || '#fff',
+                title: cs.getPropertyValue('--reader-title').trim() || '#333'
+            }};
+        }}
+
+        // 初始化缩略图导航（幂等，内容加载完成后可重复调用刷新）
         function initMinimap() {{
             minimapContainer = document.getElementById('minimapContainer');
-            minimapContent = document.getElementById('minimapContent');
+            minimapCanvas = document.getElementById('minimapCanvas');
             minimapViewport = document.getElementById('minimapViewport');
-            
-            if (!minimapContainer || !minimapContent || !minimapViewport) {{
-                console.error('缩略图导航元素未找到');
+            if (!minimapContainer || !minimapCanvas || !minimapViewport) return;
+            minimapCtx = minimapCanvas.getContext('2d');
+
+            const savedState = localStorage.getItem('minimapVisible');
+            isMinimapVisible = savedState !== 'false';
+            applyMinimapVisibility();
+
+            if (!minimapInitialized) {{
+                minimapInitialized = true;
+                window.addEventListener('scroll', () => {{
+                    if (minimapRaf) return;
+                    minimapRaf = requestAnimationFrame(() => {{
+                        minimapRaf = 0;
+                        updateMinimapViewport();
+                    }});
+                }}, {{ passive: true }});
+                window.addEventListener('resize', () => scheduleMinimapUpdate(200));
+                minimapContainer.addEventListener('pointerdown', startMinimapDrag);
+                document.addEventListener('pointermove', handleMinimapDrag);
+                document.addEventListener('pointerup', endMinimapDrag);
+                document.addEventListener('pointercancel', endMinimapDrag);
+
+                const content = document.getElementById('content');
+                if (content) {{
+                    new MutationObserver(() => scheduleMinimapUpdate(250)).observe(content, {{ childList: true }});
+                }}
+                if (typeof ResizeObserver !== 'undefined') {{
+                    new ResizeObserver(() => updateMinimapViewport()).observe(document.body);
+                }}
+            }}
+            scheduleMinimapUpdate(120);
+        }}
+
+        // 收集正文微缩块：滚动模式取真实文档坐标，翻页模式按页均匀分布
+        function collectMinimapBlocks() {{
+            const blocks = [];
+            const H = minimapContainer.clientHeight - 4;
+            if (isPaginationMode && typeof pages !== 'undefined' && pages.length) {{
+                const limit = Math.min(pages.length, 500);
+                for (let p = 0; p < limit; p++) {{
+                    const els = pages[p].querySelectorAll('h1,h2,h3,p');
+                    const pageTop = 2 + (p / limit) * H;
+                    const pageH = H / limit;
+                    const step = els.length ? pageH / els.length : pageH;
+                    for (let j = 0; j < els.length; j++) {{
+                        const txt = (els[j].textContent || '').trim();
+                        if (txt) blocks.push({{ tag: els[j].tagName, text: txt, y: pageTop + j * step, h: step }});
+                    }}
+                }}
+                return blocks;
+            }}
+            const content = document.getElementById('content');
+            if (!content) return blocks;
+            const els = content.querySelectorAll('h1,h2,h3,p');
+            for (let i = 0; i < els.length; i++) {{
+                const el = els[i];
+                const txt = (el.textContent || '').trim();
+                if (!txt) continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.height <= 0) continue;
+                blocks.push({{ tag: el.tagName, text: txt, y: rect.top + window.scrollY, h: rect.height }});
+            }}
+            return blocks;
+        }}
+
+        // 绘制 Canvas 微缩纹理：段落按文档真实坐标缩放，标题带章节刻度
+        function updateMinimap() {{
+            if (!minimapCanvas || !minimapCtx || !minimapContainer) return;
+            const W = minimapContainer.clientWidth;
+            const H = minimapContainer.clientHeight;
+            if (W <= 0 || H <= 0) return;
+
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            minimapCanvas.width = Math.round(W * dpr);
+            minimapCanvas.height = Math.round(H * dpr);
+            minimapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            minimapCtx.clearRect(0, 0, W, H);
+
+            const colors = minimapThemeColors();
+            const docH = Math.max(1, document.documentElement.scrollHeight);
+            minimapDocHeight = docH;
+            minimapScale = H / docH;
+            const pagination = isPaginationMode && typeof pages !== 'undefined' && pages.length > 0;
+            const blockScale = pagination ? 1 : minimapScale;
+
+            // 底色与正文一致，叠加轻微灰阶形成 VSCode minimap 的独立区域
+            minimapCtx.fillStyle = colors.bg;
+            minimapCtx.globalAlpha = 1;
+            minimapCtx.fillRect(0, 0, W, H);
+            minimapCtx.fillStyle = colors.text;
+            minimapCtx.globalAlpha = 0.035;
+            minimapCtx.fillRect(0, 0, W, H);
+
+            const blocks = collectMinimapBlocks();
+            if (!blocks.length) {{
+                minimapCtx.globalAlpha = 1;
+                updateMinimapViewport();
                 return;
             }}
 
-            // 设置初始状态
-            const savedState = localStorage.getItem('minimapVisible');
-            const toolbarBtn = document.getElementById('minimapToolbarBtn');
-            
-            if (savedState === 'false') {{
-                isMinimapVisible = false;
-                minimapContainer.classList.add('hidden');
-                document.getElementById('minimapToggle').classList.remove('active');
-                if (toolbarBtn) {{
-                    toolbarBtn.classList.remove('active');
-                    toolbarBtn.textContent = '缩略图';
-                }}
-            }} else {{
-                document.getElementById('minimapToggle').classList.add('active');
-                if (toolbarBtn) {{
-                    toolbarBtn.classList.add('active');
-                    toolbarBtn.textContent = '隐藏缩略图';
-                }}
-            }}
+            const padX = 9;
+            const maxW = Math.max(12, W - padX * 2);
+            const lineH = 1.6;
+            const stride = blocks.length > 4000 ? Math.ceil(blocks.length / 4000) : 1;
 
-            // 使用节流的滚动事件监听
-            window.addEventListener('scroll', throttle(updateMinimapViewport, 50));
-            
-            // 使用防抖的窗口大小变化监听
-            window.addEventListener('resize', debounce(updateMinimap, 300));
-            
-            // 只监听内容区域的变化，而不是整个文档
-            const content = document.getElementById('content');
-            if (content) {{
-                const observer = new MutationObserver(debounce(() => {{
-                    const now = Date.now();
-                    // 限制更新频率，至少间隔1秒
-                    if (now - lastContentUpdate > 1000 && !isUpdating) {{
-                        lastContentUpdate = now;
-                        updateMinimap();
+            for (let i = 0; i < blocks.length; i += stride) {{
+                const b = blocks[i];
+                const head = b.tag === 'H1' || b.tag === 'H2' || b.tag === 'H3';
+                const drawY = b.y * blockScale;
+                if (drawY > H) break;
+                const drawH = Math.max(3, b.h * blockScale);
+                if (drawY + drawH < 0) continue;
+
+                if (head) {{
+                    minimapCtx.fillStyle = colors.title;
+                    minimapCtx.globalAlpha = 0.72;
+                    minimapCtx.fillRect(padX, drawY, maxW * 0.86, 2.2);
+                    minimapCtx.globalAlpha = 0.9;
+                    minimapCtx.fillRect(2, drawY, 2.5, 2.2);
+                }} else {{
+                    minimapCtx.fillStyle = colors.text;
+                    minimapCtx.globalAlpha = 0.36;
+                    const nLines = Math.max(1, Math.min(10, Math.floor(drawH / 2.4)));
+                    const gap = drawH / nLines;
+                    for (let k = 0; k < nLines; k++) {{
+                        let ratio = 0.55 + ((b.text.length * (k + 3) + i * 7) % 41) / 100;
+                        if (k === nLines - 1) ratio *= 0.62;
+                        const y = drawY + k * gap;
+                        if (y + lineH > H) break;
+                        minimapCtx.fillRect(padX, y, Math.max(4, maxW * Math.min(0.98, ratio)), lineH);
                     }}
-                }}, 500));
-                
-                observer.observe(content, {{
-                    childList: true,
-                    subtree: false,  // 不监听子树，减少事件
-                    attributes: false,  // 不监听属性变化
-                    characterData: false  // 不监听文本变化
-                }});
+                }}
             }}
-
-            // 添加拖拽功能
-            minimapContainer.addEventListener('mousedown', startMinimapDrag);
-            document.addEventListener('mousemove', handleMinimapDrag);
-            document.addEventListener('mouseup', endMinimapDrag);
-
-            // 初始化缩略图
-            setTimeout(updateMinimap, 1000);
+            minimapCtx.globalAlpha = 1;
+            updateMinimapViewport();
         }}
 
-        // 更新缩略图内容
-        function updateMinimap() {{
-            if (!minimapContent || !minimapContainer || isUpdating) return;
-
-            const content = document.getElementById('content');
-            if (!content) return;
-
-            isUpdating = true;
-            
-            try {{
-                // 限制内容长度，避免内存问题
-                const contentText = content.textContent || '';
-                if (contentText.length > 100000) {{
-                    console.warn('内容过长，缩略图功能可能受到影响');
-                    minimapContent.innerHTML = '<div class="minimap-content-inner"><div style="color: #666; font-size: 10px; padding: 10px;">内容过长，缩略图已禁用</div></div>';
-                    return;
-                }}
-
-                // 克隆内容到缩略图
-                const clonedContent = content.cloneNode(false);  // 只克隆节点，不克隆子节点
-                
-                // 清除之前的缩略图内容
-                minimapContent.innerHTML = '';
-                
-                // 重新添加视口元素
-                const viewport = document.createElement('div');
-                viewport.className = 'minimap-viewport';
-                viewport.id = 'minimapViewport';
-                minimapContent.appendChild(viewport);
-                minimapViewport = viewport;
-
-                // 创建内容容器
-                const contentContainer = document.createElement('div');
-                contentContainer.className = 'minimap-content-inner';
-
-                // 创建简化的内容表示
-                const simplifiedContent = document.createElement('div');
-                simplifiedContent.style.width = '800px';
-                simplifiedContent.style.transform = 'scale(0.15)';
-                simplifiedContent.style.transformOrigin = 'top left';
-                simplifiedContent.style.pointerEvents = 'none';
-                simplifiedContent.style.opacity = '0.9';
-                simplifiedContent.style.fontSize = '2px';
-                simplifiedContent.style.lineHeight = '1.2';
-                simplifiedContent.style.color = '#333';
-                simplifiedContent.style.background = 'rgba(255, 255, 255, 0.8)';
-                simplifiedContent.style.borderRadius = '2px';
-
-                // 只复制主要结构（标题）
-                const headers = content.querySelectorAll('h1, h2, h3');
-                headers.forEach(header => {{
-                    const headerClone = document.createElement('div');
-                    const fontSize = header.tagName === 'H1' ? '3' : header.tagName === 'H2' ? '2.5' : '2';
-                    headerClone.style.margin = '2px 0';
-                    headerClone.style.fontSize = fontSize + 'px';
-                    headerClone.style.fontWeight = 'bold';
-                    headerClone.style.color = 'inherit';
-                    headerClone.textContent = header.textContent.substring(0, 50) + (header.textContent.length > 50 ? '...' : '');
-                    simplifiedContent.appendChild(headerClone);
-                }});
-
-                // 添加内容块指示器
-                const paragraphs = content.querySelectorAll('p');
-                const totalParagraphs = Math.min(paragraphs.length, 20);  // 限制段落数量
-                for (let i = 0; i < totalParagraphs; i += 5) {{
-                    const block = document.createElement('div');
-                    block.style.height = '2px';
-                    block.style.background = 'rgba(128, 128, 128, 0.3)';
-                    block.style.margin = '1px 0';
-                    simplifiedContent.appendChild(block);
-                }}
-
-                contentContainer.appendChild(simplifiedContent);
-                minimapContent.appendChild(contentContainer);
-
-                // 添加章节标记
-                addMinimapChapterMarkers(simplifiedContent);
-                
-                // 更新视口位置
-                updateMinimapViewport();
-            }} catch (error) {{
-                console.error('更新缩略图时出错:', error);
-                minimapContent.innerHTML = '<div style="color: red; font-size: 10px; padding: 10px;">缩略图更新失败</div>';
-            }} finally {{
-                isUpdating = false;
-            }}
-        }}
-
-        // 添加章节标记
-        function addMinimapChapterMarkers(clonedContent) {{
-            const headers = clonedContent.querySelectorAll('h1, h2, h3');
-            const contentContainer = document.querySelector('.minimap-content-inner');
-            
-            headers.forEach(header => {{
-                const marker = document.createElement('div');
-                marker.className = 'minimap-chapter-marker';
-                marker.style.position = 'absolute';
-                marker.style.left = '0';
-                marker.style.width = '100%';
-                marker.style.height = '3px';
-                marker.style.background = '#ff8c00';
-                marker.style.top = (header.offsetTop * 0.15) + 8 + 'px';
-                marker.style.pointerEvents = 'none';
-                marker.style.zIndex = '1';
-                if (contentContainer) {{
-                    contentContainer.appendChild(marker);
-                }}
-            }});
-        }}
-
-        // 更新视口位置
+        // 更新视口框：与文档滚动严格同比例，覆盖整个缩略图宽度
         function updateMinimapViewport() {{
-            if (!minimapViewport || !minimapContent || isDragging) return;
-
-            try {{
-                const scrollTop = window.scrollY;
-                const documentHeight = document.documentElement.scrollHeight;
-                const viewportHeight = window.innerHeight;
-                
-                // 避免除零错误
-                if (documentHeight <= viewportHeight) {{
-                    // 如果文档高度小于视口，显示整个文档
-                    minimapViewport.style.top = '0px';
-                    minimapViewport.style.height = '100%';
-                    return;
-                }}
-                
-                // 计算视口在文档中的位置比例
-                const scrollProgress = scrollTop / (documentHeight - viewportHeight);
-                const viewportHeightRatio = viewportHeight / documentHeight;
-                
-                // 获取缩略图内容的实际高度
-                const contentElement = document.getElementById('content');
-                const actualContentHeight = contentElement ? contentElement.offsetHeight : documentHeight;
-                
-                // 缩略图显示区域的高度（容器高度减去内边距）
-                const minimapDisplayHeight = minimapContainer.offsetHeight - 16;
-                
-                // 计算内容在缩略图中的显示高度
-                const scaledContentHeight = Math.min(actualContentHeight * minimapScale, minimapDisplayHeight);
-                
-                // 调整缩放比例，使视口更加明显
-                const adjustedScale = 0.15; // 稍微增大缩放比例
-                const adjustedHeight = actualContentHeight * adjustedScale;
-                
-                // 计算视口在缩略图中的位置（使用调整后的高度）
-                const availableHeight = Math.min(adjustedHeight, minimapDisplayHeight);
-                const viewportTop = scrollProgress * (availableHeight - viewportHeightRatio * availableHeight);
-                const viewportHeightPx = Math.max(30, viewportHeightRatio * availableHeight); // 增加最小高度
-                
-                // 确保视口不超出缩略图范围
-                const maxTop = availableHeight - viewportHeightPx;
-                const finalTop = Math.max(0, Math.min(viewportTop, maxTop));
-                
-                // 批量更新样式，减少重排
-                minimapViewport.style.top = finalTop + 'px';
-                minimapViewport.style.height = viewportHeightPx + 'px';
-                minimapViewport.style.background = 'rgba(100, 149, 237, 0.3)';
-                minimapViewport.style.border = '3px solid rgba(100, 149, 237, 1)';
-                minimapViewport.style.boxShadow = '0 0 8px rgba(100, 149, 237, 0.8)';
-                minimapViewport.style.minHeight = '30px';
-                minimapViewport.style.borderRadius = '2px';
-                
-                // 添加调试信息
-                if (window.console && window.console.debug) {{
-                    console.debug('视口更新:', {{
-                        scrollProgress: (scrollProgress * 100).toFixed(1) + '%',
-                        viewportHeightRatio: (viewportHeightRatio * 100).toFixed(1) + '%',
-                        finalTop: finalTop.toFixed(1) + 'px',
-                        viewportHeightPx: viewportHeightPx.toFixed(1) + 'px'
-                    }});
-                }}
-            }} catch (error) {{
-                console.error('更新视口位置时出错:', error);
+            if (!minimapViewport || !minimapContainer || isDragging) return;
+            const H = minimapContainer.clientHeight;
+            if (H <= 0) return;
+            if (isPaginationMode && typeof pages !== 'undefined' && pages.length) {{
+                const vpH = Math.max(8, H / pages.length);
+                const vpTop = Math.min(H - vpH, (currentPageIndex / pages.length) * H);
+                minimapViewport.style.top = vpTop + 'px';
+                minimapViewport.style.height = vpH + 'px';
+                return;
             }}
+            const scrollTop = Math.max(0, window.scrollY);
+            const docH = Math.max(document.documentElement.scrollHeight, window.innerHeight);
+            minimapDocHeight = docH;
+            minimapScale = H / docH;
+            const vpH = Math.max(12, window.innerHeight * minimapScale);
+            const vpTop = Math.min(H - vpH, scrollTop * minimapScale);
+            minimapViewport.style.top = vpTop + 'px';
+            minimapViewport.style.height = vpH + 'px';
         }}
 
         // 切换缩略图显示
         function toggleMinimap() {{
             isMinimapVisible = !isMinimapVisible;
-            const toggle = document.getElementById('minimapToggle');
-            const toolbarBtn = document.getElementById('minimapToolbarBtn');
-            
-            if (isMinimapVisible) {{
-                minimapContainer.classList.remove('hidden');
-                toggle.classList.add('active');
-                if (toolbarBtn) {{
-                    toolbarBtn.classList.add('active');
-                    toolbarBtn.textContent = '隐藏缩略图';
-                }}
-                updateMinimap();
-            }} else {{
-                minimapContainer.classList.add('hidden');
-                toggle.classList.remove('active');
-                if (toolbarBtn) {{
-                    toolbarBtn.classList.remove('active');
-                    toolbarBtn.textContent = '缩略图';
-                }}
-            }}
-            
+            applyMinimapVisibility();
             localStorage.setItem('minimapVisible', isMinimapVisible.toString());
+            if (isMinimapVisible) scheduleMinimapUpdate(60);
+        }}
+
+        // 点击跳转到对应文档位置，拖动视口框平滑定位
+        function minimapPointerY(e) {{
+            const r = minimapContainer.getBoundingClientRect();
+            return Math.max(0, Math.min(r.height, e.clientY - r.top));
+        }}
+
+        function minimapSeek(pointerY, grabOffset) {{
+            const H = minimapContainer.clientHeight;
+            if (H <= 0) return;
+            const vpH = parseFloat(minimapViewport.style.height) || Math.max(12, window.innerHeight * minimapScale);
+            const targetTop = Math.max(0, Math.min(H - vpH, pointerY - grabOffset));
+            minimapViewport.style.top = targetTop + 'px';
+            if (isPaginationMode && typeof pages !== 'undefined' && pages.length) {{
+                const idx = Math.min(pages.length - 1, Math.max(0, Math.floor((targetTop / H) * pages.length)));
+                if (idx !== currentPageIndex) showPage(idx);
+                return;
+            }}
+            const docH = Math.max(document.documentElement.scrollHeight, window.innerHeight);
+            const maxScroll = Math.max(0, docH - window.innerHeight);
+            window.scrollTo(0, Math.min(maxScroll, (targetTop / H) * docH));
         }}
 
         // 老板键模式
@@ -10011,59 +9895,33 @@ class BrowserReader:
             }}
         }}
 
-        // 开始拖拽
+        // 按下即跳转或抓取视口框
         function startMinimapDrag(e) {{
-            if (e.target === minimapViewport) return; // 不允许直接拖拽视口
-            
+            if (!isMinimapVisible || e.button > 0) return;
+            const y = minimapPointerY(e);
+            const vpTop = parseFloat(minimapViewport.style.top) || 0;
+            const vpH = parseFloat(minimapViewport.style.height) || 0;
+            const inside = y >= vpTop && y <= vpTop + vpH;
+            minimapDragOffset = inside ? (y - vpTop) : vpH / 2;
             isDragging = true;
-            dragStartY = e.clientY;
-            dragStartScrollTop = window.scrollY;
-            
-            // 禁用过渡动画，提高响应性
-            if (minimapViewport) {{
-                minimapViewport.style.transition = 'none';
-            }}
-            
+            minimapViewport.style.transition = 'none';
+            minimapSeek(y, minimapDragOffset);
             e.preventDefault();
         }}
 
-        // 处理拖拽
+        // 拖动视口框，按鼠标位置同比例滚动
         function handleMinimapDrag(e) {{
             if (!isDragging) return;
-            
-            try {{
-                const deltaY = e.clientY - dragStartY;
-                const documentHeight = document.documentElement.scrollHeight;
-                const viewportHeight = window.innerHeight;
-                const scrollableHeight = documentHeight - viewportHeight;
-                
-                // 避免除零错误
-                if (scrollableHeight <= 0) return;
-                
-                // 计算新的滚动位置
-                const scrollRatio = deltaY / (minimapContainer.offsetHeight * minimapScale);
-                const newScrollTop = dragStartScrollTop + (scrollRatio * scrollableHeight);
-                
-                // 限制滚动范围
-                const clampedScrollTop = Math.max(0, Math.min(newScrollTop, scrollableHeight));
-                
-                // 使用 requestAnimationFrame 优化性能
-                requestAnimationFrame(() => {{
-                    window.scrollTo(0, clampedScrollTop);
-                }});
-            }} catch (error) {{
-                console.error('拖拽处理时出错:', error);
-            }}
+            minimapSeek(minimapPointerY(e), minimapDragOffset);
+            e.preventDefault();
         }}
 
-        // 结束拖拽
+        // 释放视口框
         function endMinimapDrag() {{
+            if (!isDragging) return;
             isDragging = false;
-            
-            // 恢复过渡动画
-            if (minimapViewport) {{
-                minimapViewport.style.transition = 'top 0.1s ease';
-            }}
+            minimapViewport.style.transition = 'top 0.06s linear';
+            updateMinimapViewport();
         }}
 
         // 加载设置
@@ -10960,6 +10818,7 @@ class BrowserReader:
             if (!pageContent) return;
             
             currentPageIndex = pageIndex;
+            if (typeof updateMinimapViewport === 'function') updateMinimapViewport();
             
             // 更新页码显示和按钮状态
             document.getElementById('currentPage').textContent = pageIndex + 1;
@@ -11437,6 +11296,7 @@ class BrowserReader:
                 
                 showNotification('已退出翻页模式');
             }}
+            if (typeof scheduleMinimapUpdate === 'function') scheduleMinimapUpdate(150);
         }}
         
         // 切换翻页设置面板
