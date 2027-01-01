@@ -220,7 +220,7 @@ class SmartTitleUtils:
             except ValueError:
                 return None
         fullwidth_map = str.maketrans('０１２３４５６７８９', '0123456789')
-        s2 = s.translate(fullwidth_map)
+        s2 = s.replace('．', '.').translate(fullwidth_map)
         try:
             return (int(s2),)
         except ValueError:
@@ -556,6 +556,22 @@ class SmartTitleUtils:
         # 锚点：中文、各闭合包裹符（】」』》）、内容括号闭合（）)]）、空白，
         # 以及前缀连字符/波浪号/破折号（- － ~ ～ — –，兼容 "X——1-8"、"X~1-6" 等）。
         anchor = r'(?<=[\u4e00-\u9fff】」』》\]）)\s\-－~～—–])'
+
+        # ── 2a. #N / #N-M 形式（如「书名 #6 作者：X」「书名#6-10」）──
+        # 站点单章文件常用 # 引出章号；要求 # 前为空白或闭合书名括号，
+        # 避免把紧贴中文的话题/标签（如 标签#6热门）误判成章节。
+        hm = re.search(
+            r'(?<=[\s】」』》\]）)])\s*#\s*('
+            + num_re + r')(?:\s*[-–—~－]\s*(' + num_re + r'))?'
+            r'(?![\d０-９年月日号])',
+            title)
+        if hm:
+            s = SmartTitleUtils._parse_chapter_number(hm.group(1))
+            e = SmartTitleUtils._parse_chapter_number(hm.group(2)) if hm.group(2) else s
+            if s is not None and e is not None:
+                inner = f"{hm.group(1)}-{hm.group(2)}" if hm.group(2) else hm.group(1)
+                return (s, e, title[:hm.start()].rstrip(), title[hm.end():].lstrip(),
+                        '', False, '', '', inner, '')
 
         # ── 2b. 第X卷/部/册/集/章/回/节 形式（无括号，支持中文/罗马/阿拉伯数字）──
         # 例：【书名】第一卷 作者：X → (1, 1, 【书名】, 作者：X, '', True, 卷, '', 一)
