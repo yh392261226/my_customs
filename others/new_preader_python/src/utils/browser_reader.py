@@ -6917,6 +6917,16 @@ class BrowserReader:
             
             // 更新 toolbar-toggle-container 的位置
             updateToolbarTogglePosition();
+
+            // 用户主动折叠旧版工具栏时，同步退出旧版工具栏模式并恢复外壳顶栏
+            if (toolbar.classList.contains('collapsed') && document.body && document.body.classList.contains('br-legacy-toolbar')) {{
+                document.body.classList.remove('br-legacy-toolbar');
+                try {{
+                    if (window.parent !== window) {{
+                        window.parent.postMessage({{ source: 'br-reader', type: 'legacy-toolbar', active: false }}, '*');
+                    }}
+                }} catch(e) {{}}
+            }}
         }}
         
         // 动态更新 toolbar-toggle-container 的位置，使其始终跟随在 toolbar 底部
@@ -11415,8 +11425,10 @@ class BrowserReader:
                 // 隐藏帮助看板
                 toggleKeyboardHint()
                 
-                // 隐藏工具栏
-                toggleToolbar();
+                // 隐藏工具栏（旧版工具栏开启时保持展开）
+                if (!document.body.classList.contains('br-legacy-toolbar')) {{
+                    toggleToolbar();
+                }}
             }}, 3000);
             
             // 初始化 toolbar-toggle-container 的位置
@@ -14097,7 +14109,20 @@ class BrowserReader:
                 '        else if (d.action === "escape") { var sm = document.getElementById("brSetPwdModal"); if (sm && sm.classList.contains("show")) { sm.classList.remove("show"); var mm = document.getElementById("brSetPwdMsg"); if (mm) { mm.textContent = ""; } } }\n'
                 '        else if (d.action === "boss-toggle") { if (typeof window.__brToggleBossMode === "function") { window.__brToggleBossMode(); } }\n'
                 '        else if (d.action === "settings") { toggleFontSettings(); }\n'
-                '        else if (d.action === "legacyToolbar") { if (document.body) { document.body.classList.toggle("br-legacy-toolbar"); } }\n'
+                '        else if (d.action === "legacyToolbar") {\n'
+                '          var on = (typeof d.active === "boolean") ? !!d.active : !document.body.classList.contains("br-legacy-toolbar");\n'
+                '          if (document.body) {\n'
+                '            document.body.classList.toggle("br-legacy-toolbar", on);\n'
+                '            var tb = document.getElementById("toolbar");\n'
+                '            if (tb) {\n'
+                '              tb.classList.toggle("collapsed", !on);\n'
+                '              var ti = document.getElementById("toolbarToggleIcon");\n'
+                '              if (ti) { ti.textContent = on ? "︽" : "︾"; }\n'
+                '              if (typeof updateToolbarTogglePosition === "function") { updateToolbarTogglePosition(); }\n'
+                '            }\n'
+                '          }\n'
+                '          try { if (window.parent !== window) { window.parent.postMessage({ source:"br-reader", type:"legacy-toolbar", active:on }, "*"); } } catch(e) {}\n'
+                '        }\n'
                 '        else if (d.action === "editor") {\n'
                 '          var opened = false;\n'
                 '          try { if (typeof window.__brOpenEditor === "function") { window.__brOpenEditor(); opened = true; } } catch(e) {}\n'

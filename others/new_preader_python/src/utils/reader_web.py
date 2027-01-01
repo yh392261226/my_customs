@@ -2433,6 +2433,10 @@ html.br-toolbar-collapsed .br-app-toolbar {
   background: rgba(255,255,255,.9); color: #000; transform: scale(1.05);
 }
 html.br-toolbar-collapsed #appToolbarToggle { display: flex; }
+/* 启用旧版工具栏时隐藏统一外壳顶栏，避免两套工具栏叠加遮挡 */
+html.br-legacy-toolbar-on body.app-reader-active .br-app-toolbar,
+html.br-legacy-toolbar-on body.app-reader-active #appToolbarToggle { display: none !important; }
+html.br-legacy-toolbar-on body.app-reader-active .br-app-settings { top: 180px; }
 html.br-boss-mode #appToolbarToggle,
 html.br-startup-locked #appToolbarToggle { display: none !important; }
 .br-app-settings {
@@ -2646,6 +2650,14 @@ APP_ROUTER_JS = r"""
       if (!frame.__brTitleBound) {
         frame.__brTitleBound = true;
         frame.addEventListener('load', syncTitleFromFrame);
+      }
+      if (!frame.__brLegacyBound) {
+        frame.__brLegacyBound = true;
+        frame.addEventListener('load', function () {
+          if (document.documentElement.classList.contains('br-legacy-toolbar-on')) {
+            setTimeout(function () { sendReaderAction('legacyToolbar', '', { active: true }); }, 150);
+          }
+        });
       }
       frame.src = currentSrc || window.BRAppRuntime.readerUrl(bookKey);
     }
@@ -3540,6 +3552,10 @@ APP_ROUTER_JS = r"""
     if (d.type === 'view-state') { renderViewState(d.state || {}); }
     if (d.type === 'jump-state') { renderJumpState(d.state || {}); }
     if (d.type === 'theme-state') { renderThemeState(d.state || {}); }
+    if (d.type === 'legacy-toolbar') {
+      document.documentElement.classList.toggle('br-legacy-toolbar-on', !!d.active);
+      setToolbarCollapsed(false);
+    }
     if (d.type === 'editor-state') {
       showAppToast(d.message || (d.available ? '编辑器已打开' : '编辑器入口不可用，请重新打开本书'));
     }
