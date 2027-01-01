@@ -10126,8 +10126,10 @@ class BrowserReader:
                     e.preventDefault();
                     break;
                 case 'T':
-                    // 大写 T：打开/关闭顶部菜单栏（工具栏）
-                    if (typeof toggleToolbar === 'function') toggleToolbar();
+                    // 大写 T：打开/关闭顶部工具栏；嵌入统一外壳时操作新版顶栏，独立阅读页仍操作旧版工具栏
+                    if (!(typeof window.__brToggleShellToolbar === 'function' && window.__brToggleShellToolbar())) {{
+                        if (typeof toggleToolbar === 'function') toggleToolbar();
+                    }}
                     e.preventDefault();
                     break;
                 case 'r':
@@ -14096,6 +14098,13 @@ class BrowserReader:
                 '    function markShellEmbedded() {\n'
                 '      try { if (window.parent !== window && document.body) { document.body.classList.add("br-shell-embedded"); } } catch(e) {}\n'
                 '    }\n'
+                '    window.__brToggleShellToolbar = function() {\n'
+                '      if (window.parent === window) { return false; }\n'
+                '      try {\n'
+                '        window.parent.postMessage({ source:"br-reader", type:"toggle-app-toolbar" }, "*");\n'
+                '        return true;\n'
+                '      } catch(e) { return false; }\n'
+                '    };\n'
                 '    if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", markShellEmbedded); }\n'
                 '    else { markShellEmbedded(); }\n'
                 '    window.addEventListener("message", function(ev) {\n'

@@ -3556,6 +3556,21 @@ APP_ROUTER_JS = r"""
       document.documentElement.classList.toggle('br-legacy-toolbar-on', !!d.active);
       setToolbarCollapsed(false);
     }
+    /* 阅读器内按 Shift+T：切换统一外壳的新版顶部工具栏（而非旧版 iframe 工具栏） */
+    if (d.type === 'toggle-app-toolbar') {
+      if (current !== 'reader') { return; }
+      if (toolbarCollapseTimer) { clearTimeout(toolbarCollapseTimer); toolbarCollapseTimer = null; }
+      if (document.documentElement.classList.contains('br-legacy-toolbar-on')) {
+        sendReaderAction('legacyToolbar', '', { active: false });
+      } else {
+        if (document.documentElement.classList.contains('br-toolbar-collapsed')) {
+          setToolbarCollapsed(false);
+        } else {
+          hideAllAppPanels();
+          setToolbarCollapsed(true);
+        }
+      }
+    }
     if (d.type === 'editor-state') {
       showAppToast(d.message || (d.available ? '编辑器已打开' : '编辑器入口不可用，请重新打开本书'));
     }
