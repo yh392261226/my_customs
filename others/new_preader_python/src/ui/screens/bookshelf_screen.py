@@ -134,7 +134,7 @@ class BookshelfScreen(Screen[None]):
         
         # 分页相关属性
         self._current_page = 1
-        self._books_per_page = 15
+        self._books_per_page = 10
         self._total_pages = 1
         self._all_books: List[Book] = []
         
