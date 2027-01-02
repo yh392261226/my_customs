@@ -6032,6 +6032,7 @@ class CrawlerManagementScreen(Screen[None]):
             skipped_novel_ids: List[str] = []
             if site_id:
                 valid_novel_ids = []
+                policy = self.db_manager.retry_policy
                 for novel_id in novel_ids:
                     consecutive_failures = self.db_manager.get_consecutive_failure_count(
                         site_id, novel_id
@@ -6040,6 +6041,18 @@ class CrawlerManagementScreen(Screen[None]):
                         skipped_novel_ids.append(novel_id)
                         logger.info(
                             f"自动跳过小说 {novel_id}，连续失败次数已达 {consecutive_failures} 次"
+                        )
+                        continue
+                    # 退避期内或已达重试上限的ID不得立即自动续爬，
+                    # 否则「退避跳过 → COMPLETED → 自动续爬」会形成无间隔死循环
+                    retry_state = self.db_manager.get_crawl_retry_state(site_id, novel_id)
+                    attempt = int(retry_state.get('attempt', 0) or 0)
+                    if attempt >= policy.max_attempts or not policy.should_retry(
+                        attempt, retry_state.get('next_retry_at')
+                    ):
+                        skipped_novel_ids.append(novel_id)
+                        logger.info(
+                            f"自动跳过小说 {novel_id}，退避中或达重试上限（attempt={attempt}）"
                         )
                         continue
                     valid_novel_ids.append(novel_id)

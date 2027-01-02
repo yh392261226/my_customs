@@ -941,8 +941,16 @@ class SmartTitleUtils:
             # "第" 为纯章节框定词，合并时去除
             detected_marker = ''
 
-        # 后缀处理（提取完成标记，剩余作为后缀）
-        completion_keywords = ['完结', '完結', '完本', '完整', '完', '全本', '全集', '全', '终', '終']
+        # 后缀处理（清理状态标记/备份时间戳，保留作者等有效信息）
+        # "［未完结］" 是「未完」，绝不能当作「完结」；且提取完成标记时
+        # 不得把同一后缀里的「作者：XXX」一起丢掉。
+        COMPLETION_TOKEN = '\x00COMPLETION\x00'
+        STATUS_RE = re.compile(
+            r'[\[［(（【《「『]\s*(?P<body>(?:尚未|未|已)?\s*'
+            r'(?:完结|完結|完本|未完|全本|连载中|連載中))\s*[\]］)）】》」』]')
+        BACKUP_STAMP_RE = re.compile(r'[_\s\-]*\d{8}[_\-]\d{6}\s*$')
+        COMPLETION_WORD_RE = re.compile(r'(?<![未尚])(?:已\s*)?(?:完结|完結|完本|全本)')
+        AUTHOR_RE = re.compile(r'(作\s*者\s*[:：]\s*)([^\s\[［(（【《「『]+)')
 
         # 无括号形式（如 "书名 1-5缺2 作者：小红"）中，"缺X" 声明会落入后缀
         # （ci[3]）；先拆分出来：声明部分延后并入缺失章节集合，剩余才参与后缀候选。
@@ -969,20 +977,33 @@ class SmartTitleUtils:
         # 无多章候选时再回退到全部后缀，最后在候选中取字数最多者。
         def _clean_suffix(s: str) -> str:
             # 清理尾部进度标记，如 " (13/15)"、"(2/3)"，避免污染合并标题
-            return re.sub(r'\(\s*\d+\s*/\s*\d+\s*\)', '', s).strip()
+            s = re.sub(r'\(\s*\d+\s*/\s*\d+\s*\)', '', s)
+            s = re.sub(r'\.(?:txt|md|epub|azw3|pdf)\s*$', '', s.strip(), flags=re.I)
+            s = BACKUP_STAMP_RE.sub('', s)
+
+            def _status_sub(m):
+                body = re.sub(r'\s+', '', m.group('body'))
+                # 未完结 / 尚未完结 / 连载中：直接剥掉，不产生完成标记
+                if body.startswith(('未', '尚未')) or '连载' in body or '連載' in body:
+                    return ''
+                return COMPLETION_TOKEN
+
+            s = STATUS_RE.sub(_status_sub, s)
+            s = COMPLETION_WORD_RE.sub(COMPLETION_TOKEN, s)
+            # 无括号范围后的章节量词残留（"151-200章 作者：X" → "作者：X"）
+            s = re.sub(r'^\s*章\s+(?=作者)', '', s)
+            # 作者名中的路径分隔符/下划线噪声（"风吹林海\MUSE" → "风吹林海MUSE"）
+            s = AUTHOR_RE.sub(lambda m: m.group(1) + re.sub(r'[\\_]+', '', m.group(2)), s)
+            return re.sub(r'\s+', ' ', s).strip(' ,，、_-')
 
         range_suffixes = [_clean_suffix(s) for ci, s in zip(num_books, rest_suffixes)
                           if ci[0] != ci[1] and s]
         all_suffixes = [_clean_suffix(s) for s in rest_suffixes if s]
-        suffix_candidates = range_suffixes or all_suffixes
+        # 长度比较按展开后的真实文本，避免完成标记占位符虚长而压过「作者：XXX」
+        suffix_candidates = [s.replace(COMPLETION_TOKEN, '完结')
+                             for s in (range_suffixes or all_suffixes) if s]
         first_suffix = max(suffix_candidates, key=len) if suffix_candidates else ''
-        completion_marker = ''
-        clean_suffix = first_suffix
-        for kw in completion_keywords:
-            if kw in clean_suffix:
-                completion_marker = kw
-                clean_suffix = clean_suffix.replace(kw, '').strip()
-                break
+        clean_suffix = first_suffix.strip()
 
         has_parens = any(ci[5] for ci in num_books)
         first_inner = num_books[0][8] if num_books[0][8] else ''
@@ -1162,10 +1183,8 @@ class SmartTitleUtils:
         elif range_part:
             parts.append(range_part)
 
-        if completion_marker:
-            parts.append(' ' + completion_marker)
-        elif clean_suffix:
-            parts.append(' ' + clean_suffix)
+        if clean_suffix:
+            parts.append(' ' + clean_suffix.replace(COMPLETION_TOKEN, '完结'))
 
         smart_title = ''.join(parts)
         smart_title = re.sub(r'\s+', ' ', smart_title).strip()

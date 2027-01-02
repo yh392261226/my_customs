@@ -6907,12 +6907,14 @@ class BrowserReader:
             
             toolbar.classList.toggle('collapsed');
             
+            const silentShell = document.body && document.body.classList.contains('br-shell-embedded')
+                && !document.body.classList.contains('br-legacy-toolbar');
             if (toolbar.classList.contains('collapsed')) {{
                 icon.textContent = '︾';
-                showNotification(t('browser_reader.toolbar_hidden'));
+                if (!silentShell) {{ showNotification(t('browser_reader.toolbar_hidden')); }}
             }} else {{
                 icon.textContent = '︽';
-                showNotification(t('browser_reader.toolbar_expanded'));
+                if (!silentShell) {{ showNotification(t('browser_reader.toolbar_expanded')); }}
             }}
             
             // 更新 toolbar-toggle-container 的位置

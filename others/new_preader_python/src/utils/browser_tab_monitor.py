@@ -445,14 +445,13 @@ class BrowserTabMonitor:
                                 return site
                             # 否则是列表页面，不返回
 
-                # 检查URL是否包含网站的基础URL
-                if base_url in url:
-                    logger.info(f"URL包含基础URL: {base_url}")
-                    # 尝试提取小说ID
-                    novel_id = self.extract_novel_id_from_url(url, site)
-                    logger.info(f"提取到的novel_id: {novel_id}")
-                    if novel_id:
-                        return site
+                # 交由共享提取器按 host/url_pattern/站点特例匹配：
+                # 不再要求配置里的 base_url 必须字面出现在 URL 中，
+                # 否则 cool18 的 /bj/ 等等价入口会被直接漏掉。
+                novel_id = self.extract_novel_id_from_url(url, site)
+                logger.info(f"提取到的novel_id: {novel_id}")
+                if novel_id:
+                    return site
 
             logger.info(f"未找到匹配的网站配置")
             return None

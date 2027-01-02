@@ -160,6 +160,10 @@ RESPONSIVE_CSS = r"""
         max-width: 100% !important;
         padding: 12px 14px calc(76px + var(--br-nav-safe)) 14px !important;
     }
+    /* 嵌入统一外壳时，顶部右上角有菜单圆点、展开时还有整条顶栏；
+       给正文留出 60px 顶距，避免章节标题第一行被圆点/顶栏压住。 */
+    html.br-compact body.br-shell-embedded,
+    body.br-web.br-shell-embedded { padding-top: 60px !important; }
     .br-compact .content, .br-web .content {
         margin-top: 12px !important; padding-bottom: 70px !important;
         max-width: 100% !important; word-wrap: break-word;
@@ -204,10 +208,13 @@ RESPONSIVE_CSS = r"""
     }
     /* 接口状态徽标的 z-index 全局高达 99998，会盖住移动端目录/设置弹窗(3100/3000)
        顶部的关闭按钮。手机端降到弹窗之下，并移到左侧，既不再遮挡关闭按钮，
-       也不与右上角控件争夺位置；功能不变，仍可点击查看同步面板。 */
+       也不与右上角控件争夺位置；功能不变，仍可点击查看同步面板。
+       嵌入统一外壳时，左上角还有外壳的菜单圆点与正文标题，徽标会与之重叠，
+       因此隐藏徽标（外壳顶栏已提供相同状态），独立阅读页仍保留该入口。 */
     .br-compact .br-sync-badge, .br-web .br-sync-badge {
         z-index: 900 !important; top: 8px !important; right: auto !important; left: 8px !important;
     }
+    body.br-shell-embedded .br-sync-badge { display: none !important; }
     .br-compact .auto-scroll-controls, .br-web .auto-scroll-controls,
     .br-compact .speech-controls, .br-web .speech-controls {
         left: 8px !important; right: 8px !important; width: auto !important;
@@ -313,6 +320,11 @@ RESPONSIVE_CSS = r"""
 .br-portal-offline-reader:not(.open) { display: none !important; }
 .br-settings-view.open,
 .br-portal-offline-reader.open { display: block !important; }
+/* 全屏设置页打开时，阅读器浮层按钮的 z-index 高达 99999，会压在设置内容之上；
+   在设置页内部隐藏它们，返回阅读页后自动恢复。 */
+html.br-settings-open #brLockFab,
+html.br-settings-open #brEditFab,
+html.br-settings-open .br-sync-badge { display: none !important; }
 
 @media (min-width: 769px) {
     /* 宽屏（含从手机尺寸切回桌面尺寸）：隐藏底部导航与未打开的全屏层。
@@ -860,9 +872,18 @@ READER_WEB_JS = r"""
     }
 
     /* ---------- 手机端独立设置页 ---------- */
+    function notifyShellSettings(active) {
+        try {
+            if (window.parent && window.parent !== window) {
+                window.parent.postMessage({ source: 'br-reader', type: 'settings-view', active: !!active }, '*');
+            }
+        } catch (e) {}
+    }
     function openSettings() {
         var v = $('brSettingsView');
         if (v) { v.classList.add('open'); }
+        document.documentElement.classList.add('br-settings-open');
+        notifyShellSettings(true);
         location.hash = 'settings';
         syncSettingsForm();
         checkNet();
@@ -870,6 +891,8 @@ READER_WEB_JS = r"""
     function closeSettings() {
         var v = $('brSettingsView');
         if (v) { v.classList.remove('open'); }
+        document.documentElement.classList.remove('br-settings-open');
+        notifyShellSettings(false);
         if (location.hash === '#settings') {
             /* file:// 页面部分浏览器禁止 replaceState，失败时仅保留 hash，不影响阅读 */
             safe(function () { history.replaceState(null, '', location.pathname + location.search + '#read'); });
@@ -2433,6 +2456,10 @@ html.br-toolbar-collapsed .br-app-toolbar {
   background: rgba(255,255,255,.9); color: #000; transform: scale(1.05);
 }
 html.br-toolbar-collapsed #appToolbarToggle { display: flex; }
+/* 全屏设置页自带返回按钮，隐藏外壳收起菜单圆点与顶栏，避免遮挡返回箭头 */
+html.br-settings-open #appToolbarToggle,
+html.br-settings-open .br-app-toolbar,
+html.br-settings-open #appReaderBackBtn { display: none !important; }
 /* 启用旧版工具栏时隐藏统一外壳顶栏，避免两套工具栏叠加遮挡 */
 html.br-legacy-toolbar-on body.app-reader-active .br-app-toolbar,
 html.br-legacy-toolbar-on body.app-reader-active #appToolbarToggle { display: none !important; }
@@ -2509,7 +2536,11 @@ html.br-boss-mode #appReaderFrame { padding-top: 0 !important; }
 @media (max-width: 720px) {
   .br-app-toolbar { left: 8px; right: 8px; transform: none; max-width: none; justify-content: flex-start; }
   .br-app-toolbar button { padding: 5px 8px; font-size: 12px; }
-  #appReaderBackBtn { top: auto; bottom: 12px; left: 8px; transform: none; padding: 7px 10px; }
+  /* 菜单圆点移到右上角，避开左上角的章节标题与 iframe 状态徽标 */
+  #appToolbarToggle { left: auto; right: 12px; top: 10px; }
+  /* 手机端阅读器自带底部导航「书库」入口，外壳返回按钮会与左下角「🔒 锁屏」
+     及设置页「返回书库」重叠，故隐藏 */
+  #appReaderBackBtn { display: none !important; }
   .br-app-settings, #appTocPanel, #appSearchPanel,
   #appBookmarkPanel, #appNotePanel, #appHighlightPanel, #appVocabPanel,
   #appSpeechPanel, #appProgressPanel, #appViewModePanel, #appJumpPanel,
@@ -2630,6 +2661,7 @@ APP_ROUTER_JS = r"""
   }
   function showLibrary(push) {
     current = 'library';
+    document.documentElement.classList.remove('br-settings-open');
     if (toolbarCollapseTimer) { clearTimeout(toolbarCollapseTimer); toolbarCollapseTimer = null; }
     setToolbarCollapsed(false);
     currentSrc = '';
@@ -3575,7 +3607,15 @@ APP_ROUTER_JS = r"""
       showAppToast(d.message || (d.available ? '编辑器已打开' : '编辑器入口不可用，请重新打开本书'));
     }
     if (d.type === 'encrypted-state') { renderEncryptedState(d.state || {}); }
-    if (d.type === 'go-library') { showLibrary(true); }
+    /* 阅读器 iframe 的全屏设置页自带返回箭头：同步隐藏外壳菜单圆点与顶栏，
+       否则会压在返回箭头与设置内容之上；关闭设置页后恢复。 */
+    if (d.type === 'settings-view') {
+      document.documentElement.classList.toggle('br-settings-open', !!d.active);
+    }
+    if (d.type === 'go-library') {
+      document.documentElement.classList.remove('br-settings-open');
+      showLibrary(true);
+    }
   });
   window.BRAppReaderToolbar = {
     send: sendReaderAction,
@@ -5524,6 +5564,7 @@ _PORTAL_JS = r"""
     }
     function openSettings() {
         $('brSettingsView').classList.add('open');
+        document.documentElement.classList.add('br-settings-open');
         $('backendInput').value = backend();
         $('keyInput').value = key();
         var s = safe(function () { return JSON.parse(localStorage.getItem('readerSettings') || '{}'); }) || {};
@@ -5538,6 +5579,7 @@ _PORTAL_JS = r"""
     }
     function closeSettings() {
         $('brSettingsView').classList.remove('open');
+        document.documentElement.classList.remove('br-settings-open');
         syncNav();
         if (location.hash === '#settings') { history.replaceState(null, '', location.pathname + '#library'); }
     }

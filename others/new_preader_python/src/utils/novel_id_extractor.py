@@ -146,12 +146,19 @@ def extract_novel_id_from_url(url: str, site_config: Dict[str, Any]) -> Optional
         match_url = url.split('#', 1)[0]
 
         # ---------- 优先特殊站点 ----------
-        # cool18.com：论坛帖 / 书库两种查询参数
+        # cool18.com：论坛帖 / 书库两种查询参数；站点存在 /bbs4/ 与 /bj/ 等多个
+        # 等价论坛入口，同一 tid 在 /bj/ 下的页面可能仅 /bj/ 可访问（/bbs4/ 404），
+        # 因此按同域名下的任意 /{入口}/index.php 识别，而不局限配置里的单一路径。
         if 'cool18.com' in site_url:
-            match = _find_first(bases, match_url,
-                                lambda b: rf"{re.escape(b)}\?.*?(?:tid|cid)=(\d+)")
-            if match:
-                return match.group(1)
+            hosts = [urlparse(b).netloc for b in bases if urlparse(b).netloc]
+            for host in dict.fromkeys(hosts):
+                match = re.search(
+                    rf"https?://{re.escape(host)}/"
+                    rf"[A-Za-z0-9_-]+/index\.php\?.*?(?:tid|cid)=(\d+)",
+                    match_url,
+                )
+                if match:
+                    return match.group(1)
 
         # xx-book.com / seqing001.com：/?p={id}
         if 'xx-book.com' in site_url or 'seqing001.com' in site_url:

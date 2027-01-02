@@ -63,6 +63,15 @@ class Cool18Parser(BaseParser):
             小说URL
         """
         return f"{self.base_url}/bbs4/index.php?app=forum&act=threadview&tid={novel_id}"
+
+    def _get_url_content(self, url: str, max_retries: int = 3):
+        """兼容 cool18 的 /bj/ 论坛入口：/bbs4/ 404 时改走 /bj/ 取同一 tid 的内容。"""
+        content = super()._get_url_content(url, max_retries)
+        if content is None and '/bbs4/index.php' in url:
+            alt_url = url.replace('/bbs4/index.php', '/bj/index.php', 1)
+            logger.info(f"cool18 /bbs4/ 入口不可用，尝试备用入口: {alt_url}")
+            return super()._get_url_content(alt_url, max_retries)
+        return content
     
     def _detect_book_type(self, content: str) -> str:
         """

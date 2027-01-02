@@ -192,6 +192,7 @@ class CrawlerMergeDetailDialog(ModalScreen[Dict[str, Any]]):
         self.browser_monitor_active: bool = False
         self._crawler_manager = None  # 延迟初始化
         self._crawling_novel_ids: List[str] = []  # 本次爬取的书籍ID
+        self._last_crawl_counts = (0, 0)  # 最近一次任务 (success_count, failed_count)
         self._next_fake_id: int = -1  # 成功通知直接入表时使用的唯一负ID计数器（避免 id=None 导致表格 key 冲突）
 
         # 等待模式：点击"开始爬取"时输入框为空，则保持等待状态，
@@ -1596,10 +1597,20 @@ class CrawlerMergeDetailDialog(ModalScreen[Dict[str, Any]]):
                     # 提前 return 后按钮永远停在“正在爬取中”，需手动停止）
                     self._update_crawl_button_state()
                     if task.status == CrawlStatus.COMPLETED:
+                        # 退避/连续失败被跳过时任务也会 COMPLETED（success_count=0），
+                        # 此时既不弹「爬取成功」，也不自动续爬，避免通知刷屏与死循环
+                        self._last_crawl_counts = (
+                            int(getattr(task, 'success_count', 0) or 0),
+                            int(getattr(task, 'failed_count', 0) or 0),
+                        )
                         self.app.call_later(self._on_crawl_completed)
-                        # 自动检查输入框中是否还有剩余ID，如果有则继续爬取（与爬取管理页面逻辑一致）
-                        self.app.call_later(self._check_and_continue_crawl)
+                        if self._last_crawl_counts[0] > 0:
+                            self.app.call_later(self._check_and_continue_crawl)
                     elif task.status == CrawlStatus.FAILED:
+                        # 失败时清理本次提交的ID，防止自动续爬反复命中同一失效ID
+                        failed_ids = list(self._crawling_novel_ids)
+                        for nid in failed_ids:
+                            self.app.call_later(self._remove_id_from_input, nid)
                         self.app.call_later(
                             self.notify,
                             self.i18n.t('crawler.crawl_failed'),
@@ -1623,7 +1634,11 @@ class CrawlerMergeDetailDialog(ModalScreen[Dict[str, Any]]):
         """爬取完成后的 UI 更新（在主线程中执行）"""
         try:
             self._update_crawl_button_state()
-            self.notify(self.i18n.t('crawler.crawl_success'), timeout=3)
+            success_count, failed_count = self._last_crawl_counts
+            if success_count > 0:
+                self.notify(self.i18n.t('crawler.crawl_success'), timeout=3)
+            elif failed_count > 0:
+                logger.info("爬取任务无成功书籍，跳过「爬取成功」通知")
             # 注意：不再调用 _refresh_books_from_db() 做整站全量拉取。
             # 否则会把该站点数据库里所有历史书（含之前爬过、并非本次添加ID的书）
             # 一并加入表格。现在每本书都已通过 _on_crawl_success_notify 即时入表
@@ -1665,6 +1680,31 @@ class CrawlerMergeDetailDialog(ModalScreen[Dict[str, Any]]):
             if not novel_ids:
                 # 没有有效的ID，停止爬取
                 return
+
+            # 过滤退避中 / 达重试上限 / 连续失败过多的ID，并写回输入框。
+            # 否则「退避跳过 → 任务 COMPLETED → 自动续爬」会形成无间隔死循环，
+            # 让右下角通知一直闪、书籍 ID 始终清不掉。
+            site_id = self.novel_site.get('id') if self.novel_site else None
+            if site_id and self.db_manager:
+                valid_ids = []
+                for nid in novel_ids:
+                    state = self.db_manager.get_crawl_retry_state(site_id, nid)
+                    attempt = int(state.get('attempt', 0) or 0)
+                    policy = self.db_manager.retry_policy
+                    if attempt >= policy.max_attempts or not policy.should_retry(attempt, state.get('next_retry_at')):
+                        logger.info(
+                            f"自动跳过退避中或达重试上限的书籍ID {nid}（attempt={attempt}）"
+                        )
+                        continue
+                    consecutive = self.db_manager.get_consecutive_failure_count(site_id, nid)
+                    if consecutive >= 3:
+                        logger.info(f"自动跳过连续失败 {consecutive} 次的书籍ID {nid}")
+                        continue
+                    valid_ids.append(nid)
+                novel_id_input.value = ', '.join(valid_ids)
+                novel_ids = valid_ids
+                if not novel_ids:
+                    return
 
             # 有剩余的ID，自动继续爬取
             logger.info(f"检测到输入框中还有 {len(novel_ids)} 个书籍ID，自动继续爬取")
