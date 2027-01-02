@@ -932,6 +932,14 @@ def route_portal_book_editor(book_key: str, req_host: str = "") -> Dict[str, Any
     return data
 
 
+def route_portal_book_system_editor(book_key: str) -> Dict[str, Any]:
+    from src.utils import portal_book_management as pbm
+    data = pbm.open_system_editor_for_book(book_key)
+    if data is None:
+        return {"success": False, "error": "书籍不存在"}
+    return data
+
+
 # ---------------------------------------------------------------------------
 # N11.2–N11.4：浏览器书库爬取管理 / 合并 / 补足缺失章节
 # ---------------------------------------------------------------------------

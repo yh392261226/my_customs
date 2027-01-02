@@ -225,6 +225,8 @@ def dispatch_api(handler: BaseHTTPRequestHandler) -> None:
             elif action == "editor" and method == "POST":
                 host = (handler.headers.get("Host") or "").split(":")[0]
                 send_json(handler, 200, routes.route_portal_book_editor(key, host))
+            elif action == "system-editor" and method == "POST":
+                send_json(handler, 200, routes.route_portal_book_system_editor(key))
             else:
                 send_error(handler, 405, "Method Not Allowed")
             return

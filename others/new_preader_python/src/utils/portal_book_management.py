@@ -180,3 +180,21 @@ def editor_url_for_book(book_key: str, req_host: str = "") -> Optional[Dict[str,
         return {"success": True, "url": url, "title": row.get("title") or ""}
     except Exception as e:  # noqa: BLE001
         return {"success": False, "error": str(e)}
+
+
+def open_system_editor_for_book(book_key: str) -> Optional[Dict[str, Any]]:
+    """用电脑系统默认文本编辑器打开指定书籍，复用 Python 端系统编辑器入口。"""
+    row = resolve_book_row(book_key)
+    if not row:
+        return None
+    path = row["path"]
+    if not os.path.isfile(path):
+        return {"success": False, "error": "书籍文件不存在"}
+    try:
+        from src.utils.file_helpers import open_in_system_editor
+        ok = open_in_system_editor(path)
+        if not ok:
+            return {"success": False, "error": "系统编辑器打开失败"}
+        return {"success": True, "title": row.get("title") or ""}
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}

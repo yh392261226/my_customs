@@ -1331,6 +1331,16 @@ LABELS: Dict[str, Dict[str, str]] = {
         "portal_stats_missing": "文件缺失", "portal_stats_duplicates": "疑似重复",
         "portal_stats_missing_hint": "文件缺失：", "portal_stats_duplicate_hint": "疑似重复：",
         "portal_stats_none": "未发现异常", "portal_stats_failed": "统计加载失败",
+        "portal_dup_title": "疑似重复 · 人工排查",
+        "portal_dup_desc": "按归一化书名分组；勾选后删除将移入回收站（含物理文件），可在 Python 端回收站恢复。",
+        "portal_dup_groups": "分组", "portal_dup_selected": "已选", "portal_dup_delete": "删除选中（移入回收站）",
+        "portal_dup_del_file": "同时把物理文件移入回收站",
+        "portal_dup_preview": "预览更多", "portal_dup_read": "阅读全书",
+        "portal_dup_edit": "编辑", "portal_dup_edit_browser": "浏览器编辑",
+        "portal_dup_edit_system": "编辑器编辑",
+        "portal_dup_review": "点击人工排查", "portal_dup_deleted": "已移入回收站",
+        "portal_dup_confirm": "确定将选中的 {n} 本书移入回收站吗？",
+        "portal_dup_no_preview": "无法读取预览内容", "portal_dup_preview_more": "（仅显示前 {n} 字）",
         "portal_backup_export": "导出备份", "portal_backup_import": "恢复备份", "portal_undo_delete": "撤销删除",
         "portal_backup_exported": "已导出备份", "portal_backup_imported": "已恢复备份",
         "portal_backup_invalid": "备份文件无效", "portal_backup_failed": "备份失败",
@@ -1405,6 +1415,16 @@ LABELS: Dict[str, Dict[str, str]] = {
         "portal_stats_missing": "Missing files", "portal_stats_duplicates": "Possible duplicates",
         "portal_stats_missing_hint": "Missing files: ", "portal_stats_duplicate_hint": "Possible duplicates: ",
         "portal_stats_none": "No issues found", "portal_stats_failed": "Failed to load stats",
+        "portal_dup_title": "Possible duplicates · Manual review",
+        "portal_dup_desc": "Grouped by normalized title; selected books move to the recycle bin (including files), recoverable from Python recycle bin.",
+        "portal_dup_groups": "groups", "portal_dup_selected": "selected", "portal_dup_delete": "Delete selected (to recycle bin)",
+        "portal_dup_del_file": "Also move physical files to recycle bin",
+        "portal_dup_preview": "More preview", "portal_dup_read": "Read book",
+        "portal_dup_edit": "Edit", "portal_dup_edit_browser": "Browser edit",
+        "portal_dup_edit_system": "Desktop edit",
+        "portal_dup_review": "Open manual review", "portal_dup_deleted": "Moved to recycle bin",
+        "portal_dup_confirm": "Move {n} selected book(s) to the recycle bin?",
+        "portal_dup_no_preview": "Preview unavailable", "portal_dup_preview_more": "(showing first {n} chars)",
         "portal_backup_export": "Export backup", "portal_backup_import": "Restore backup", "portal_undo_delete": "Undo delete",
         "portal_backup_exported": "Backup exported", "portal_backup_imported": "Backup restored",
         "portal_backup_invalid": "Invalid backup file", "portal_backup_failed": "Backup failed",
@@ -1695,6 +1715,7 @@ PORTAL_CSS = r"""
   --br-hero-a:#eef3ff; --br-hero-b:#f7f0ff;
   --br-chip-bg:#f1f4fa; --br-chip-fg:#5f6879; --br-tab-bg:#e9edf5;
   --br-nav-bg:rgba(255,255,255,.88);
+  --br-dup-selected:#e5484d; --br-dup-selected-bg:rgba(229,72,77,.12);
 }
 html.br-dark{
   --br-page-bg:#0f1116; --br-page-fg:#e8ebf2; --br-card-bg:#191d26;
@@ -1703,6 +1724,7 @@ html.br-dark{
   --br-hero-a:#1a2440; --br-hero-b:#1b1a2c;
   --br-chip-bg:#222733; --br-chip-fg:#aab3c5; --br-tab-bg:#1d222c;
   --br-nav-bg:rgba(20,23,31,.88);
+  --br-dup-selected:#ff7b72; --br-dup-selected-bg:rgba(255,123,114,.18);
 }
 
 /* ---- 顶部 Hero ---- */
@@ -1834,6 +1856,114 @@ html.br-dark{
 .br-stats-row{ display:flex; justify-content:space-between; gap:12px; padding:9px 2px; border-bottom:1px solid var(--br-nav-border); font-size:14px; }
 .br-stats-row strong{ font-variant-numeric:tabular-nums; }
 .br-stats-note{ margin:12px 0 0; font-size:12px; line-height:1.6; opacity:.72; word-break:break-all; }
+.br-stats-row.br-stats-clickable{ cursor:pointer; border-radius:8px; padding:9px 8px; }
+.br-stats-row.br-stats-clickable:hover{ background:var(--br-accent-soft); }
+/* ---- 疑似重复人工排查（大弹窗：分组 + 成员 + 正文预览） ---- */
+.br-dup-panel{
+  width:min(1080px,96vw); height:min(88vh,860px); max-height:88vh;
+  display:flex; flex-direction:column; padding:16px 18px; overflow:hidden;
+  border-radius:18px; border:1px solid var(--br-nav-border);
+  background:var(--br-card-bg); color:var(--br-page-fg);
+  box-shadow:0 18px 50px rgba(16,24,40,.28);
+}
+.br-dup-toolbar{
+  display:flex; align-items:center; flex-wrap:wrap; gap:12px;
+  margin-top:10px; padding:8px 0; border-top:1px solid var(--br-nav-border);
+  border-bottom:1px solid var(--br-nav-border); font-size:13px;
+}
+.br-dup-toolbar label{ display:inline-flex; align-items:center; gap:5px; cursor:pointer; }
+.br-dup-toolbar .br-dup-spacer{ flex:1; }
+.br-dup-danger{
+  padding:6px 14px; border-radius:9px; border:1px solid #d9534f; background:#d9534f;
+  color:#fff; cursor:pointer; font-size:13px;
+}
+.br-dup-danger:disabled{ opacity:.45; cursor:not-allowed; }
+.br-dup-layout{ display:flex; gap:12px; flex:1; min-height:0; margin-top:10px; }
+.br-dup-groups{
+  width:270px; flex:0 0 270px; overflow-y:auto; padding-right:8px;
+  border-right:1px solid var(--br-nav-border);
+}
+.br-dup-group{
+  display:block; width:100%; text-align:left; margin-bottom:6px; padding:9px 10px;
+  border-radius:10px; border:1px solid transparent; background:transparent; color:inherit;
+  cursor:pointer; font-size:13px; line-height:1.4;
+}
+.br-dup-group:hover{ background:var(--br-accent-soft); }
+.br-dup-group.active{ background:var(--br-accent-soft); border-color:var(--br-accent); }
+.br-dup-group-index{
+  display:inline-block; min-width:26px; margin-right:4px;
+  color:var(--br-accent); font-weight:750; font-size:12px; font-variant-numeric:tabular-nums;
+}
+.br-dup-group small{ display:block; margin-top:3px; opacity:.62; font-size:11px; }
+.br-dup-selected-count{
+  display:inline-block; margin-top:5px; padding:2px 7px; border-radius:999px;
+  background:var(--br-dup-selected-bg); color:var(--br-dup-selected);
+  font-size:11px; font-weight:700; line-height:1.4;
+}
+.br-dup-selected-count strong{
+  margin-left:3px; font-size:12px; font-weight:800; font-variant-numeric:tabular-nums;
+}
+.br-dup-toolbar .br-dup-selected-count{ margin-top:0; margin-left:2px; vertical-align:middle; }
+.br-dup-members{ flex:1; min-width:0; overflow-y:auto; padding-right:4px; }
+.br-dup-member{
+  display:flex; align-items:center; gap:10px; padding:10px 8px;
+  border-bottom:1px solid var(--br-nav-border); font-size:13px;
+}
+.br-dup-member:hover{ background:var(--br-accent-soft); }
+.br-dup-member input[type=checkbox]{ width:18px; height:18px; flex:0 0 auto; accent-color:var(--br-accent); cursor:pointer; }
+.br-dup-member-main{ flex:1; min-width:0; cursor:pointer; }
+.br-dup-member-main strong{ display:block; font-weight:600; word-break:break-all; }
+.br-dup-member-meta{ display:flex; flex-wrap:wrap; gap:10px; margin-top:4px; font-size:12px; opacity:.66; }
+.br-dup-excerpt{
+  margin-top:6px; font-size:12px; line-height:1.6; opacity:.72;
+  display:-webkit-box; -webkit-line-clamp:4; -webkit-box-orient:vertical; overflow:hidden;
+  word-break:break-all;
+}
+.br-dup-preview-btn{
+  flex:0 0 auto; padding:5px 10px; border-radius:8px; border:1px solid var(--br-nav-border);
+  background:transparent; color:inherit; cursor:pointer; font-size:12px;
+}
+.br-dup-preview-btn:hover{ border-color:var(--br-accent); color:var(--br-accent); }
+.br-dup-member-actions{ display:flex; flex-direction:column; gap:6px; flex:0 0 auto; align-items:stretch; }
+.br-dup-editor-btn{
+  flex:0 0 auto; padding:5px 10px; border-radius:8px; border:1px solid var(--br-nav-border);
+  background:transparent; color:inherit; cursor:pointer; font-size:12px; white-space:nowrap;
+}
+.br-dup-editor-btn:hover{ border-color:var(--br-accent); color:var(--br-accent); }
+.br-dup-editor-menu{
+  position:fixed; z-index:10020; min-width:148px; padding:6px;
+  border-radius:10px; border:1px solid var(--br-nav-border);
+  background:var(--br-card-bg); color:var(--br-page-fg);
+  box-shadow:0 12px 34px rgba(15,23,42,.22);
+}
+.br-dup-editor-menu[hidden]{ display:none; }
+.br-dup-editor-menu button{
+  display:block; width:100%; text-align:left; padding:8px 10px; border:0; border-radius:6px;
+  background:transparent; color:inherit; cursor:pointer; font-size:13px; white-space:nowrap;
+}
+.br-dup-editor-menu button:hover{ background:var(--br-accent-soft); color:var(--br-accent); }
+.br-dup-empty{ padding:32px 12px; text-align:center; opacity:.65; font-size:13px; }
+.br-dup-preview-panel{
+  width:min(760px,94vw); max-height:86vh; overflow:auto; padding:18px 20px;
+  border-radius:18px; border:1px solid var(--br-nav-border);
+  background:var(--br-card-bg); color:var(--br-page-fg);
+  box-shadow:0 18px 50px rgba(16,24,40,.28);
+}
+.br-dup-preview-meta{
+  display:flex; flex-wrap:wrap; gap:12px; margin:10px 0;
+  font-size:12px; opacity:.7;
+}
+.br-dup-preview-text{
+  white-space:pre-wrap; word-break:break-word; font-size:14px; line-height:1.8;
+  padding:12px 14px; border-radius:12px; border:1px solid var(--br-nav-border);
+  max-height:52vh; overflow:auto;
+}
+.br-dup-preview-actions{ display:flex; justify-content:flex-end; gap:8px; margin-top:12px; }
+@media (max-width:720px){
+  .br-dup-layout{ flex-direction:column; }
+  .br-dup-groups{ width:auto; flex:0 0 auto; max-height:150px; border-right:0; border-bottom:1px solid var(--br-nav-border); padding:0 0 8px; }
+  .br-dup-member-actions{ flex-direction:row; flex-wrap:wrap; justify-content:flex-end; max-width:110px; }
+}
 .br-filter-options input[type=radio]{ accent-color:var(--br-accent); }
 .br-filter-inputs{ display:flex; gap:10px; margin-top:5px; }
 .br-filter-inputs input{
@@ -4102,6 +4232,44 @@ __PORTAL_MGMT_HTML__
   </div>
 </div>
 
+<div id="duplicateReviewModal" class="br-filter-modal br-dup-modal">
+  <div class="br-dup-panel">
+    <div class="br-filter-head">
+      <h3>__PORTAL_DUP_TITLE__</h3>
+      <button type="button" class="br-filter-close" id="dupReviewClose" aria-label="__PORTAL_CANCEL__">×</button>
+    </div>
+    <p class="br-filter-desc">__PORTAL_DUP_DESC__</p>
+    <div class="br-dup-toolbar">
+      <span id="dupReviewSummary"></span>
+      <label><input type="checkbox" id="dupDelFile" checked> __PORTAL_DUP_DEL_FILE__</label>
+      <span class="br-dup-spacer"></span>
+      <button type="button" class="br-dup-danger" id="dupDeleteSelected" disabled>__PORTAL_DUP_DELETE__</button>
+    </div>
+    <div class="br-dup-layout">
+      <div class="br-dup-groups" id="dupGroups"></div>
+      <div class="br-dup-members" id="dupMembers"></div>
+    </div>
+  </div>
+</div>
+<div id="dupEditorMenu" class="br-dup-editor-menu" hidden>
+  <button type="button" data-dup-editor-kind="browser">__PORTAL_DUP_EDIT_BROWSER__</button>
+  <button type="button" data-dup-editor-kind="system">__PORTAL_DUP_EDIT_SYSTEM__</button>
+</div>
+
+<div id="dupPreviewModal" class="br-filter-modal">
+  <div class="br-dup-preview-panel">
+    <div class="br-filter-head">
+      <h3 id="dupPreviewTitle"></h3>
+      <button type="button" class="br-filter-close" id="dupPreviewClose" aria-label="__PORTAL_CANCEL__">×</button>
+    </div>
+    <div class="br-dup-preview-meta" id="dupPreviewMeta"></div>
+    <div class="br-dup-preview-text" id="dupPreviewText"></div>
+    <div class="br-dup-preview-actions">
+      <button type="button" class="br-dup-preview-btn" id="dupPreviewRead">__PORTAL_DUP_READ__</button>
+    </div>
+  </div>
+</div>
+
 <div id="portalFilterModal" class="br-filter-modal">
   <div class="br-filter-panel">
     <div class="br-filter-head">
@@ -4511,7 +4679,7 @@ _PORTAL_JS = r"""
         loadBooks(1);
     }
     document.addEventListener('keydown', function (e) {
-        if (e.key === 'Escape') { closePortalFilter(); closeLibraryStats(); }
+        if (e.key === 'Escape') { closePortalFilter(); closeLibraryStats(); closeDuplicateReview(); }
     });
     // 弹窗按钮使用内联 onclick，需要把处理函数挂到全局作用域
     window.openPortalFilter = openPortalFilter;
@@ -5885,20 +6053,289 @@ _PORTAL_JS = r"""
         };
     }
 
+    /* ---------- 疑似重复人工排查：分组 + 元数据 + 预览 + 入回收站批量删除 ---------- */
+    var lastLibraryStats = null;
+    var dupGroups = [];
+    var dupActiveGroup = 0;
+    var dupSelected = {};  // book_key -> book
+    var dupExcerpts = {};  // book_key -> 200字正文摘要
+
+    function dupFmtSize(n) {
+        var bytes = Number(n || 0);
+        if (bytes < 1024) { return (bytes || 0) + ' B'; }
+        if (bytes < 1048576) { return (bytes / 1024).toFixed(1) + ' KB'; }
+        return (bytes / 1048576).toFixed(2) + ' MB';
+    }
+    function dupFmtDate(s) {
+        return s ? String(s).slice(0, 16).replace('T', ' ') : '—';
+    }
+    function dupBookTitle(b) {
+        return String(b.title || b.novel_title || b.name || '未命名');
+    }
+    function dupGroupTitle(g) {
+        return g && g.length ? dupBookTitle(g[0]) : '';
+    }
+    function dupGroupSize(g) {
+        return (g || []).reduce(function (sum, b) { return sum + Number(b.file_size || 0); }, 0);
+    }
+    function dupSelectedInGroup(g) {
+        return (g || []).filter(function (b) { return !!dupSelected[b.book_key]; }).length;
+    }
+    function dupSortGroup(g) {
+        return (g || []).slice().sort(function (a, b) {
+            return Number(b.file_size || 0) - Number(a.file_size || 0);
+        });
+    }
+    function renderDupSummary() {
+        var sum = $('dupReviewSummary'), del = $('dupDeleteSelected');
+        var n = Object.keys(dupSelected).length;
+        if (sum) { sum.innerHTML = (L.portal_dup_groups || '分组') + ' ' + dupGroups.length + ' · ' +
+            '<span class="br-dup-selected-count">' + (L.portal_dup_selected || '已选') +
+            '<strong>' + n + '</strong></span>'; }
+        if (del) { del.disabled = n === 0 || mode === 'local'; }
+    }
+    function renderDupGroups() {
+        var box = $('dupGroups');
+        if (!box) { return; }
+        if (!dupGroups.length) {
+            box.innerHTML = '<div class="br-dup-empty">' + (L.portal_stats_none || '未发现异常') + '</div>';
+            return;
+        }
+        box.innerHTML = dupGroups.map(function (g, i) {
+            var sel = dupSelectedInGroup(g);
+            return '<button type="button" class="br-dup-group' + (i === dupActiveGroup ? ' active' : '') +
+                '" data-dup-group="' + i + '"><span class="br-dup-group-index">' + (i + 1) +
+                '.</span>' + escapeHtml(dupGroupTitle(g)) +
+                '<small>' + g.length + ' 本 · ' + dupFmtSize(dupGroupSize(g)) + '</small>' +
+                (sel ? '<span class="br-dup-selected-count">' + (L.portal_dup_selected || '已选') +
+                    '<strong>' + sel + '</strong></span>' : '') + '</button>';
+        }).join('');
+    }
+    function loadDupExcerpts(group) {
+        if (!group || mode === 'local') { return; }
+        var rt = window.BRAppRuntime;
+        (group || []).forEach(function (b) {
+            var key = String(b.book_key || '');
+            if (!key || dupExcerpts[key] != null) { return; }
+            dupExcerpts[key] = '';
+            var url = rt.withKey(rt.apiUrl('/api/portal/books/' + encodeURIComponent(key) + '/preview?chars=260'));
+            fetch(url, { headers: rt.apiHeaders(), cache: 'no-store' })
+                .then(function (r) { return r.ok ? r.json() : {}; })
+                .then(function (d) {
+                    var text = String((d && d.preview) || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+                    dupExcerpts[key] = text;
+                    var nodes = document.querySelectorAll('[data-dup-excerpt]');
+                    for (var i = 0; i < nodes.length; i++) {
+                        if (nodes[i].getAttribute('data-dup-excerpt') === key) {
+                            nodes[i].textContent = text ? (text + '…') : '';
+                        }
+                    }
+                })
+                .catch(function () { dupExcerpts[key] = ''; });
+        });
+    }
+    function renderDupMembers() {
+        var box = $('dupMembers');
+        if (!box) { return; }
+        var g = dupGroups[dupActiveGroup];
+        if (!g || !g.length) {
+            box.innerHTML = '<div class="br-dup-empty">' + (L.portal_stats_none || '未发现异常') + '</div>';
+            return;
+        }
+        var sorted = dupSortGroup(g);
+        box.innerHTML = sorted.map(function (b) {
+            var key = String(b.book_key || '');
+            var progress = Number(b.reading_progress || 0);
+            var meta = [
+                '大小 ' + dupFmtSize(b.file_size),
+                '添加 ' + dupFmtDate(b.add_date),
+                b.author ? ('作者 ' + b.author) : '',
+                b.format ? ('格式 ' + b.format) : '',
+                progress > 0 ? ('进度 ' + progress.toFixed(1) + '%') : ''
+            ].filter(Boolean).map(escapeHtml).join('<span>·</span>');
+            var excerpt = dupExcerpts[key];
+            var excerptHtml = excerpt == null
+                ? '<div class="br-dup-excerpt" data-dup-excerpt="' + escapeHtml(key) + '"></div>'
+                : '<div class="br-dup-excerpt" data-dup-excerpt="' + escapeHtml(key) + '">' +
+                  escapeHtml(excerpt) + (excerpt ? '…' : '') + '</div>';
+            return '<div class="br-dup-member" data-key="' + escapeHtml(key) + '">' +
+                '<input type="checkbox" data-dup-check="' + escapeHtml(key) + '"' + (dupSelected[key] ? ' checked' : '') + '>' +
+                '<div class="br-dup-member-main" data-dup-preview="' + escapeHtml(key) + '">' +
+                '<strong>' + escapeHtml(dupBookTitle(b)) + '</strong>' +
+                '<div class="br-dup-member-meta">' + meta + '</div>' + excerptHtml + '</div>' +
+                '<div class="br-dup-member-actions">' +
+                '<button type="button" class="br-dup-preview-btn" data-dup-preview="' + escapeHtml(key) + '">' +
+                escapeHtml(L.portal_dup_preview || '预览更多') + '</button>' +
+                '<button type="button" class="br-dup-editor-btn" data-dup-editor="' + escapeHtml(key) + '">' +
+                escapeHtml(L.portal_dup_edit || '编辑') + '</button></div></div>';
+        }).join('');
+        loadDupExcerpts(sorted);
+    }
+    function renderDuplicateReview() {
+        if (dupActiveGroup >= dupGroups.length) { dupActiveGroup = Math.max(0, dupGroups.length - 1); }
+        renderDupSummary();
+        renderDupGroups();
+        renderDupMembers();
+    }
+    function openDuplicateReview(groups) {
+        dupGroups = (groups || []).map(dupSortGroup).sort(function (a, b) {
+            return b.length - a.length || dupGroupSize(b) - dupGroupSize(a);
+        });
+        dupActiveGroup = 0;
+        var modal = $('duplicateReviewModal');
+        if (modal) { modal.classList.add('open'); }
+        renderDuplicateReview();
+    }
+    function closeDuplicateReview() {
+        var modal = $('duplicateReviewModal');
+        if (modal) { modal.classList.remove('open'); }
+        closeDupPreview();
+        closeDupEditorMenu();
+    }
+    function dupFindBook(key) {
+        if (dupSelected[key]) { return dupSelected[key]; }
+        for (var i = 0; i < dupGroups.length; i++) {
+            for (var j = 0; j < dupGroups[i].length; j++) {
+                if (String(dupGroups[i][j].book_key || '') === String(key)) { return dupGroups[i][j]; }
+            }
+        }
+        return null;
+    }
+    function closeDupPreview() {
+        var modal = $('dupPreviewModal');
+        if (modal) { modal.classList.remove('open'); }
+    }
+    var dupEditorKey = '';
+    function closeDupEditorMenu() {
+        var m = $('dupEditorMenu');
+        if (m) { m.hidden = true; }
+        dupEditorKey = '';
+    }
+    function openDupEditorMenu(key, trigger) {
+        var m = $('dupEditorMenu');
+        if (!m || !trigger) { return; }
+        dupEditorKey = key;
+        m.hidden = false;
+        var r = trigger.getBoundingClientRect();
+        var w = m.offsetWidth || 148, h = m.offsetHeight || 76;
+        var left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w));
+        var top = (r.bottom + h + 8 <= window.innerHeight) ? r.bottom + 6 : Math.max(8, r.top - h - 6);
+        m.style.left = Math.round(left) + 'px';
+        m.style.top = Math.round(top) + 'px';
+    }
+    function openDupEditor(key, kind) {
+        closeDupEditorMenu();
+        if (mode === 'local') { setTip('本地模式不支持编辑器'); return; }
+        var rt = window.BRAppRuntime;
+        var action = kind === 'system' ? 'system-editor' : 'editor';
+        var url = rt.withKey(rt.apiUrl('/api/portal/books/' + encodeURIComponent(key) + '/' + action));
+        setTip('正在打开编辑器…');
+        fetch(url, { method: 'POST', headers: rt.apiHeaders(), cache: 'no-store' })
+            .then(function (r) { return r.ok ? r.json() : {}; })
+            .then(function (d) {
+                if (kind === 'browser') {
+                    if (!d || !d.url) { throw new Error((d && d.error) || '编辑器地址不可用'); }
+                    window.open(d.url, '_blank', 'noopener');
+                    setTip('编辑器已打开');
+                } else {
+                    if (!d || !d.success) { throw new Error((d && d.error) || '系统编辑器打开失败'); }
+                    setTip('编辑器已打开');
+                }
+            })
+            .catch(function (e) { setTip('编辑器打开失败：' + (e && e.message ? e.message : '未知错误')); });
+    }
+    function openDupPreview(key) {
+        var b = dupFindBook(key);
+        if (!b) { return; }
+        var titleEl = $('dupPreviewTitle'), metaEl = $('dupPreviewMeta'), textEl = $('dupPreviewText');
+        if (titleEl) { titleEl.textContent = dupBookTitle(b); }
+        if (metaEl) {
+            metaEl.textContent = '大小 ' + dupFmtSize(b.file_size) + ' · 添加 ' + dupFmtDate(b.add_date) +
+                (b.author ? ' · 作者 ' + b.author : '') + (b.format ? ' · 格式 ' + b.format : '');
+        }
+        if (textEl) { textEl.textContent = (L.portal_stats_failed || '加载中…'); }
+        var modal = $('dupPreviewModal');
+        if (modal) { modal.classList.add('open'); }
+        var readBtn = $('dupPreviewRead');
+        if (readBtn) { readBtn.setAttribute('data-book-key', key); }
+        if (mode === 'local') {
+            if (textEl) { textEl.textContent = L.portal_dup_no_preview || '无法读取预览内容'; }
+            return;
+        }
+        var rt = window.BRAppRuntime;
+        var url = rt.withKey(rt.apiUrl('/api/portal/books/' + encodeURIComponent(key) + '/preview?chars=6000'));
+        fetch(url, { headers: rt.apiHeaders(), cache: 'no-store' }).then(function (r) {
+            if (!r.ok) { throw new Error('HTTP ' + r.status); }
+            return r.json();
+        }).then(function (d) {
+            if (!d || !d.success) { throw new Error((d && d.error) || 'preview'); }
+            if (titleEl) { titleEl.textContent = d.title || dupBookTitle(b); }
+            if (metaEl) {
+                metaEl.textContent = '大小 ' + dupFmtSize(d.file_size != null ? d.file_size : b.file_size) +
+                    ' · 添加 ' + dupFmtDate(b.add_date) + (d.author ? ' · 作者 ' + d.author : '') +
+                    (d.format ? ' · 格式 ' + d.format : '') +
+                    (d.chapter_count ? ' · 章节约 ' + d.chapter_count : '');
+            }
+            if (textEl) {
+                textEl.textContent = (d.preview || '') +
+                    (d.truncated ? ('\n\n' + (L.portal_dup_preview_more || '（仅显示前 {n} 字）').replace('{n}', '6000')) : '');
+            }
+        }).catch(function () {
+            if (textEl) { textEl.textContent = L.portal_dup_no_preview || '无法读取预览内容'; }
+        });
+    }
+    function deleteSelectedDuplicates() {
+        var keys = Object.keys(dupSelected);
+        if (!keys.length || mode === 'local') { return; }
+        var msg = (L.portal_dup_confirm || '确定将选中的 {n} 本书移入回收站吗？').replace('{n}', keys.length);
+        if (!window.confirm(msg)) { return; }
+        var delFile = !!($('dupDelFile') && $('dupDelFile').checked);
+        var btn = $('dupDeleteSelected');
+        if (btn) { btn.disabled = true; }
+        var rt = window.BRAppRuntime;
+        var chain = Promise.resolve();
+        var okCount = 0;
+        keys.forEach(function (key) {
+            chain = chain.then(function () {
+                var url = rt.withKey(rt.apiUrl('/api/portal/books/' + encodeURIComponent(key) +
+                    (delFile ? '?delete_file=1' : '')));
+                return fetch(url, { method: 'DELETE', headers: rt.apiHeaders(), cache: 'no-store' })
+                    .then(function (r) { return r.json(); })
+                    .then(function (d) {
+                        if (d && d.success) {
+                            okCount++;
+                            delete dupSelected[key];
+                            dupGroups = dupGroups.map(function (g) {
+                                return g.filter(function (b) { return String(b.book_key || '') !== String(key); });
+                            }).filter(function (g) { return g.length > 1; });
+                        }
+                    }).catch(function () {});
+            });
+        });
+        chain.then(function () {
+            setTip((L.portal_dup_deleted || '已移入回收站') + ' ' + okCount + '/' + keys.length);
+            renderDuplicateReview();
+            if (okCount) { loadBooks(1); }
+        });
+    }
+
     function renderLibraryStats(stats) {
+        lastLibraryStats = stats;
         var body = $('libraryStatsBody');
         if (!body) { return; }
         var rows = [
-            [L.portal_stats_total || '总藏书', stats.total],
-            [L.portal_stats_categories || '分类数', stats.categories],
-            [L.portal_stats_authors || '作者数', stats.authors],
-            [L.portal_stats_size || '总大小（MB）', stats.sizeMB],
-            [L.portal_stats_progressing || '有进度的书', stats.progressing],
-            [L.portal_stats_missing || '文件缺失', stats.missing.length],
-            [L.portal_stats_duplicates || '疑似重复', stats.duplicates.length]
+            [L.portal_stats_total || '总藏书', stats.total, ''],
+            [L.portal_stats_categories || '分类数', stats.categories, ''],
+            [L.portal_stats_authors || '作者数', stats.authors, ''],
+            [L.portal_stats_size || '总大小（MB）', stats.sizeMB, ''],
+            [L.portal_stats_progressing || '有进度的书', stats.progressing, ''],
+            [L.portal_stats_missing || '文件缺失', stats.missing.length, ''],
+            [L.portal_stats_duplicates || '疑似重复', stats.duplicates.length, stats.duplicates.length ? ' br-stats-clickable' : '']
         ];
         var html = rows.map(function (row) {
-            return '<div class="br-stats-row"><span>' + row[0] + '</span><strong>' + row[1] + '</strong></div>';
+            var attr = row[2] ? (' class="br-stats-row' + row[2] + '" data-open-dups="1" title="' +
+                escapeHtml(L.portal_dup_review || '点击人工排查') + '"') : ' class="br-stats-row"';
+            return '<div' + attr + '><span>' + row[0] + '</span><strong>' + row[1] + '</strong></div>';
         }).join('');
         function names(list) {
             return list.slice(0, 5).map(function (b) {
@@ -5912,7 +6349,9 @@ _PORTAL_JS = r"""
             html += '<p class="br-stats-note">' + (L.portal_stats_duplicate_hint || '疑似重复：') +
                 stats.duplicates.slice(0, 5).map(function (g) {
                     return names(g) + ' (' + g.length + ')';
-                }).join('；') + '</p>';
+                }).join('；') +
+                ' <button type="button" class="br-dup-preview-btn" data-open-dups="1">' +
+                escapeHtml(L.portal_dup_review || '点击人工排查') + '</button></p>';
         }
         if (!stats.missing.length && !stats.duplicates.length) {
             html += '<p class="br-stats-note">' + (L.portal_stats_none || '未发现异常') + '</p>';
@@ -5966,6 +6405,85 @@ _PORTAL_JS = r"""
         var statsBtn = $('libraryStatsBtn'), statsClose = $('libraryStatsClose');
         if (statsBtn) { statsBtn.addEventListener('click', openLibraryStats); }
         if (statsClose) { statsClose.addEventListener('click', closeLibraryStats); }
+        var statsBody = $('libraryStatsBody');
+        if (statsBody) {
+            statsBody.addEventListener('click', function (e) {
+                if (e.target.closest && e.target.closest('[data-open-dups]')) {
+                    openDuplicateReview(lastLibraryStats ? lastLibraryStats.duplicates : []);
+                }
+            });
+        }
+        var dupClose = $('dupReviewClose'), dupDel = $('dupDeleteSelected');
+        if (dupClose) { dupClose.addEventListener('click', closeDuplicateReview); }
+        if (dupDel) { dupDel.addEventListener('click', deleteSelectedDuplicates); }
+        var dupGroupsEl = $('dupGroups'), dupMembersEl = $('dupMembers');
+        if (dupGroupsEl) {
+            dupGroupsEl.addEventListener('click', function (e) {
+                var btn = e.target.closest ? e.target.closest('[data-dup-group]') : null;
+                if (!btn) { return; }
+                dupActiveGroup = parseInt(btn.getAttribute('data-dup-group'), 10) || 0;
+                closeDupEditorMenu();
+                renderDupGroups();
+                renderDupMembers();
+            });
+        }
+        if (dupMembersEl) {
+            dupMembersEl.addEventListener('change', function (e) {
+                var cb = e.target;
+                if (!cb || cb.getAttribute('data-dup-check') == null) { return; }
+                var key = cb.getAttribute('data-dup-check');
+                if (cb.checked) { dupSelected[key] = dupFindBook(key) || {}; }
+                else { delete dupSelected[key]; }
+                renderDupSummary();
+                renderDupGroups();
+            });
+            dupMembersEl.addEventListener('click', function (e) {
+                var ed = e.target.closest ? e.target.closest('[data-dup-editor]') : null;
+                if (ed) {
+                    var ek = ed.getAttribute('data-dup-editor');
+                    var m = $('dupEditorMenu');
+                    if (m && !m.hidden && dupEditorKey === ek) { closeDupEditorMenu(); }
+                    else { openDupEditorMenu(ek, ed); }
+                    return;
+                }
+                var el = e.target.closest ? e.target.closest('[data-dup-preview]') : null;
+                if (el) { closeDupEditorMenu(); openDupPreview(el.getAttribute('data-dup-preview')); }
+            });
+            dupMembersEl.addEventListener('scroll', closeDupEditorMenu, true);
+        }
+        var dupEditorMenuEl = $('dupEditorMenu');
+        if (dupEditorMenuEl) {
+            dupEditorMenuEl.addEventListener('click', function (e) {
+                var b = e.target.closest ? e.target.closest('[data-dup-editor-kind]') : null;
+                if (!b || !dupEditorKey) { return; }
+                var key = dupEditorKey, kind = b.getAttribute('data-dup-editor-kind');
+                openDupEditor(key, kind);
+            });
+        }
+        document.addEventListener('click', function (e) {
+            if (!dupEditorKey) { return; }
+            var m = $('dupEditorMenu');
+            var inMenu = m && e.target.closest && e.target.closest('#dupEditorMenu');
+            var inTrigger = e.target.closest && e.target.closest('[data-dup-editor]');
+            if (!inMenu && !inTrigger) { closeDupEditorMenu(); }
+        });
+        document.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape' && dupEditorKey) { closeDupEditorMenu(); }
+        });
+        var dupPreviewClose = $('dupPreviewClose'), dupPreviewRead = $('dupPreviewRead');
+        if (dupPreviewClose) { dupPreviewClose.addEventListener('click', closeDupPreview); }
+        if (dupPreviewRead) {
+            dupPreviewRead.addEventListener('click', function () {
+                var k = dupPreviewRead.getAttribute('data-book-key');
+                if (!k) { return; }
+                closeDupPreview();
+                closeDuplicateReview();
+                var b = dupFindBook(k);
+                if (window.BRAppRouter) {
+                    window.BRAppRouter.showReader(k, '', true, b ? dupBookTitle(b) : '');
+                }
+            });
+        }
         var backupExport = $('backupExportBtn'), backupImport = $('backupImportBtn'), backupInput = $('backupImportInput');
         if (backupExport) { backupExport.addEventListener('click', function () { withBusy(backupExport, exportLibraryBackup); }); }
         if (backupImport && backupInput) {
@@ -6279,6 +6797,13 @@ def build_portal_html(locale: Optional[str] = None, secret: str = "",
         "__PORTAL_RECENT_VIEW_ALL__": labels["portal_recent_view_all"],
         "__PORTAL_STATS__": labels["portal_stats"],
         "__PORTAL_STATS_TITLE__": labels["portal_stats_title"],
+        "__PORTAL_DUP_TITLE__": labels["portal_dup_title"],
+        "__PORTAL_DUP_DESC__": labels["portal_dup_desc"],
+        "__PORTAL_DUP_DEL_FILE__": labels["portal_dup_del_file"],
+        "__PORTAL_DUP_DELETE__": labels["portal_dup_delete"],
+        "__PORTAL_DUP_READ__": labels["portal_dup_read"],
+        "__PORTAL_DUP_EDIT_BROWSER__": labels["portal_dup_edit_browser"],
+        "__PORTAL_DUP_EDIT_SYSTEM__": labels["portal_dup_edit_system"],
         "__PORTAL_BACKUP_EXPORT__": labels["portal_backup_export"],
         "__PORTAL_BACKUP_IMPORT__": labels["portal_backup_import"],
         "__PORTAL_UNDO_DELETE__": labels["portal_undo_delete"],

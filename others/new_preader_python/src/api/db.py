@@ -114,7 +114,7 @@ def get_columns(table: str) -> List[str]:
 
 
 # 离线书单索引只取轻量字段，避免把 metadata（章节正文）整表读进内存与 JSON
-BOOK_INDEX_COLUMNS = ("path", "title", "author", "format", "pinyin", "tags", "categories", "status")
+BOOK_INDEX_COLUMNS = ("path", "title", "author", "format", "pinyin", "tags", "categories", "status", "file_size", "add_date")
 
 
 def list_book_index() -> List[Dict[str, Any]]:
